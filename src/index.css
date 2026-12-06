@@ -1,0 +1,129 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+/* DevChat Design System Tokens — Approved Dark Navy-Slate & Crisp Light Themes */
+:root,
+[data-theme="dark"] {
+  --bg: #0E1017;
+  --rail-bg: #090A10;
+  --surface: #131620;
+  --raised: #1B1F2E;
+  --hover: #1E2233;
+  --border: #222638;
+  --border-subtle: #1C2030;
+  --text: #ECEEF5;
+  --muted: #8B92A8;
+  --accent-fill: #5B6CFA;
+  --accent-hover: #6D7CFC;
+  --accent-soft: rgba(91, 108, 250, 0.14);
+  --accent-text: #8896FF;
+  --accent-on-fill: #FFFFFF;
+  --bubble-in: #181C2A;
+  --bubble-in-border: #24293D;
+  --bubble-out: #4F5DE8;
+  --bubble-out-text: #FFFFFF;
+  --code-bg: #0C0E15;
+  --success: #45B87A;
+  --warning: #E59A38;
+  --danger: #E05A5A;
+  --info: #62A8E5;
+  --shadow-raised: 0 12px 32px rgba(0, 0, 0, 0.55);
+}
+
+[data-theme="light"] {
+  --bg: #F6F7FB;
+  --rail-bg: #EAEDF6;
+  --surface: #F1F3F9;
+  --raised: #FFFFFF;
+  --hover: #E5E8F2;
+  --border: #DCE0EC;
+  --border-subtle: #E6E9F2;
+  --text: #161926;
+  --muted: #666D85;
+  --accent-fill: #5464EB;
+  --accent-hover: #4555DB;
+  --accent-soft: rgba(84, 100, 235, 0.12);
+  --accent-text: #4655D8;
+  --accent-on-fill: #FFFFFF;
+  --bubble-in: #E6E9F3;
+  --bubble-in-border: #D8DCEB;
+  --bubble-out: #4F5DE8;
+  --bubble-out-text: #FFFFFF;
+  --code-bg: #F7F8FC;
+  --success: #288955;
+  --warning: #B86814;
+  --danger: #C93D3D;
+  --info: #2D6DA3;
+  --shadow-raised: 0 10px 28px rgba(22, 25, 38, 0.12);
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    overscroll-behavior: none;
+    background-color: var(--bg);
+    color: var(--text);
+    font-family: "IBM Plex Sans", "Segoe UI", system-ui, -apple-system, sans-serif;
+    font-size: 14px;
+    line-height: 20px;
+    font-weight: 400;
+    -webkit-font-smoothing: antialiased;
+    -webkit-tap-highlight-color: transparent;
+    touch-action: manipulation;
+  }
+
+  code,
+  pre,
+  .font-mono {
+    font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+    font-variant-numeric: tabular-nums;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--accent-fill);
+    outline-offset: 2px;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Custom thin scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--border);
+  border-radius: 3px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--muted);
+}
+
+@keyframes sync-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.35; }
+}
+
+.animate-sync-pulse {
+  animation: sync-pulse 1.4s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-sync-pulse {
+    animation: none;
+  }
+}

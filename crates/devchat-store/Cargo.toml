@@ -1,0 +1,11 @@
+[package]
+name = "devchat-store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+devchat-crypto = { path = "../devchat-crypto" }
+rusqlite.workspace = true
+serde.workspace = true
+thiserror.workspace = true

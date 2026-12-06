@@ -1,0 +1,797 @@
+use devchat_crypto::vault::{platform_default_vault, SecretVault};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+use std::sync::Arc;
+use thiserror::Error;
+
+pub const MAX_WORKSPACE_JSON_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_INDEX_ID_BYTES: usize = 128;
+pub const MAX_INDEX_AUTHOR_BYTES: usize = 128;
+pub const MAX_INDEX_BODY_BYTES: usize = 64 * 1024;
+pub const MAX_FTS_QUERY_BYTES: usize = 256;
+pub const MAX_FTS_SEARCH_LIMIT: usize = 200;
+
+/// Escapes user search input into safe FTS5 quoted literal terms so punctuation,
+/// hyphens, colons, quotes, or Unicode terms cannot trigger FTS5 syntax errors.
+fn format_safe_fts_query(trimmed: &str) -> String {
+    let terms: Vec<String> = trimmed
+        .split_whitespace()
+        .filter(|t| !t.is_empty())
+        .map(|term| format!("\"{}\"", term.replace('"', "\"\"")))
+        .collect();
+    terms.join(" ")
+}
+
+#[derive(Debug, Error)]
+pub enum StoreError {
+    #[error("sqlite error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("crypto error: {0}")]
+    Crypto(#[from] devchat_crypto::CryptoError),
+    #[error("invalid protected payload encoding")]
+    InvalidPayload,
+    #[error("invalid store input: {0}")]
+    InvalidInput(&'static str),
+    #[error("utf-8 decode error: {0}")]
+    Utf8(#[from] std::string::FromUtf8Error),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FtsSearchHit {
+    pub message_id: String,
+    pub room_id: String,
+    pub author_name: String,
+    pub body: String,
+}
+
+fn encode_protected_payload(author_name: &str, body: &str) -> Result<Vec<u8>, StoreError> {
+    let author_bytes = author_name.as_bytes();
+    let author_len = u32::try_from(author_bytes.len()).map_err(|_| StoreError::InvalidPayload)?;
+    let mut out = Vec::with_capacity(4 + author_bytes.len() + body.len());
+    out.extend_from_slice(&author_len.to_le_bytes());
+    out.extend_from_slice(author_bytes);
+    out.extend_from_slice(body.as_bytes());
+    Ok(out)
+}
+
+fn decode_protected_payload(raw: &[u8]) -> Result<(String, String), StoreError> {
+    if raw.len() < 4 {
+        return Err(StoreError::InvalidPayload);
+    }
+    let author_len = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize;
+    let end = 4usize
+        .checked_add(author_len)
+        .ok_or(StoreError::InvalidPayload)?;
+    if end > raw.len() {
+        return Err(StoreError::InvalidPayload);
+    }
+    let author_name = String::from_utf8(raw[4..end].to_vec())?;
+    let body = String::from_utf8(raw[end..].to_vec())?;
+    Ok((author_name, body))
+}
+
+/// Local persistence store.
+///
+/// On disk (`conn`), both workspace state and indexed message payloads are
+/// encrypted at rest via the configured [`SecretVault`] (Windows DPAPI on desktop,
+/// or Android Keystore on mobile). Full-text search (`fts_conn`) lives strictly
+/// in memory and is hydrated from the protected index on startup so plaintext
+/// message bodies and FTS shadow tables never touch disk.
+pub struct LocalStore {
+    conn: Connection,
+    fts_conn: Connection,
+    vault: Arc<dyn SecretVault>,
+}
+
+impl LocalStore {
+    pub fn open(path: &Path) -> Result<Self, StoreError> {
+        Self::open_with_vault(path, platform_default_vault())
+    }
+
+    pub fn open_with_vault(path: &Path, vault: Arc<dyn SecretVault>) -> Result<Self, StoreError> {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let conn = Connection::open(path)?;
+        let fts_conn = Connection::open_in_memory()?;
+        let mut store = Self {
+            conn,
+            fts_conn,
+            vault,
+        };
+        store.init_schema()?;
+        store.migrate_legacy_plaintext_index()?;
+        store.hydrate_memory_fts()?;
+        Ok(store)
+    }
+
+    pub fn open_in_memory() -> Result<Self, StoreError> {
+        Self::open_in_memory_with_vault(platform_default_vault())
+    }
+
+    pub fn open_in_memory_with_vault(vault: Arc<dyn SecretVault>) -> Result<Self, StoreError> {
+        let conn = Connection::open_in_memory()?;
+        let fts_conn = Connection::open_in_memory()?;
+        let mut store = Self {
+            conn,
+            fts_conn,
+            vault,
+        };
+        store.init_schema()?;
+        store.migrate_legacy_plaintext_index()?;
+        store.hydrate_memory_fts()?;
+        Ok(store)
+    }
+
+    fn init_schema(&self) -> Result<(), StoreError> {
+        self.conn.execute_batch(
+            r#"
+            PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = FULL;
+            PRAGMA busy_timeout = 5000;
+            PRAGMA foreign_keys = ON;
+
+            CREATE TABLE IF NOT EXISTS workspace_state (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                protected_blob BLOB NOT NULL,
+                updated_at_ms INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS protected_message_index (
+                message_id TEXT PRIMARY KEY,
+                room_id TEXT NOT NULL,
+                protected_payload BLOB NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_protected_message_room
+                ON protected_message_index(room_id);
+            "#,
+        )?;
+
+        self.fts_conn.execute_batch(
+            r#"
+            CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+                message_id UNINDEXED,
+                room_id UNINDEXED,
+                author_name,
+                body
+            );
+            "#,
+        )?;
+        Ok(())
+    }
+
+    fn table_exists(&self, name: &str) -> Result<bool, StoreError> {
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE (type = 'table' OR type = 'view') AND name = ?1",
+            params![name],
+            |row| row.get(0),
+        )?;
+        Ok(count > 0)
+    }
+
+    /// Atomically migrates any legacy plaintext `message_index` rows into
+    /// DPAPI-protected `protected_message_index` without deleting user data,
+    /// then drops the plaintext `message_index` and `messages_fts` tables from
+    /// disk and vacuums. If encryption fails on any row, the transaction rolls
+    /// back and legacy data remains intact.
+    fn migrate_legacy_plaintext_index(&mut self) -> Result<(), StoreError> {
+        let has_legacy_index = self.table_exists("message_index")?;
+        let has_legacy_fts = self.table_exists("messages_fts")?;
+
+        if !has_legacy_index && !has_legacy_fts {
+            return Ok(());
+        }
+
+        let tx = self.conn.transaction()?;
+        if has_legacy_index {
+            let mut stmt = tx.prepare(
+                "SELECT message_id, room_id, author_name, body FROM message_index",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            })?;
+
+            let mut migrated = Vec::new();
+            for row in rows {
+                migrated.push(row?);
+            }
+            drop(stmt);
+
+            for (message_id, room_id, author_name, body) in migrated {
+                let payload_bytes = encode_protected_payload(&author_name, &body)?;
+                let protected = self.vault.protect(&payload_bytes)?;
+                tx.execute(
+                    r#"
+                    INSERT OR IGNORE INTO protected_message_index (message_id, room_id, protected_payload)
+                    VALUES (?1, ?2, ?3)
+                    "#,
+                    params![message_id, room_id, protected],
+                )?;
+            }
+        }
+
+        tx.execute_batch(
+            r#"
+            DROP TABLE IF EXISTS messages_fts;
+            DROP TABLE IF EXISTS message_index;
+            "#,
+        )?;
+        tx.commit()?;
+
+        self.conn.execute_batch(
+            r#"
+            PRAGMA wal_checkpoint(TRUNCATE);
+            VACUUM;
+            "#,
+        )?;
+        Ok(())
+    }
+
+    fn hydrate_memory_fts(&self) -> Result<(), StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT message_id, room_id, protected_payload FROM protected_message_index",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Vec<u8>>(2)?,
+            ))
+        })?;
+
+        for row in rows {
+            let (message_id, room_id, blob) = row?;
+            let raw = match self.vault.unprotect(&blob) {
+                Ok(bytes) => bytes,
+                Err(err @ devchat_crypto::CryptoError::UnsupportedPlatform) => {
+                    return Err(StoreError::Crypto(err));
+                }
+                Err(_) => continue,
+            };
+            let Ok((author_name, body)) = decode_protected_payload(&raw) else {
+                continue;
+            };
+            self.fts_conn.execute(
+                "INSERT INTO messages_fts (message_id, room_id, author_name, body) VALUES (?1, ?2, ?3, ?4)",
+                params![message_id, room_id, author_name, body],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Saves the full workspace JSON encrypted via the active [`SecretVault`]
+    /// inside an ACID SQLite transaction so interrupted writes roll back safely.
+    pub fn save_workspace_json(&self, workspace_json: &str, now_ms: i64) -> Result<(), StoreError> {
+        if workspace_json.is_empty() || workspace_json.len() > MAX_WORKSPACE_JSON_BYTES {
+            return Err(StoreError::InvalidInput("workspace JSON length out of bounds"));
+        }
+        let protected = self.vault.protect(workspace_json.as_bytes())?;
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            r#"
+            INSERT INTO workspace_state (id, protected_blob, updated_at_ms)
+            VALUES (1, ?1, ?2)
+            ON CONFLICT(id) DO UPDATE SET
+                protected_blob = excluded.protected_blob,
+                updated_at_ms = excluded.updated_at_ms
+            "#,
+            params![protected, now_ms],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Loads and DPAPI-unprotects the stored workspace JSON, if present.
+    pub fn load_workspace_json(&self) -> Result<Option<String>, StoreError> {
+        let blob: Option<Vec<u8>> = self
+            .conn
+            .query_row(
+                "SELECT protected_blob FROM workspace_state WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+
+        match blob {
+            Some(bytes) => {
+                let raw = self.vault.unprotect(&bytes)?;
+                Ok(Some(String::from_utf8(raw)?))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Indexes a message using DPAPI-protected on-disk storage and an in-memory FTS5 index.
+    pub fn index_message(
+        &self,
+        message_id: &str,
+        room_id: &str,
+        author_name: &str,
+        body: &str,
+    ) -> Result<(), StoreError> {
+        if message_id.is_empty() || message_id.len() > MAX_INDEX_ID_BYTES {
+            return Err(StoreError::InvalidInput("message id length out of bounds"));
+        }
+        if room_id.is_empty() || room_id.len() > MAX_INDEX_ID_BYTES {
+            return Err(StoreError::InvalidInput("room id length out of bounds"));
+        }
+        if author_name.is_empty() || author_name.len() > MAX_INDEX_AUTHOR_BYTES {
+            return Err(StoreError::InvalidInput("author name length out of bounds"));
+        }
+        if body.len() > MAX_INDEX_BODY_BYTES {
+            return Err(StoreError::InvalidInput("message body exceeds index ceiling"));
+        }
+        let payload_bytes = encode_protected_payload(author_name, body)?;
+        let protected = self.vault.protect(&payload_bytes)?;
+        self.conn.execute(
+            r#"
+            INSERT OR REPLACE INTO protected_message_index (message_id, room_id, protected_payload)
+            VALUES (?1, ?2, ?3)
+            "#,
+            params![message_id, room_id, protected],
+        )?;
+
+        self.fts_conn.execute(
+            "DELETE FROM messages_fts WHERE message_id = ?1",
+            params![message_id],
+        )?;
+        self.fts_conn.execute(
+            "INSERT INTO messages_fts (message_id, room_id, author_name, body) VALUES (?1, ?2, ?3, ?4)",
+            params![message_id, room_id, author_name, body],
+        )?;
+        Ok(())
+    }
+
+    /// Executes an instant SQLite FTS5 search within a room using the in-memory index.
+    pub fn search_room_fts(
+        &self,
+        room_id: &str,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<FtsSearchHit>, StoreError> {
+        if room_id.is_empty() || room_id.len() > MAX_INDEX_ID_BYTES {
+            return Err(StoreError::InvalidInput("room id length out of bounds"));
+        }
+        let trimmed = query.trim();
+        if trimmed.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        if trimmed.len() > MAX_FTS_QUERY_BYTES {
+            return Err(StoreError::InvalidInput("search query too long"));
+        }
+        let capped_limit = limit.clamp(1, MAX_FTS_SEARCH_LIMIT);
+        let safe_query = format_safe_fts_query(trimmed);
+        if safe_query.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut stmt = self.fts_conn.prepare(
+            r#"
+            SELECT message_id, room_id, author_name, body
+            FROM messages_fts
+            WHERE room_id = ?1 AND messages_fts MATCH ?2
+            LIMIT ?3
+            "#,
+        )?;
+
+        let rows = stmt.query_map(params![room_id, safe_query, capped_limit as i64], |row| {
+            Ok(FtsSearchHit {
+                message_id: row.get(0)?,
+                room_id: row.get(1)?,
+                author_name: row.get(2)?,
+                body: row.get(3)?,
+            })
+        })?;
+
+        let mut hits = Vec::new();
+        for hit in rows {
+            hits.push(hit?);
+        }
+        Ok(hits)
+    }
+
+    /// Deletes indexed history for a specific room from both disk and memory.
+    pub fn delete_room_messages(&self, room_id: &str) -> Result<(), StoreError> {
+        if room_id.is_empty() || room_id.len() > MAX_INDEX_ID_BYTES {
+            return Err(StoreError::InvalidInput("room id length out of bounds"));
+        }
+        self.conn.execute(
+            "DELETE FROM protected_message_index WHERE room_id = ?1",
+            params![room_id],
+        )?;
+        self.fts_conn.execute(
+            "DELETE FROM messages_fts WHERE room_id = ?1",
+            params![room_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn clear_workspace(&self) -> Result<(), StoreError> {
+        self.conn.execute_batch(
+            r#"
+            DELETE FROM workspace_state;
+            DELETE FROM protected_message_index;
+            PRAGMA wal_checkpoint(TRUNCATE);
+            VACUUM;
+            "#,
+        )?;
+        self.fts_conn.execute_batch("DELETE FROM messages_fts;")?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn unique_temp_db_path(label: &str) -> std::path::PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!("devchat_test_{label}_{nanos}.db"))
+    }
+
+    #[test]
+    fn saves_loads_and_searches_fts5() {
+        let store = LocalStore::open_in_memory().unwrap();
+        store
+            .save_workspace_json(r#"{"theme":"dark"}"#, 1_700_000_000_000)
+            .unwrap();
+        let loaded = store.load_workspace_json().unwrap().unwrap();
+        assert_eq!(loaded, r#"{"theme":"dark"}"#);
+
+        store
+            .index_message(
+                "a:1",
+                "room-1",
+                "Jaideep",
+                "Compiled Rust SQLite FTS5 index cleanly",
+            )
+            .unwrap();
+        let hits = store.search_room_fts("room-1", "SQLite", 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].message_id, "a:1");
+        assert_eq!(hits[0].body, "Compiled Rust SQLite FTS5 index cleanly");
+
+        store.delete_room_messages("room-1").unwrap();
+        assert!(store.search_room_fts("room-1", "SQLite", 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn stores_no_plaintext_on_disk_and_migrates_legacy_tables() {
+        let db_path = unique_temp_db_path("phase5_migrate");
+
+        // Create a legacy plaintext SQLite database with old tables.
+        {
+            let legacy = Connection::open(&db_path).unwrap();
+            legacy
+                .execute_batch(
+                    r#"
+                    CREATE TABLE message_index (
+                        message_id TEXT PRIMARY KEY,
+                        room_id TEXT NOT NULL,
+                        author_name TEXT NOT NULL,
+                        body TEXT NOT NULL
+                    );
+                    CREATE VIRTUAL TABLE messages_fts USING fts5(
+                        message_id UNINDEXED,
+                        room_id UNINDEXED,
+                        author_name,
+                        body
+                    );
+                    INSERT INTO message_index (message_id, room_id, author_name, body)
+                    VALUES ('a:1', 'room-legacy', 'Alice', 'LEGACY_PLAINTEXT_SECRET_TOKEN_98765');
+                    INSERT INTO messages_fts (message_id, room_id, author_name, body)
+                    VALUES ('a:1', 'room-legacy', 'Alice', 'LEGACY_PLAINTEXT_SECRET_TOKEN_98765');
+                    "#,
+                )
+                .unwrap();
+        }
+
+        // Opening with LocalStore migrates legacy rows, scrubs plaintext tables,
+        // and hydrates in-memory FTS5 search.
+        {
+            let store = LocalStore::open(&db_path).unwrap();
+            store
+                .index_message(
+                    "b:2",
+                    "room-legacy",
+                    "Bob",
+                    "NEW_PROTECTED_MESSAGE_TOKEN_12345",
+                )
+                .unwrap();
+
+            let legacy_hits = store
+                .search_room_fts("room-legacy", "LEGACY_PLAINTEXT_SECRET_TOKEN_98765", 10)
+                .unwrap();
+            assert_eq!(legacy_hits.len(), 1);
+            assert_eq!(legacy_hits[0].author_name, "Alice");
+
+            let new_hits = store
+                .search_room_fts("room-legacy", "NEW_PROTECTED_MESSAGE_TOKEN_12345", 10)
+                .unwrap();
+            assert_eq!(new_hits.len(), 1);
+            assert_eq!(new_hits[0].author_name, "Bob");
+        }
+
+        // Re-opening after restart preserves searchability from DPAPI-protected store.
+        {
+            let reopened = LocalStore::open(&db_path).unwrap();
+            assert_eq!(
+                reopened
+                    .search_room_fts("room-legacy", "NEW_PROTECTED_MESSAGE_TOKEN_12345", 10)
+                    .unwrap()
+                    .len(),
+                1
+            );
+            assert!(!reopened.table_exists("message_index").unwrap());
+            assert!(!reopened.table_exists("messages_fts").unwrap());
+        }
+
+        // On Windows (where DPAPI is active), verify raw DB bytes contain zero plaintext message bodies.
+        if devchat_crypto::dpapi::is_dpapi_active() {
+            let db_bytes = std::fs::read(&db_path).unwrap();
+            let as_lossy = String::from_utf8_lossy(&db_bytes);
+            assert!(!as_lossy.contains("LEGACY_PLAINTEXT_SECRET_TOKEN_98765"));
+            assert!(!as_lossy.contains("NEW_PROTECTED_MESSAGE_TOKEN_12345"));
+        }
+
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(db_path.with_extension("db-wal"));
+        let _ = std::fs::remove_file(db_path.with_extension("db-shm"));
+    }
+
+    #[test]
+    fn corrupted_workspace_blob_fails_closed_with_error() {
+        let store = LocalStore::open_in_memory().unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO workspace_state (id, protected_blob, updated_at_ms) VALUES (1, ?1, 1)",
+                params![b"corrupted-not-dpapi-bytes".to_vec()],
+            )
+            .unwrap();
+        assert!(store.load_workspace_json().is_err());
+    }
+
+    #[test]
+    fn enforces_store_input_and_limit_bounds() {
+        let store = LocalStore::open_in_memory().unwrap();
+        assert!(matches!(
+            store.save_workspace_json("", 1),
+            Err(StoreError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            store.index_message("", "room-1", "Alice", "hi"),
+            Err(StoreError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            store.index_message(
+                "a:1",
+                "room-1",
+                "Alice",
+                &"x".repeat(MAX_INDEX_BODY_BYTES + 1)
+            ),
+            Err(StoreError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            store.search_room_fts("room-1", &"a".repeat(MAX_FTS_QUERY_BYTES + 1), 10),
+            Err(StoreError::InvalidInput(_))
+        ));
+        // usize::MAX must clamp cleanly to MAX_FTS_SEARCH_LIMIT without overflowing to SQLite LIMIT -1
+        for i in 1..=(MAX_FTS_SEARCH_LIMIT + 5) {
+            store
+                .index_message(&format!("a:{i}"), "room-cap", "Alice", "searchterm")
+                .unwrap();
+        }
+        let hits = store
+            .search_room_fts("room-cap", "searchterm", usize::MAX)
+            .unwrap();
+        assert_eq!(hits.len(), MAX_FTS_SEARCH_LIMIT);
+    }
+
+    #[test]
+    fn preserves_existing_workspace_when_oversized_save_is_rejected() {
+        let store = LocalStore::open_in_memory().unwrap();
+        let original = r#"{"version":2,"rooms":{"r1":"preserved"}}"#;
+        store.save_workspace_json(original, 1_000).unwrap();
+
+        // Large legitimate workspace up to exact MAX_WORKSPACE_JSON_BYTES succeeds
+        let prefix = r#"{"version":2,"pad":""#;
+        let suffix = r#""}"#;
+        let large_pad = "a".repeat(MAX_WORKSPACE_JSON_BYTES - prefix.len() - suffix.len());
+        let exact_max = format!("{prefix}{large_pad}{suffix}");
+        assert_eq!(exact_max.len(), MAX_WORKSPACE_JSON_BYTES);
+        store.save_workspace_json(&exact_max, 2_000).unwrap();
+        assert_eq!(store.load_workspace_json().unwrap().as_deref(), Some(exact_max.as_str()));
+
+        // Restore small baseline then attempt > MAX_WORKSPACE_JSON_BYTES save
+        store.save_workspace_json(original, 3_000).unwrap();
+        let oversized = format!(r#"{{"pad":"{}"}}"#, "x".repeat(MAX_WORKSPACE_JSON_BYTES));
+        assert!(oversized.len() > MAX_WORKSPACE_JSON_BYTES);
+        assert!(matches!(
+            store.save_workspace_json(&oversized, 4_000),
+            Err(StoreError::InvalidInput(_))
+        ));
+        // Previously saved workspace remains intact and readable
+        assert_eq!(store.load_workspace_json().unwrap().as_deref(), Some(original));
+    }
+
+    #[test]
+    fn fts5_handles_unicode_special_chars_isolation_and_deletion_safely() {
+        let store = LocalStore::open_in_memory().unwrap();
+
+        // Room A has Unicode, hyphenated filenames, code syntax, and a max-length valid message body
+        store
+            .index_message("a:1", "room-a", "Jürgen", "Café résumé naïve — 日本語 🚀 dev-chat.rs")
+            .unwrap();
+        let long_body = format!("{} needle-token-end", "b".repeat(28 * 1024 - 32));
+        store
+            .index_message("a:2", "room-a", "Jürgen", &long_body)
+            .unwrap();
+
+        // Room B has a distinct message with the same keyword to verify room isolation
+        store
+            .index_message("b:1", "room-b", "Alice", "Café discussion in room-b")
+            .unwrap();
+
+        // Unicode, punctuation, and unmatched quotes must succeed without FTS5 syntax errors
+        assert_eq!(store.search_room_fts("room-a", "Café", 10).unwrap().len(), 1);
+        assert_eq!(store.search_room_fts("room-a", "日本語", 10).unwrap().len(), 1);
+        assert_eq!(store.search_room_fts("room-a", "dev-chat.rs", 10).unwrap().len(), 1);
+        assert_eq!(store.search_room_fts("room-a", "needle-token-end", 10).unwrap().len(), 1);
+        assert!(store.search_room_fts("room-a", "\"unclosed", 10).unwrap().is_empty());
+
+        // Empty query returns empty safely
+        assert!(store.search_room_fts("room-a", "   ", 10).unwrap().is_empty());
+
+        // Maximum allowed query length passes cleanly; 1 byte over fails cleanly without hurting index
+        let max_q = "a".repeat(MAX_FTS_QUERY_BYTES);
+        assert!(store.search_room_fts("room-a", &max_q, 10).is_ok());
+        assert!(matches!(
+            store.search_room_fts("room-a", &"a".repeat(MAX_FTS_QUERY_BYTES + 1), 10),
+            Err(StoreError::InvalidInput(_))
+        ));
+
+        // Room isolation
+        let room_b_hits = store.search_room_fts("room-b", "Café", 10).unwrap();
+        assert_eq!(room_b_hits.len(), 1);
+        assert_eq!(room_b_hits[0].message_id, "b:1");
+
+        // Deleting room-a removes room-a hits while preserving room-b
+        store.delete_room_messages("room-a").unwrap();
+        assert!(store.search_room_fts("room-a", "Café", 10).unwrap().is_empty());
+        assert_eq!(store.search_room_fts("room-b", "Café", 10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn interrupted_write_rollback_preserves_previous_workspace_across_reopen() {
+        let db_path = unique_temp_db_path("phase9_crash_rollback");
+        let original = r#"{"version":2,"rooms":{"r1":{"currentEpoch":2,"localNextSeq":4}}}"#;
+
+        {
+            let store = LocalStore::open(&db_path).unwrap();
+            store.save_workspace_json(original, 1_000).unwrap();
+
+            // Simulate an interrupted write transaction that drops before commit.
+            {
+                let tx = store.conn.unchecked_transaction().unwrap();
+                let partial_blob = store.vault.protect(br#"{"corrupt":true}"#).unwrap();
+                tx.execute(
+                    "UPDATE workspace_state SET protected_blob = ?1, updated_at_ms = 2000 WHERE id = 1",
+                    params![partial_blob],
+                )
+                .unwrap();
+                drop(tx);
+            }
+        }
+
+        // Reopen from disk after simulated crash and verify original committed state survived.
+        {
+            let reopened = LocalStore::open(&db_path).unwrap();
+            assert_eq!(reopened.load_workspace_json().unwrap().as_deref(), Some(original));
+        }
+
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(db_path.with_extension("db-wal"));
+        let _ = std::fs::remove_file(db_path.with_extension("db-shm"));
+    }
+
+    #[test]
+    fn indexes_and_searches_large_message_history_within_bounds() {
+        let db_path = unique_temp_db_path("phase13_perf_fts");
+        let store = LocalStore::open(&db_path).unwrap();
+
+        let index_start = std::time::Instant::now();
+        for seq in 1..=1000u32 {
+            let msg_id = format!("author-a:{seq}");
+            let body = if seq == 950 {
+                "Release audit sentinel message for latency benchmark".to_string()
+            } else {
+                format!("Routine encrypted LAN status update packet sequence #{seq}")
+            };
+            store
+                .index_message(&msg_id, "room-perf", "Alice", &body)
+                .unwrap();
+        }
+        store
+            .index_message(
+                "author-b:1",
+                "room-isolated",
+                "Bob",
+                "Release audit sentinel should remain isolated",
+            )
+            .unwrap();
+        let index_elapsed = index_start.elapsed();
+        assert!(
+            index_elapsed.as_secs() < 20,
+            "1000-message DPAPI+WAL FTS5 index exceeded latency budget: {index_elapsed:?}"
+        );
+
+        let search_start = std::time::Instant::now();
+        let hits = store
+            .search_room_fts("room-perf", "sentinel benchmark", 25)
+            .unwrap();
+        let search_elapsed = search_start.elapsed();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].message_id, "author-a:950");
+        assert!(
+            search_elapsed.as_millis() < 250,
+            "FTS5 room query exceeded sub-second latency budget: {search_elapsed:?}"
+        );
+
+        let isolated = store
+            .search_room_fts("room-isolated", "benchmark", 25)
+            .unwrap();
+        assert!(isolated.is_empty());
+
+        drop(store);
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(db_path.with_extension("db-wal"));
+        let _ = std::fs::remove_file(db_path.with_extension("db-shm"));
+    }
+
+    struct XorTestVault;
+    impl SecretVault for XorTestVault {
+        fn backend_name(&self) -> &'static str {
+            "xor-test-vault"
+        }
+        fn is_os_backed(&self) -> bool {
+            false
+        }
+        fn protect(&self, plaintext: &[u8]) -> Result<Vec<u8>, devchat_crypto::CryptoError> {
+            Ok(plaintext.iter().map(|b| b ^ 0x5A).collect())
+        }
+        fn unprotect(&self, ciphertext: &[u8]) -> Result<Vec<u8>, devchat_crypto::CryptoError> {
+            Ok(ciphertext.iter().map(|b| b ^ 0x5A).collect())
+        }
+    }
+
+    #[test]
+    fn supports_pluggable_cross_platform_vault() {
+        let vault = Arc::new(XorTestVault);
+        let store = LocalStore::open_in_memory_with_vault(vault).unwrap();
+        store
+            .save_workspace_json(r#"{"platform":"android-ready"}"#, 1234)
+            .unwrap();
+        assert_eq!(
+            store.load_workspace_json().unwrap().as_deref(),
+            Some(r#"{"platform":"android-ready"}"#)
+        );
+        store
+            .index_message("m:1", "r1", "Aria", "Android Keystore vault compatible")
+            .unwrap();
+        let hits = store.search_room_fts("r1", "Keystore", 10).unwrap();
+        assert_eq!(hits.len(), 1);
+    }
+}

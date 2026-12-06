@@ -1,0 +1,15 @@
+node_modules/
+build/
+dist/
+coverage/
+.DS_Store
+*.log
+.env*
+!.env.example
+target/
+src-tauri/gen/
+
+
+# ChatGPT webpage exports
+/ChatGPT.html
+/ChatGPT_files/
