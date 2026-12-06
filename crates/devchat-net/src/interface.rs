@@ -21,17 +21,22 @@ pub fn update_android_interfaces(
     let mut cleaned: Vec<NetworkInterfaceCandidate> = Vec::new();
     for mut item in candidates {
         let trimmed_ip = item.ipv4.trim().to_string();
-        if trimmed_ip.is_empty() || item.is_loopback || !item.is_up {
-            continue;
-        }
         let ipv6 = item
             .ipv6
             .take()
             .map(|v| v.trim().to_string())
             .filter(|v| is_usable_global_ipv6(v));
+        if (trimmed_ip.is_empty() && ipv6.is_none()) || item.is_loopback || !item.is_up {
+            continue;
+        }
         item.ipv4 = trimmed_ip.clone();
-        item.ipv6 = ipv6;
-        if seen.insert((item.name.clone(), trimmed_ip)) {
+        item.ipv6 = ipv6.clone();
+        let dedup_key = if !trimmed_ip.is_empty() {
+            trimmed_ip
+        } else {
+            ipv6.unwrap_or_default()
+        };
+        if seen.insert((item.name.clone(), dedup_key)) {
             cleaned.push(item);
             if cleaned.len() >= MAX_ANDROID_INTERFACE_CANDIDATES {
                 break;
@@ -139,13 +144,24 @@ mod tests {
                 is_up: true,
                 is_loopback: false,
             },
+            NetworkInterfaceCandidate {
+                name: "rmnet1".to_string(),
+                description: "Cellular IPv6-only".to_string(),
+                ipv4: "".to_string(),
+                ipv6: Some("2401:4900::99".to_string()),
+                is_up: true,
+                is_loopback: false,
+            },
         ]);
 
-        assert_eq!(updated.len(), 2);
+        assert_eq!(updated.len(), 3);
         assert_eq!(updated[0].name, "wlan0");
         assert_eq!(updated[0].ipv6, None);
         assert_eq!(updated[1].name, "rmnet0");
         assert_eq!(updated[1].ipv6.as_deref(), Some("2401:4900::1"));
-        assert_eq!(cached_android_interfaces().len(), 2);
+        assert_eq!(updated[2].name, "rmnet1");
+        assert_eq!(updated[2].ipv4, "");
+        assert_eq!(updated[2].ipv6.as_deref(), Some("2401:4900::99"));
+        assert_eq!(cached_android_interfaces().len(), 3);
     }
 }

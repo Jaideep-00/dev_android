@@ -942,12 +942,21 @@ export default function App() {
     window.addEventListener('focus', onNetworkChange);
     window.addEventListener('online', onNetworkChange);
     window.addEventListener('offline', onNetworkChange);
+    let unlistenTopNet: (() => void) | null = null;
+    if (isAndroidRuntime()) {
+      void subscribeNativeNetworkChanged(() => {
+        void refreshLanReachability();
+      }).then((u) => {
+        unlistenTopNet = u;
+      });
+    }
     return () => {
       window.clearTimeout(bootFollowup);
       window.clearInterval(interval);
       window.removeEventListener('focus', onNetworkChange);
       window.removeEventListener('online', onNetworkChange);
       window.removeEventListener('offline', onNetworkChange);
+      unlistenTopNet?.();
     };
   }, [refreshLanReachability]);
 
@@ -4812,6 +4821,11 @@ export default function App() {
     if (storageRecovery) {
       throw new Error(
         'Cannot create a new workspace while existing local storage is awaiting recovery or reset.',
+      );
+    }
+    if (typeof crypto === 'undefined' || !crypto.subtle) {
+      throw new Error(
+        'WebCrypto (crypto.subtle) is unavailable in this WebView context. Ensure HTTPS origin (https://tauri.localhost) is active.',
       );
     }
     const fresh = await createInitialWorkspace(newName, lanReachability.primaryAddr ?? '');

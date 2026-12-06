@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="devchat_bg">#0E1017</color>
+    <color name="devchat_surface">#161923</color>
+    <color name="devchat_accent">#5B6CFA</color>
+    <color name="devchat_fg">#F5F6FA</color>
+</resources>

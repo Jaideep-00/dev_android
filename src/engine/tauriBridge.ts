@@ -23,6 +23,7 @@ export interface NativeRuntimeInfo {
   dpapiEnabled: boolean;
   osVaultEnabled?: boolean;
   vaultBackend?: string;
+  vaultError?: string | null;
   dbPath: string;
   lanIp: string | null;
   udpPort: number;

@@ -704,13 +704,18 @@ export function DiagnosticsScreen({
                   </div>
                   <div className="flex items-center justify-between gap-3">
                     <dt style={{ color: 'var(--muted)' }}>Local vault</dt>
-                    <dd className="m-0 font-medium text-right">
+                    <dd
+                      className="m-0 font-medium text-right"
+                      style={{ color: nativeInfo?.vaultError ? 'var(--danger)' : 'inherit' }}
+                    >
                       {nativeInfo
-                        ? nativeInfo.vaultBackend === 'android-keystore' || nativeInfo.platform === 'android'
-                          ? 'Android Keystore sealed'
-                          : nativeInfo.osVaultEnabled || nativeInfo.dpapiEnabled
-                            ? 'Windows DPAPI sealed'
-                            : 'SQLite local store'
+                        ? nativeInfo.vaultError
+                          ? nativeInfo.vaultError
+                          : nativeInfo.vaultBackend === 'android-keystore' || nativeInfo.platform === 'android'
+                            ? 'Android Keystore sealed'
+                            : nativeInfo.osVaultEnabled || nativeInfo.dpapiEnabled
+                              ? 'Windows DPAPI sealed'
+                              : 'SQLite local store'
                         : 'Browser AES-GCM vault'}
                     </dd>
                   </div>

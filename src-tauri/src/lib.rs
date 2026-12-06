@@ -48,6 +48,7 @@ struct CliStagedFilePayload {
 struct AppState {
     store: Mutex<Result<LocalStore, String>>,
     db_path: PathBuf,
+    vault_error: Mutex<Option<String>>,
     lan_mesh: Arc<RwLock<Option<LanMeshHandle>>>,
     lan_mesh_error: Arc<RwLock<Option<String>>>,
     bulk_tcp: Arc<RwLock<Option<BulkTcpHandle>>>,
@@ -227,6 +228,7 @@ struct RuntimeInfo {
     dpapi_enabled: bool,
     os_vault_enabled: bool,
     vault_backend: String,
+    vault_error: Option<String>,
     db_path: String,
     lan_ip: Option<String>,
     udp_port: u16,
@@ -255,27 +257,73 @@ struct IncomingP2pEvent {
     source_addr: String,
 }
 
-fn load_or_create_p2p_secret_key(db_path: &Path) -> [u8; 32] {
+fn load_or_create_p2p_secret_key(db_path: &Path) -> ([u8; 32], Option<String>) {
     let key_path = db_path.with_file_name("devchat_p2p.key");
     let vault = platform_default_vault();
-    if let Ok(sealed) = std::fs::read(&key_path) {
-        if let Ok(raw) = vault.unprotect(&sealed) {
-            if let Ok(arr) = <[u8; 32]>::try_from(raw.as_slice()) {
-                return arr;
+    if key_path.exists() {
+        match std::fs::read(&key_path) {
+            Ok(sealed) => match vault.unprotect(&sealed) {
+                Ok(raw) => match <[u8; 32]>::try_from(raw.as_slice()) {
+                    Ok(arr) => return (arr, None),
+                    Err(_) => {
+                        let mut ephemeral = [0u8; 32];
+                        rand::thread_rng().fill_bytes(&mut ephemeral);
+                        return (
+                            ephemeral,
+                            Some("Sealed P2P transport key has invalid length; existing key file preserved.".to_string()),
+                        );
+                    }
+                },
+                Err(e) => {
+                    let mut ephemeral = [0u8; 32];
+                    rand::thread_rng().fill_bytes(&mut ephemeral);
+                    return (
+                        ephemeral,
+                        Some(format!("Unable to unlock sealed P2P transport key ({e}); existing key preserved.")),
+                    );
+                }
+            },
+            Err(e) => {
+                let mut ephemeral = [0u8; 32];
+                rand::thread_rng().fill_bytes(&mut ephemeral);
+                return (
+                    ephemeral,
+                    Some(format!("Unable to read P2P transport key ({e}).")),
+                );
             }
         }
     }
+
     let mut fresh = [0u8; 32];
     rand::thread_rng().fill_bytes(&mut fresh);
-    if vault.is_os_backed() {
-        if let Ok(sealed) = vault.protect(&fresh) {
+    if !vault.is_os_backed() {
+        return (
+            fresh,
+            Some("OS-backed Keystore/DPAPI vault unavailable; P2P key is ephemeral.".to_string()),
+        );
+    }
+    match vault.protect(&fresh) {
+        Ok(sealed) => {
             if let Some(parent) = key_path.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
-            let _ = std::fs::write(&key_path, sealed);
+            let tmp_path = key_path.with_file_name("devchat_p2p.key.tmp");
+            if let Err(e) = std::fs::write(&tmp_path, &sealed)
+                .and_then(|_| std::fs::rename(&tmp_path, &key_path).or_else(|_| std::fs::write(&key_path, &sealed)))
+            {
+                let _ = std::fs::remove_file(&tmp_path);
+                return (
+                    fresh,
+                    Some(format!("Unable to persist sealed P2P transport key ({e}).")),
+                );
+            }
+            (fresh, None)
         }
+        Err(e) => (
+            fresh,
+            Some(format!("Unable to seal P2P transport key via OS vault ({e}).")),
+        ),
     }
-    fresh
 }
 
 fn validate_relay_config(cfg: &RelayConfig) -> Result<(), String> {
@@ -335,6 +383,11 @@ async fn get_runtime_info(state: State<'_, AppState>) -> Result<RuntimeInfo, Str
     };
     let relay_cfg = state.p2p_relay_config.read().await.clone();
     let vault = platform_default_vault();
+    let vault_error = state
+        .vault_error
+        .lock()
+        .ok()
+        .and_then(|g| g.clone());
 
     Ok(RuntimeInfo {
         platform: std::env::consts::OS.to_string(),
@@ -342,8 +395,15 @@ async fn get_runtime_info(state: State<'_, AppState>) -> Result<RuntimeInfo, Str
         dpapi_enabled: is_dpapi_active(),
         os_vault_enabled: vault.is_os_backed(),
         vault_backend: vault.backend_name().to_string(),
+        vault_error,
         db_path: redacted_db_filename(&state.db_path),
-        lan_ip: chosen.map(|c| c.ipv4),
+        lan_ip: chosen.and_then(|c| {
+            if !c.ipv4.trim().is_empty() {
+                Some(c.ipv4)
+            } else {
+                c.ipv6
+            }
+        }),
         udp_port: port,
         bulk_tcp_port,
         endpoint_id,
@@ -381,11 +441,25 @@ fn clear_workspace(state: State<'_, AppState>) -> Result<(), String> {
     match guard.as_ref() {
         Ok(store) => store.clear_workspace().map_err(|e| e.to_string()),
         Err(_) => {
-            if state.db_path.exists() {
-                std::fs::remove_file(&state.db_path).map_err(|e| e.to_string())?;
+            for candidate in [
+                state.db_path.clone(),
+                state.db_path.with_file_name("devchat.db-wal"),
+                state.db_path.with_file_name("devchat.db-shm"),
+                state.db_path.with_file_name("devchat_p2p.key"),
+            ] {
+                if candidate.exists() {
+                    let _ = std::fs::remove_file(&candidate);
+                }
+            }
+            #[cfg(target_os = "android")]
+            {
+                let _ = devchat_crypto::android_keystore::delete_vault_dek();
             }
             let reopened = LocalStore::open(&state.db_path).map_err(|e| e.to_string())?;
             *guard = Ok(reopened);
+            if let Ok(mut err_guard) = state.vault_error.lock() {
+                *err_guard = None;
+            }
             Ok(())
         }
     }
@@ -777,7 +851,7 @@ async fn scan_qr_code() -> Result<Option<String>, String> {
     }
 }
 
-const MAX_SAF_EXPORT_BYTES: usize = 64 * 1024 * 1024;
+const MAX_SAF_EXPORT_BYTES: usize = 100 * 1024 * 1024;
 
 #[tauri::command]
 async fn save_file_saf(
@@ -801,7 +875,7 @@ async fn save_file_saf(
         .decode(bytes_base64.trim())
         .map_err(|_| "Invalid base64 payload for file export.".to_string())?;
     if bytes.is_empty() || bytes.len() > MAX_SAF_EXPORT_BYTES {
-        return Err("Export payload size is empty or exceeds 64 MiB limit.".to_string());
+        return Err("Export payload size is empty or exceeds 100 MiB limit.".to_string());
     }
     #[cfg(target_os = "android")]
     {
@@ -893,13 +967,19 @@ pub fn run() {
         .setup(move |app| {
             let app_handle = app.handle().clone();
             let db_path = resolve_db_path(&app_handle);
-            let p2p_secret_key = load_or_create_p2p_secret_key(&db_path);
+            let (p2p_secret_key, p2p_vault_error) = load_or_create_p2p_secret_key(&db_path);
             let store = LocalStore::open(&db_path)
                 .map_err(|e| format!("Failed to open protected local database: {e}"));
+            let initial_vault_error = store
+                .as_ref()
+                .err()
+                .cloned()
+                .or(p2p_vault_error);
 
             app.manage(AppState {
                 store: Mutex::new(store),
                 db_path,
+                vault_error: Mutex::new(initial_vault_error),
                 lan_mesh,
                 lan_mesh_error,
                 bulk_tcp,

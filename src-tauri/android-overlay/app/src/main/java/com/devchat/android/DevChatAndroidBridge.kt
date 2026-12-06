@@ -1,0 +1,421 @@
+package com.devchat.android
+
+import android.Manifest
+import android.app.Activity
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.ConnectivityManager
+import android.net.LinkProperties
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.wifi.WifiManager
+import android.os.Build
+import androidx.annotation.Keep
+import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
+import org.json.JSONArray
+import org.json.JSONObject
+import java.lang.ref.WeakReference
+import java.net.Inet4Address
+import java.net.Inet6Address
+import java.util.concurrent.Executors
+
+/**
+ * Central Android native platform bridge invoked from Rust via JNI and from MainActivity.
+ * Handles ConnectivityManager callbacks, WifiManager.MulticastLock, SAF exports, QR scanner
+ * activity handoff, notifications, and foreground transfer lifecycle.
+ */
+@Keep
+object DevChatAndroidBridge {
+    private const val MSG_CHANNEL_ID = "devchat_messages"
+    private val ioExecutor = Executors.newSingleThreadExecutor()
+    private val lock = Any()
+
+    private var activityRef: WeakReference<MainActivity>? = null
+    private var connectivityRegistered = false
+    private var multicastLock: WifiManager.MulticastLock? = null
+    private var multicastDesired = false
+    private var isForeground = true
+
+    @Volatile
+    private var pendingSafRequestId: String? = null
+
+    fun attachActivity(activity: MainActivity) {
+        synchronized(lock) {
+            activityRef = WeakReference(activity)
+            registerConnectivityCallbacksLocked(activity.applicationContext)
+        }
+        pushNetworkSnapshot(activity.applicationContext)
+    }
+
+    fun onHostLifecycle(context: Context, foreground: Boolean) {
+        synchronized(lock) {
+            isForeground = foreground
+            if (!foreground) {
+                releaseMulticastLockLocked()
+            } else if (multicastDesired) {
+                acquireMulticastLockLocked(context.applicationContext)
+            }
+        }
+        if (foreground) {
+            pushNetworkSnapshot(context.applicationContext)
+        }
+        try {
+            nativeOnLifecycleEvent(if (foreground) "foreground" else "background")
+        } catch (_: UnsatisfiedLinkError) {
+            // Native library not loaded yet
+        }
+    }
+
+    private fun registerConnectivityCallbacksLocked(appContext: Context) {
+        if (connectivityRegistered) return
+        val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            ?: return
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                pushNetworkSnapshot(appContext)
+            }
+
+            override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+                pushNetworkSnapshot(appContext)
+            }
+
+            override fun onCapabilitiesChanged(
+                network: Network,
+                networkCapabilities: NetworkCapabilities,
+            ) {
+                pushNetworkSnapshot(appContext)
+            }
+
+            override fun onLost(network: Network) {
+                pushNetworkSnapshot(appContext)
+            }
+        }
+        try {
+            cm.registerDefaultNetworkCallback(callback)
+            connectivityRegistered = true
+        } catch (_: Throwable) {
+            // Fallback gracefully if device denies callback registration
+        }
+    }
+
+    fun pushNetworkSnapshot(context: Context) {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            ?: return
+        val array = JSONArray()
+        val seen = HashSet<String>()
+
+        val networks = ArrayList<Network>()
+        cm.activeNetwork?.let { networks.add(it) }
+        @Suppress("DEPRECATION")
+        for (net in cm.allNetworks) {
+            if (!networks.contains(net)) {
+                networks.add(net)
+            }
+        }
+
+        for (network in networks) {
+            val caps = cm.getNetworkCapabilities(network) ?: continue
+            if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
+                continue
+            }
+            val linkProps = cm.getLinkProperties(network) ?: continue
+            val ifaceName = linkProps.interfaceName ?: "android0"
+
+            var ipv4: String? = null
+            var ipv6: String? = null
+            for (linkAddr in linkProps.linkAddresses) {
+                val addr = linkAddr.address
+                if (addr.isLoopbackAddress) continue
+                when (addr) {
+                    is Inet4Address -> if (ipv4 == null) ipv4 = addr.hostAddress
+                    is Inet6Address -> {
+                        if (!addr.isLinkLocalAddress && !addr.isMulticastAddress && ipv6 == null) {
+                            ipv6 = addr.hostAddress?.substringBefore('%')
+                        }
+                    }
+                }
+            }
+            val chosenV4 = ipv4
+            if (chosenV4 == null && ipv6 == null) continue
+            val dedupKey = "$ifaceName|${chosenV4 ?: ipv6}"
+            if (!seen.add(dedupKey)) continue
+
+            val transportLabel = when {
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "Wi-Fi"
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "Ethernet"
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "Cellular"
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) -> "VPN"
+                else -> "Android Network"
+            }
+
+            val obj = JSONObject().apply {
+                put("name", ifaceName)
+                put("description", "$transportLabel ($ifaceName)")
+                put("ipv4", chosenV4 ?: "")
+                put("ipv6", ipv6 ?: JSONObject.NULL)
+                put("isUp", true)
+                put("isLoopback", false)
+            }
+            array.put(obj)
+        }
+
+        try {
+            nativeUpdateNetworkInterfaces(array.toString())
+        } catch (_: UnsatisfiedLinkError) {
+            // Native library not loaded yet
+        }
+    }
+
+    @Keep
+    @JvmStatic
+    fun setLanMulticastLock(context: Context, acquire: Boolean): Boolean {
+        val appCtx = context.applicationContext ?: context
+        synchronized(lock) {
+            multicastDesired = acquire
+            return if (acquire && isForeground) {
+                acquireMulticastLockLocked(appCtx)
+            } else {
+                releaseMulticastLockLocked()
+                false
+            }
+        }
+    }
+
+    private fun acquireMulticastLockLocked(appCtx: Context): Boolean {
+        return try {
+            val wifi = appCtx.getSystemService(Context.WIFI_SERVICE) as? WifiManager ?: return false
+            val existing = multicastLock ?: wifi.createMulticastLock("devchat-lan-discovery").apply {
+                setReferenceCounted(false)
+                multicastLock = this
+            }
+            if (!existing.isHeld) {
+                existing.acquire()
+            }
+            existing.isHeld
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun releaseMulticastLockLocked() {
+        try {
+            multicastLock?.let { lockObj ->
+                if (lockObj.isHeld) {
+                    lockObj.release()
+                }
+            }
+        } catch (_: Throwable) {
+            // ignore
+        }
+    }
+
+    @Keep
+    @JvmStatic
+    fun startQrScanner(context: Context, requestId: String) {
+        val activity = activityRef?.get()
+        val intent = Intent(activity ?: context, QrScannerActivity::class.java).apply {
+            putExtra(QrScannerActivity.EXTRA_REQUEST_ID, requestId)
+            if (activity == null) {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+        }
+        if (activity != null) {
+            activity.runOnUiThread {
+                activity.startActivity(intent)
+            }
+        } else {
+            context.startActivity(intent)
+        }
+    }
+
+    fun deliverQrResult(requestId: String, ok: Boolean, valueOrError: String) {
+        try {
+            nativeOnQrScanResult(requestId, ok, valueOrError)
+        } catch (_: Throwable) {
+            // ignore
+        }
+    }
+
+    @Keep
+    @JvmStatic
+    fun startSafSave(context: Context, requestId: String, filename: String, mimeType: String) {
+        val activity = activityRef?.get()
+        if (activity == null) {
+            nativeOnSafSaveResult(requestId, false, false, "DevChat window is not active.")
+            return
+        }
+        synchronized(lock) {
+            if (pendingSafRequestId != null) {
+                nativeOnSafSaveResult(requestId, false, false, "Another file save dialog is already open.")
+                return
+            }
+            pendingSafRequestId = requestId
+        }
+        activity.runOnUiThread {
+            try {
+                activity.launchSafCreateDocument(filename, mimeType)
+            } catch (t: Throwable) {
+                synchronized(lock) {
+                    pendingSafRequestId = null
+                }
+                nativeOnSafSaveResult(requestId, false, false, t.message ?: "Unable to launch file picker.")
+            }
+        }
+    }
+
+    fun completeSafSave(activity: Activity, uri: android.net.Uri?) {
+        val reqId = synchronized(lock) {
+            val current = pendingSafRequestId
+            pendingSafRequestId = null
+            current
+        } ?: return
+
+        if (uri == null) {
+            nativeOnSafSaveResult(reqId, true, false, "")
+            return
+        }
+
+        val resolver = activity.contentResolver
+        ioExecutor.execute {
+            try {
+                val payload = nativeTakeSafPayload(reqId)
+                if (payload == null) {
+                    nativeOnSafSaveResult(reqId, false, false, "File payload expired before write.")
+                    return@execute
+                }
+                val stream = resolver.openOutputStream(uri)
+                    ?: throw IllegalStateException("Unable to open destination document stream.")
+                stream.use { out ->
+                    out.write(payload)
+                    out.flush()
+                }
+                nativeOnSafSaveResult(reqId, true, true, "")
+            } catch (t: Throwable) {
+                nativeOnSafSaveResult(reqId, false, false, t.message ?: "Failed writing document.")
+            }
+        }
+    }
+
+    @Keep
+    @JvmStatic
+    fun showNotification(
+        context: Context,
+        notificationId: Int,
+        title: String,
+        body: String,
+        channel: String,
+    ) {
+        val appCtx = context.applicationContext ?: context
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(
+                appCtx,
+                Manifest.permission.POST_NOTIFICATIONS,
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) return
+        }
+        val nm = appCtx.getSystemService(NotificationManager::class.java) ?: return
+        val channelId = if (channel == "transfers") {
+            DevChatForegroundService.ensureChannel(appCtx)
+            DevChatForegroundService.CHANNEL_ID
+        } else {
+            ensureMessageChannel(nm)
+            MSG_CHANNEL_ID
+        }
+
+        val openIntent = Intent(appCtx, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val pending = PendingIntent.getActivity(
+            appCtx,
+            notificationId,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+
+        val notification = NotificationCompat.Builder(appCtx, channelId)
+            .setSmallIcon(R.drawable.ic_stat_devchat)
+            .setContentTitle(title)
+            .setContentText(body)
+            .setAutoCancel(true)
+            .setOnlyAlertOnce(true)
+            .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .setContentIntent(pending)
+            .build()
+        nm.notify(notificationId, notification)
+    }
+
+    private fun ensureMessageChannel(nm: NotificationManager) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && nm.getNotificationChannel(MSG_CHANNEL_ID) == null) {
+            val channel = NotificationChannel(
+                MSG_CHANNEL_ID,
+                "DevChat Activity",
+                NotificationManager.IMPORTANCE_DEFAULT,
+            ).apply {
+                description = "Peer-to-peer room activity alerts (privacy-protected by default)."
+            }
+            nm.createNotificationChannel(channel)
+        }
+    }
+
+    @Keep
+    @JvmStatic
+    fun setTransferForegroundService(
+        context: Context,
+        active: Boolean,
+        title: String,
+        progressText: String,
+        progressPct: Int,
+    ) {
+        val appCtx = context.applicationContext ?: context
+        if (active && !synchronized(lock) { isForeground }) {
+            return
+        }
+        val intent = Intent(appCtx, DevChatForegroundService::class.java).apply {
+            action = if (active) {
+                DevChatForegroundService.ACTION_START_OR_UPDATE
+            } else {
+                DevChatForegroundService.ACTION_STOP
+            }
+            putExtra(DevChatForegroundService.EXTRA_TITLE, title)
+            putExtra(DevChatForegroundService.EXTRA_PROGRESS_TEXT, progressText)
+            putExtra(DevChatForegroundService.EXTRA_PROGRESS_PCT, progressPct)
+        }
+        try {
+            if (active && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                ContextCompat.startForegroundService(appCtx, intent)
+            } else if (!active) {
+                appCtx.stopService(intent)
+            } else {
+                appCtx.startService(intent)
+            }
+        } catch (_: Throwable) {
+            // Android 12+ may restrict starting FGS while app is backgrounded
+        }
+    }
+
+    @Keep
+    @JvmStatic
+    external fun nativeUpdateNetworkInterfaces(interfacesJson: String)
+
+    @Keep
+    @JvmStatic
+    external fun nativeOnLifecycleEvent(state: String)
+
+    @Keep
+    @JvmStatic
+    external fun nativeOnQrScanResult(requestId: String, ok: Boolean, valueOrError: String)
+
+    @Keep
+    @JvmStatic
+    external fun nativeTakeSafPayload(requestId: String): ByteArray?
+
+    @Keep
+    @JvmStatic
+    external fun nativeOnSafSaveResult(requestId: String, ok: Boolean, saved: Boolean, error: String)
+}
