@@ -178,6 +178,8 @@ import {
   subscribeCliFileOffers,
   subscribeNativeLifecycle,
   subscribeNativeNetworkChanged,
+  subscribeNativeP2pStatus,
+  subscribeTransferServiceStatus,
   syncNativePeerRelayMembers,
   takeCliStagedFile,
   validateNativeLocalhostShare,
@@ -367,6 +369,8 @@ export default function App() {
   };
 
   const collabPublishQueueRef = useRef<Map<RoomId, Promise<void>>>(new Map());
+  const androidForegroundRef = useRef(true);
+  const prevActiveTransferIdsRef = useRef<Set<string>>(new Set());
   const nextCollabSeqRef = useRef<Record<RoomId, number>>({});
   const pendingCollabWireRef = useRef<
     Record<RoomId, Array<{ senderId: AuthorId; wireEvent: LanWireCollabEvent }>>
@@ -2413,6 +2417,17 @@ export default function App() {
 
     let unlistenNet: (() => void) | null = null;
     let unlistenLifecycle: (() => void) | null = null;
+    let unlistenP2pStatus: (() => void) | null = null;
+    let unlistenTransferSvc: (() => void) | null = null;
+    if (isTauriRuntime()) {
+      void subscribeNativeP2pStatus((status) => {
+        if (status.error) {
+          setComposerNotice(status.error);
+        }
+      }).then((u) => {
+        unlistenP2pStatus = u;
+      });
+    }
     if (isAndroidRuntime()) {
       void acquireLanMulticastLock(!allPeersOffline);
       void subscribeNativeNetworkChanged(() => {
@@ -2424,6 +2439,7 @@ export default function App() {
         unlistenNet = u;
       });
       void subscribeNativeLifecycle((state) => {
+        androidForegroundRef.current = state === 'foreground';
         if (state === 'foreground') {
           void acquireLanMulticastLock(!stateRef.current.allPeersOffline);
           if (!stateRef.current.allPeersOffline) {
@@ -2436,6 +2452,13 @@ export default function App() {
       }).then((u) => {
         unlistenLifecycle = u;
       });
+      void subscribeTransferServiceStatus((status) => {
+        if ((status.state === 'blocked' || status.state === 'timed_out') && status.detail) {
+          setComposerNotice(status.detail);
+        }
+      }).then((u) => {
+        unlistenTransferSvc = u;
+      });
     }
 
     if (allPeersOffline) {
@@ -2444,6 +2467,8 @@ export default function App() {
         window.removeEventListener('offline', onBrowserOffline);
         unlistenNet?.();
         unlistenLifecycle?.();
+        unlistenP2pStatus?.();
+        unlistenTransferSvc?.();
         if (isAndroidRuntime()) {
           void acquireLanMulticastLock(false);
         }
@@ -2620,6 +2645,8 @@ export default function App() {
       window.clearInterval(fileStallTimer);
       unlistenNet?.();
       unlistenLifecycle?.();
+      unlistenP2pStatus?.();
+      unlistenTransferSvc?.();
       if (isAndroidRuntime()) {
         void acquireLanMulticastLock(false);
       }
@@ -2693,9 +2720,51 @@ export default function App() {
 
   useEffect(() => {
     if (!isAndroidRuntime()) return;
-    const activeTransfers = Object.values(transferViews).filter(
+    const allViews = Object.values(transferViews);
+    const activeTransfers = allViews.filter(
       (v) => v.status === 'transferring' || v.status === 'verifying',
     );
+    const activeIds = new Set(activeTransfers.map((v) => v.fileId));
+
+    // Surface honest background transfer status if an active transfer paused, failed, cancelled, or completed.
+    if (!androidForegroundRef.current) {
+      for (const prevId of prevActiveTransferIdsRef.current) {
+        if (activeIds.has(prevId)) continue;
+        const finished = transferViews[prevId];
+        if (!finished) continue;
+        if (finished.status === 'completed') {
+          void showAndroidNotification({
+            notificationId: 41743,
+            title: 'Encrypted transfer complete',
+            body: `${finished.sanitizedName} verified`,
+            channel: 'transfers',
+          });
+        } else if (finished.status === 'paused') {
+          void showAndroidNotification({
+            notificationId: 41743,
+            title: 'Encrypted transfer paused',
+            body: `${finished.sanitizedName} paused`,
+            channel: 'transfers',
+          });
+        } else if (finished.status === 'cancelled') {
+          void showAndroidNotification({
+            notificationId: 41743,
+            title: 'Encrypted transfer cancelled',
+            body: `${finished.sanitizedName} was cancelled`,
+            channel: 'transfers',
+          });
+        } else if (finished.status === 'failed') {
+          void showAndroidNotification({
+            notificationId: 41743,
+            title: 'Encrypted transfer interrupted',
+            body: finished.error || `${finished.sanitizedName} failed before completion`,
+            channel: 'transfers',
+          });
+        }
+      }
+    }
+    prevActiveTransferIdsRef.current = activeIds;
+
     if (activeTransfers.length === 0) {
       void setTransferForegroundService({
         active: false,

@@ -57,8 +57,8 @@ class DevChatForegroundService : Service() {
     }
 
     override fun onTimeout(startId: Int, fgsType: Int) {
-        // Android 15+ enforces a time limit on dataSync foreground services; stop cleanly to avoid RemoteServiceException.
-        DevChatAndroidBridge.onForegroundServiceStopped()
+        // Android 15+ enforces a time limit on dataSync foreground services; notify UI and stop cleanly.
+        DevChatAndroidBridge.onForegroundServiceTimeout(applicationContext)
         stopForegroundCompat()
         stopSelf(startId)
     }

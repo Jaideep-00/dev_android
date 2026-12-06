@@ -1,5 +1,4 @@
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 
 use devchat_core::types::NetworkInterfaceCandidate;
 use devchat_net::{update_android_interfaces, IrohMeshHandle};
@@ -10,13 +9,10 @@ use serde::Serialize;
 use tauri::Emitter;
 use tokio::sync::{oneshot, RwLock};
 
+use crate::android_request_registry::{qr_registry, saf_registry};
+
 static ANDROID_APP_HANDLE: OnceLock<tauri::AppHandle> = OnceLock::new();
 static ANDROID_P2P_MESH: OnceLock<Arc<RwLock<Option<IrohMeshHandle>>>> = OnceLock::new();
-static PENDING_QR_SCANS: OnceLock<Mutex<HashMap<String, oneshot::Sender<Result<Option<String>, String>>>>> =
-    OnceLock::new();
-static PENDING_SAF_SAVES: OnceLock<Mutex<HashMap<String, oneshot::Sender<Result<bool, String>>>>> =
-    OnceLock::new();
-static PENDING_SAF_PAYLOADS: OnceLock<Mutex<HashMap<String, Vec<u8>>>> = OnceLock::new();
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -30,16 +26,11 @@ struct AndroidNetworkChangedEvent {
     interfaces: Vec<NetworkInterfaceCandidate>,
 }
 
-fn qr_map() -> &'static Mutex<HashMap<String, oneshot::Sender<Result<Option<String>, String>>>> {
-    PENDING_QR_SCANS.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn saf_save_map() -> &'static Mutex<HashMap<String, oneshot::Sender<Result<bool, String>>>> {
-    PENDING_SAF_SAVES.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn saf_payload_map() -> &'static Mutex<HashMap<String, Vec<u8>>> {
-    PENDING_SAF_PAYLOADS.get_or_init(|| Mutex::new(HashMap::new()))
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AndroidTransferServiceEvent {
+    state: String,
+    detail: String,
 }
 
 pub fn register_android_runtime(
@@ -192,12 +183,7 @@ pub fn set_lan_multicast_lock(acquire: bool) -> Result<bool, String> {
 pub async fn start_qr_scanner() -> Result<Option<String>, String> {
     let request_id = next_request_id("qr");
     let (tx, rx) = oneshot::channel();
-    {
-        let mut guard = qr_map()
-            .lock()
-            .map_err(|_| "QR scan state lock error.".to_string())?;
-        guard.insert(request_id.clone(), tx);
-    }
+    qr_registry().insert(request_id.clone(), tx)?;
 
     if let Err(err) = with_bridge_class(|env, cls, ctx| {
         let jreq = env.new_string(&request_id).map_err(|e| e.to_string())?;
@@ -210,9 +196,7 @@ pub async fn start_qr_scanner() -> Result<Option<String>, String> {
         .map_err(|e| format!("startQrScanner failed: {e}"))?;
         Ok(())
     }) {
-        if let Ok(mut guard) = qr_map().lock() {
-            guard.remove(&request_id);
-        }
+        qr_registry().cancel(&request_id);
         return Err(err);
     }
 
@@ -220,9 +204,7 @@ pub async fn start_qr_scanner() -> Result<Option<String>, String> {
         Ok(Ok(res)) => res,
         Ok(Err(_)) => Err("QR scan aborted.".to_string()),
         Err(_) => {
-            if let Ok(mut guard) = qr_map().lock() {
-                guard.remove(&request_id);
-            }
+            qr_registry().cancel(&request_id);
             let _ = with_bridge_class(|env, cls, ctx| {
                 let jreq = env.new_string(&request_id).map_err(|e| e.to_string())?;
                 env.call_static_method(
@@ -246,18 +228,7 @@ pub async fn save_file_via_saf(
 ) -> Result<bool, String> {
     let request_id = next_request_id("saf");
     let (tx, rx) = oneshot::channel();
-    {
-        let mut payloads = saf_payload_map()
-            .lock()
-            .map_err(|_| "SAF payload lock error.".to_string())?;
-        payloads.insert(request_id.clone(), bytes);
-    }
-    {
-        let mut saves = saf_save_map()
-            .lock()
-            .map_err(|_| "SAF save state lock error.".to_string())?;
-        saves.insert(request_id.clone(), tx);
-    }
+    saf_registry().register(request_id.clone(), bytes, tx)?;
 
     if let Err(err) = with_bridge_class(|env, cls, ctx| {
         let jreq = env.new_string(&request_id).map_err(|e| e.to_string())?;
@@ -277,26 +248,17 @@ pub async fn save_file_via_saf(
         .map_err(|e| format!("startSafSave failed: {e}"))?;
         Ok(())
     }) {
-        if let Ok(mut saves) = saf_save_map().lock() {
-            saves.remove(&request_id);
-        }
-        if let Ok(mut payloads) = saf_payload_map().lock() {
-            payloads.remove(&request_id);
-        }
+        saf_registry().cleanup_expired(&request_id);
         return Err(err);
     }
 
     let outcome = tokio::time::timeout(std::time::Duration::from_secs(300), rx).await;
-    if let Ok(mut payloads) = saf_payload_map().lock() {
-        payloads.remove(&request_id);
-    }
+    saf_registry().purge_payload(&request_id);
     match outcome {
         Ok(Ok(res)) => res,
         Ok(Err(_)) => Err("File save dialog aborted.".to_string()),
         Err(_) => {
-            if let Ok(mut saves) = saf_save_map().lock() {
-                saves.remove(&request_id);
-            }
+            saf_registry().cleanup_expired(&request_id);
             let _ = with_bridge_class(|env, cls, ctx| {
                 let jreq = env.new_string(&request_id).map_err(|e| e.to_string())?;
                 env.call_static_method(
@@ -424,6 +386,32 @@ pub extern "system" fn Java_com_devchat_android_DevChatAndroidBridge_nativeOnLif
 }
 
 #[no_mangle]
+pub extern "system" fn Java_com_devchat_android_DevChatAndroidBridge_nativeOnTransferServiceEvent(
+    mut env: JNIEnv,
+    _class: JClass,
+    state: JString,
+    detail: JString,
+) {
+    let Ok(raw_state) = env.get_string(&state).map(String::from) else {
+        return;
+    };
+    let normalized = match raw_state.as_str() {
+        "active" | "stopped" | "blocked" | "timed_out" => raw_state,
+        _ => return,
+    };
+    let detail_str = env.get_string(&detail).map(String::from).unwrap_or_default();
+    if let Some(app) = ANDROID_APP_HANDLE.get() {
+        let _ = app.emit(
+            "devchat://transfer-service-status",
+            AndroidTransferServiceEvent {
+                state: normalized,
+                detail: detail_str,
+            },
+        );
+    }
+}
+
+#[no_mangle]
 pub extern "system" fn Java_com_devchat_android_DevChatAndroidBridge_nativeOnQrScanResult(
     mut env: JNIEnv,
     _class: JClass,
@@ -438,23 +426,21 @@ pub extern "system" fn Java_com_devchat_android_DevChatAndroidBridge_nativeOnQrS
         .get_string(&value_or_error)
         .map(String::from)
         .unwrap_or_default();
-    let tx = qr_map().lock().ok().and_then(|mut m| m.remove(&req_id));
-    if let Some(sender) = tx {
-        if ok == JNI_TRUE {
-            let trimmed = val.trim().to_string();
-            let _ = sender.send(Ok(if trimmed.is_empty() {
-                None
-            } else {
-                Some(trimmed)
-            }));
+    let outcome = if ok == JNI_TRUE {
+        let trimmed = val.trim().to_string();
+        Ok(if trimmed.is_empty() {
+            None
         } else {
-            let _ = sender.send(Err(if val.is_empty() {
-                "QR scan failed.".to_string()
-            } else {
-                val
-            }));
-        }
-    }
+            Some(trimmed)
+        })
+    } else {
+        Err(if val.is_empty() {
+            "QR scan failed.".to_string()
+        } else {
+            val
+        })
+    };
+    qr_registry().complete(&req_id, outcome);
 }
 
 #[no_mangle]
@@ -466,14 +452,14 @@ pub extern "system" fn Java_com_devchat_android_DevChatAndroidBridge_nativeTakeS
     let Ok(req_id) = env.get_string(&request_id).map(String::from) else {
         return JByteArray::from(JObject::null());
     };
-    let bytes = saf_payload_map()
-        .lock()
-        .ok()
-        .and_then(|mut m| m.remove(&req_id));
-    match bytes {
-        Some(buf) => env
-            .byte_array_from_slice(&buf)
-            .unwrap_or_else(|_| JByteArray::from(JObject::null())),
+    match saf_registry().take_payload(&req_id) {
+        Some(mut buf) => {
+            let arr = env
+                .byte_array_from_slice(&buf)
+                .unwrap_or_else(|_| JByteArray::from(JObject::null()));
+            zeroize::Zeroize::zeroize(&mut buf);
+            arr
+        }
         None => JByteArray::from(JObject::null()),
     }
 }
@@ -491,21 +477,16 @@ pub extern "system" fn Java_com_devchat_android_DevChatAndroidBridge_nativeOnSaf
         return;
     };
     let err_str = env.get_string(&error).map(String::from).unwrap_or_default();
-    if let Ok(mut payloads) = saf_payload_map().lock() {
-        payloads.remove(&req_id);
-    }
-    let tx = saf_save_map().lock().ok().and_then(|mut m| m.remove(&req_id));
-    if let Some(sender) = tx {
-        if ok == JNI_TRUE {
-            let _ = sender.send(Ok(saved == JNI_TRUE));
+    let outcome = if ok == JNI_TRUE {
+        Ok(saved == JNI_TRUE)
+    } else {
+        Err(if err_str.is_empty() {
+            "Failed to save file on Android.".to_string()
         } else {
-            let _ = sender.send(Err(if err_str.is_empty() {
-                "Failed to save file on Android.".to_string()
-            } else {
-                err_str
-            }));
-        }
-    }
+            err_str
+        })
+    };
+    saf_registry().complete(&req_id, outcome);
 }
 
 // Unused import suppression for jint/jstring if JNI types evolve

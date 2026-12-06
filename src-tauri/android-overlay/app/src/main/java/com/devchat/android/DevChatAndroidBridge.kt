@@ -27,6 +27,7 @@ import org.json.JSONObject
 import java.lang.ref.WeakReference
 import java.net.Inet4Address
 import java.net.Inet6Address
+import java.net.InetAddress
 import java.net.NetworkInterface
 import java.util.Arrays
 import java.util.Collections
@@ -35,12 +36,13 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Central Android native platform bridge invoked from Rust via JNI and from MainActivity.
- * Handles ConnectivityManager callbacks, WifiManager.MulticastLock, SAF exports, QR scanner
- * activity handoff, notifications, and foreground transfer lifecycle.
+ * Handles ConnectivityManager callbacks, WifiManager.MulticastLock, WifiLock for active transfers,
+ * SAF exports, QR scanner activity handoff, notifications, and foreground transfer lifecycle.
  */
 @Keep
 object DevChatAndroidBridge {
     private const val MSG_CHANNEL_ID = "devchat_messages"
+    private const val TRANSFER_STATUS_NOTIFICATION_ID = 41742
     private val ioExecutor = Executors.newSingleThreadExecutor()
     private val snapshotExecutor = Executors.newSingleThreadExecutor()
     private val lock = Any()
@@ -51,6 +53,7 @@ object DevChatAndroidBridge {
     private var connectivityCallback: ConnectivityManager.NetworkCallback? = null
     private val trackedNetworks = LinkedHashSet<Network>()
     private var multicastLock: WifiManager.MulticastLock? = null
+    private var transferWifiLock: WifiManager.WifiLock? = null
     private var multicastDesired = false
     private var isForeground = false
     private var foregroundServiceActive = false
@@ -58,6 +61,60 @@ object DevChatAndroidBridge {
 
     @Volatile
     private var pendingSafRequestId: String? = null
+
+    internal enum class FgsAction {
+        NONE,
+        START_OR_UPDATE,
+        STOP,
+        BLOCKED_BACKGROUND,
+    }
+
+    internal data class FgsTransition(
+        val nextActive: Boolean,
+        val action: FgsAction,
+    )
+
+    internal fun transitionForegroundServiceState(
+        requestedActive: Boolean,
+        appInForeground: Boolean,
+        currentlyActive: Boolean,
+    ): FgsTransition {
+        return if (requestedActive) {
+            if (!appInForeground && !currentlyActive) {
+                FgsTransition(nextActive = false, action = FgsAction.BLOCKED_BACKGROUND)
+            } else {
+                FgsTransition(nextActive = true, action = FgsAction.START_OR_UPDATE)
+            }
+        } else if (currentlyActive) {
+            FgsTransition(nextActive = false, action = FgsAction.STOP)
+        } else {
+            FgsTransition(nextActive = false, action = FgsAction.NONE)
+        }
+    }
+
+    internal fun shouldAbortPendingRequestsOnDetach(
+        isSameTrackedActivity: Boolean,
+        isActivityFinishing: Boolean,
+    ): Boolean = isSameTrackedActivity && isActivityFinishing
+
+    internal fun selectUsableAddresses(addresses: Iterable<InetAddress>): Pair<String?, String?> {
+        var ipv4: String? = null
+        var ipv6: String? = null
+        for (addr in addresses) {
+            if (addr.isLoopbackAddress || addr.isAnyLocalAddress || addr.isMulticastAddress || addr.isLinkLocalAddress) {
+                continue
+            }
+            when (addr) {
+                is Inet4Address -> if (ipv4 == null) ipv4 = addr.hostAddress
+                is Inet6Address -> {
+                    if (ipv6 == null) {
+                        ipv6 = addr.hostAddress?.substringBefore('%')
+                    }
+                }
+            }
+        }
+        return Pair(ipv4, ipv6)
+    }
 
     fun ensureProcessLifecycleObserver(appContext: Context) {
         val ctx = appContext.applicationContext ?: appContext
@@ -94,12 +151,11 @@ object DevChatAndroidBridge {
 
     fun detachActivity(activity: MainActivity) {
         val finished = synchronized(lock) {
-            if (activityRef?.get() === activity) {
+            val isSame = activityRef?.get() === activity
+            if (isSame) {
                 activityRef = null
-                activity.isFinishing
-            } else {
-                false
             }
+            shouldAbortPendingRequestsOnDetach(isSame, activity.isFinishing)
         }
         if (finished) {
             failPendingSafSave("DevChat window closed before file save completed.")
@@ -146,6 +202,7 @@ object DevChatAndroidBridge {
             unregisterConnectivityCallbacksLocked(appCtx)
             trackedNetworks.clear()
             releaseMulticastLockLocked()
+            releaseTransferWifiLockLocked()
         }
         snapshotExecutor.execute {
             try {
@@ -328,23 +385,7 @@ object DevChatAndroidBridge {
             val linkProps = cm.getLinkProperties(network) ?: continue
             val ifaceName = linkProps.interfaceName ?: "android0"
 
-            var ipv4: String? = null
-            var ipv6: String? = null
-            for (linkAddr in linkProps.linkAddresses) {
-                val addr = linkAddr.address
-                if (addr.isLoopbackAddress || addr.isAnyLocalAddress || addr.isMulticastAddress || addr.isLinkLocalAddress) {
-                    continue
-                }
-                when (addr) {
-                    is Inet4Address -> if (ipv4 == null) ipv4 = addr.hostAddress
-                    is Inet6Address -> {
-                        if (ipv6 == null) {
-                            ipv6 = addr.hostAddress?.substringBefore('%')
-                        }
-                    }
-                }
-            }
-            val chosenV4 = ipv4
+            val (chosenV4, ipv6) = selectUsableAddresses(linkProps.linkAddresses.map { it.address })
             if (chosenV4 == null && ipv6 == null) continue
             val dedupKey = "$ifaceName|${chosenV4 ?: ipv6}"
             if (!seen.add(dedupKey)) continue
@@ -383,22 +424,7 @@ object DevChatAndroidBridge {
                     if (!iface.isUp || iface.isLoopback || iface.isVirtual) continue
                     if (!isHotspotOrLocalLanInterfaceName(ifaceName)) continue
 
-                    var ipv4: String? = null
-                    var ipv6: String? = null
-                    for (addr in Collections.list(iface.inetAddresses)) {
-                        if (addr.isLoopbackAddress || addr.isAnyLocalAddress || addr.isMulticastAddress || addr.isLinkLocalAddress) {
-                            continue
-                        }
-                        when (addr) {
-                            is Inet4Address -> if (ipv4 == null) ipv4 = addr.hostAddress
-                            is Inet6Address -> {
-                                if (ipv6 == null) {
-                                    ipv6 = addr.hostAddress?.substringBefore('%')
-                                }
-                            }
-                        }
-                    }
-                    val chosenV4 = ipv4
+                    val (chosenV4, ipv6) = selectUsableAddresses(Collections.list(iface.inetAddresses))
                     if (chosenV4 == null && ipv6 == null) continue
                     val dedupKey = "$ifaceName|${chosenV4 ?: ipv6}"
                     if (!seen.add(dedupKey)) continue
@@ -698,10 +724,76 @@ object DevChatAndroidBridge {
         }
     }
 
+    private fun acquireTransferWifiLockLocked(appCtx: Context) {
+        try {
+            val wifi = appCtx.getSystemService(Context.WIFI_SERVICE) as? WifiManager ?: return
+            val existing = transferWifiLock ?: run {
+                val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                } else {
+                    @Suppress("DEPRECATION")
+                    WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                }
+                wifi.createWifiLock(mode, "devchat-active-transfer").apply {
+                    setReferenceCounted(false)
+                    transferWifiLock = this
+                }
+            }
+            if (!existing.isHeld) {
+                existing.acquire()
+            }
+        } catch (_: Throwable) {
+            // Best-effort Wi-Fi keepalive during active foreground service transfer
+        }
+    }
+
+    private fun releaseTransferWifiLockLocked() {
+        try {
+            transferWifiLock?.let { lockObj ->
+                if (lockObj.isHeld) {
+                    lockObj.release()
+                }
+            }
+        } catch (_: Throwable) {
+            // ignore
+        }
+    }
+
+    private fun emitTransferServiceStatus(state: String, detail: String) {
+        try {
+            nativeOnTransferServiceEvent(state, detail)
+        } catch (_: UnsatisfiedLinkError) {
+            // Native library not loaded yet
+        }
+    }
+
     internal fun onForegroundServiceStopped() {
+        val wasActive = synchronized(lock) {
+            val prev = foregroundServiceActive
+            foregroundServiceActive = false
+            releaseTransferWifiLockLocked()
+            prev
+        }
+        if (wasActive) {
+            emitTransferServiceStatus("stopped", "")
+        }
+    }
+
+    internal fun onForegroundServiceTimeout(context: Context) {
+        val appCtx = context.applicationContext ?: context
         synchronized(lock) {
             foregroundServiceActive = false
+            releaseTransferWifiLockLocked()
         }
+        val msg = "Android reached its background data-sync time limit; open DevChat to resume transfers."
+        showNotification(
+            appCtx,
+            TRANSFER_STATUS_NOTIFICATION_ID,
+            "DevChat transfer paused",
+            msg,
+            "transfers",
+        )
+        emitTransferServiceStatus("timed_out", msg)
     }
 
     @Keep
@@ -714,21 +806,31 @@ object DevChatAndroidBridge {
         progressPct: Int,
     ) {
         val appCtx = context.applicationContext ?: context
-        val shouldProceed = synchronized(lock) {
-            if (active) {
-                if (!isForeground && !foregroundServiceActive) {
-                    false
-                } else {
-                    foregroundServiceActive = true
-                    true
-                }
-            } else {
-                val wasActive = foregroundServiceActive
-                foregroundServiceActive = false
-                wasActive
+        val transition = synchronized(lock) {
+            val t = transitionForegroundServiceState(
+                requestedActive = active,
+                appInForeground = isForeground,
+                currentlyActive = foregroundServiceActive,
+            )
+            foregroundServiceActive = t.nextActive
+            if (t.action == FgsAction.START_OR_UPDATE) {
+                acquireTransferWifiLockLocked(appCtx)
+            } else if (t.action != FgsAction.NONE) {
+                releaseTransferWifiLockLocked()
             }
+            t
         }
-        if (!shouldProceed) return
+        when (transition.action) {
+            FgsAction.NONE -> return
+            FgsAction.BLOCKED_BACKGROUND -> {
+                emitTransferServiceStatus(
+                    "blocked",
+                    "Android prevented starting a new background transfer service while DevChat was backgrounded; return to the app to continue.",
+                )
+                return
+            }
+            FgsAction.START_OR_UPDATE, FgsAction.STOP -> Unit
+        }
 
         val intent = Intent(appCtx, DevChatForegroundService::class.java).apply {
             action = if (active) {
@@ -743,14 +845,26 @@ object DevChatAndroidBridge {
         try {
             if (active && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 ContextCompat.startForegroundService(appCtx, intent)
+                emitTransferServiceStatus("active", "")
             } else if (!active) {
                 appCtx.stopService(intent)
+                emitTransferServiceStatus("stopped", "")
             } else {
                 appCtx.startService(intent)
+                emitTransferServiceStatus("active", "")
             }
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
             synchronized(lock) {
-                if (active) foregroundServiceActive = false
+                if (active) {
+                    foregroundServiceActive = false
+                    releaseTransferWifiLockLocked()
+                }
+            }
+            if (active) {
+                emitTransferServiceStatus(
+                    "blocked",
+                    t.message ?: "Android rejected background foreground-service start.",
+                )
             }
         }
     }
@@ -762,6 +876,10 @@ object DevChatAndroidBridge {
     @Keep
     @JvmStatic
     external fun nativeOnLifecycleEvent(state: String)
+
+    @Keep
+    @JvmStatic
+    external fun nativeOnTransferServiceEvent(state: String, detail: String)
 
     @Keep
     @JvmStatic

@@ -33,6 +33,7 @@ export interface NativeRuntimeInfo {
   relayUrls?: string[];
   lanListening?: boolean;
   lanError?: string | null;
+  p2pError?: string | null;
 }
 
 interface IncomingLanEvent {
@@ -674,6 +675,45 @@ export async function subscribeNativeLifecycle(
         onState(state);
       }
     });
+  } catch {
+    return null;
+  }
+}
+
+export async function subscribeNativeP2pStatus(
+  onStatus: (status: { ready: boolean; endpointId?: string | null; error?: string | null }) => void,
+): Promise<UnlistenFn | null> {
+  if (!isTauriRuntime()) return null;
+  try {
+    return await listen<{ ready?: boolean; endpointId?: string | null; error?: string | null }>(
+      'devchat://p2p-status',
+      (event) => {
+        onStatus({
+          ready: Boolean(event.payload?.ready),
+          endpointId: event.payload?.endpointId ?? null,
+          error: event.payload?.error ?? null,
+        });
+      },
+    );
+  } catch {
+    return null;
+  }
+}
+
+export async function subscribeTransferServiceStatus(
+  onStatus: (status: { state: 'active' | 'stopped' | 'blocked' | 'timed_out'; detail: string }) => void,
+): Promise<UnlistenFn | null> {
+  if (!isTauriRuntime()) return null;
+  try {
+    return await listen<{ state?: string; detail?: string }>(
+      'devchat://transfer-service-status',
+      (event) => {
+        const st = event.payload?.state;
+        if (st === 'active' || st === 'stopped' || st === 'blocked' || st === 'timed_out') {
+          onStatus({ state: st, detail: event.payload?.detail ?? '' });
+        }
+      },
+    );
   } catch {
     return null;
   }
