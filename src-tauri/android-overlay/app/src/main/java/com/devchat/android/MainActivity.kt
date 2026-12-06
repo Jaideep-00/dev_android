@@ -8,6 +8,7 @@ import android.os.Bundle
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
+import com.devchat.android.TauriActivity
 
 class MainActivity : TauriActivity() {
     private val safCreateDocumentLauncher =

@@ -183,6 +183,7 @@ mod tests {
                 ipv6: None,
                 is_up: true,
                 is_loopback: false,
+                has_internet: None,
             },
             NetworkInterfaceCandidate {
                 name: "Tailscale".into(),
@@ -191,6 +192,7 @@ mod tests {
                 ipv6: None,
                 is_up: true,
                 is_loopback: false,
+                has_internet: None,
             },
             NetworkInterfaceCandidate {
                 name: "Wi-Fi".into(),
@@ -199,6 +201,7 @@ mod tests {
                 ipv6: Some("2001:db8::42".into()),
                 is_up: true,
                 is_loopback: false,
+                has_internet: Some(true),
             },
         ];
 
@@ -217,6 +220,7 @@ mod tests {
                 ipv6: None,
                 is_up: true,
                 is_loopback: false,
+                has_internet: None,
             },
             NetworkInterfaceCandidate {
                 name: "Ethernet".into(),
@@ -225,6 +229,7 @@ mod tests {
                 ipv6: None,
                 is_up: true,
                 is_loopback: false,
+                has_internet: None,
             },
         ];
         assert!(select_lan_interface(&non_routable).is_none());

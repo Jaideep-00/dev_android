@@ -126,6 +126,19 @@ export async function clearNativeWorkspace(): Promise<void> {
   }
 }
 
+export async function retryNativeVaultUnlock(): Promise<{ ok: true } | { ok: false; error: string }> {
+  if (!isTauriRuntime()) return { ok: true };
+  try {
+    await invoke<boolean>('retry_vault_unlock');
+    return { ok: true };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
 export async function indexNativeMessageFts(
   messageId: string,
   roomId: string,

@@ -1,4 +1,4 @@
-use devchat_core::safety::is_usable_global_ipv6;
+use devchat_core::safety::{is_usable_global_ipv6, is_usable_lan_ipv4};
 use devchat_core::types::NetworkInterfaceCandidate;
 use std::collections::HashSet;
 #[cfg(not(target_os = "android"))]
@@ -20,7 +20,12 @@ pub fn update_android_interfaces(
     let mut seen: HashSet<(String, String)> = HashSet::new();
     let mut cleaned: Vec<NetworkInterfaceCandidate> = Vec::new();
     for mut item in candidates {
-        let trimmed_ip = item.ipv4.trim().to_string();
+        let raw_ip = item.ipv4.trim().to_string();
+        let trimmed_ip = if !raw_ip.is_empty() && is_usable_lan_ipv4(&raw_ip) {
+            raw_ip
+        } else {
+            String::new()
+        };
         let ipv6 = item
             .ipv6
             .take()
@@ -92,6 +97,7 @@ pub fn enumerate_lan_interfaces() -> Vec<NetworkInterfaceCandidate> {
                         ipv6,
                         is_up: true,
                         is_loopback,
+                        has_internet: None,
                     })
                 }
                 _ => None,
@@ -114,11 +120,12 @@ mod tests {
         let updated = update_android_interfaces(vec![
             NetworkInterfaceCandidate {
                 name: "wlan0".to_string(),
-                description: "Wi-Fi (wlan0)".to_string(),
+                description: "Wi-Fi Local-Only (wlan0)".to_string(),
                 ipv4: "192.168.1.44".to_string(),
                 ipv6: Some("fe80::1".to_string()),
                 is_up: true,
                 is_loopback: false,
+                has_internet: Some(false),
             },
             NetworkInterfaceCandidate {
                 name: "wlan0".to_string(),
@@ -127,6 +134,7 @@ mod tests {
                 ipv6: Some("2001:db8::42".to_string()),
                 is_up: true,
                 is_loopback: false,
+                has_internet: Some(true),
             },
             NetworkInterfaceCandidate {
                 name: "lo".to_string(),
@@ -135,6 +143,7 @@ mod tests {
                 ipv6: None,
                 is_up: true,
                 is_loopback: true,
+                has_internet: Some(false),
             },
             NetworkInterfaceCandidate {
                 name: "rmnet0".to_string(),
@@ -143,6 +152,7 @@ mod tests {
                 ipv6: Some("2401:4900::1".to_string()),
                 is_up: true,
                 is_loopback: false,
+                has_internet: Some(true),
             },
             NetworkInterfaceCandidate {
                 name: "rmnet1".to_string(),
@@ -151,11 +161,13 @@ mod tests {
                 ipv6: Some("2401:4900::99".to_string()),
                 is_up: true,
                 is_loopback: false,
+                has_internet: Some(true),
             },
         ]);
 
         assert_eq!(updated.len(), 3);
         assert_eq!(updated[0].name, "wlan0");
+        assert_eq!(updated[0].has_internet, Some(false));
         assert_eq!(updated[0].ipv6, None);
         assert_eq!(updated[1].name, "rmnet0");
         assert_eq!(updated[1].ipv6.as_deref(), Some("2401:4900::1"));

@@ -27,6 +27,8 @@ pub struct NetworkInterfaceCandidate {
     pub ipv6: Option<String>,
     pub is_up: bool,
     pub is_loopback: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_internet: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

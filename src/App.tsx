@@ -170,6 +170,7 @@ import {
   listNativeWindowsAdapters,
   loadNativeWorkspaceResult,
   notifyNativeNetworkChanged,
+  retryNativeVaultUnlock,
   saveNativeWorkspaceResult,
   setNativeResourceProfile,
   setTransferForegroundService,
@@ -734,6 +735,32 @@ export default function App() {
       });
       if (isCancelled?.()) return;
 
+      if (result.status === 'recovery_required') {
+        setStorageRecovery({
+          reason: result.reason,
+          message: result.message,
+          dataPreserved: result.dataPreserved,
+        });
+        setIdentity(null);
+        setReady(true);
+        return;
+      }
+
+      if (isTauriRuntime()) {
+        const runtimeInfo = await getNativeRuntimeInfo();
+        if (isCancelled?.()) return;
+        if (runtimeInfo?.vaultError) {
+          setStorageRecovery({
+            reason: 'native_storage_error',
+            message: runtimeInfo.vaultError,
+            dataPreserved: true,
+          });
+          setIdentity(null);
+          setReady(true);
+          return;
+        }
+      }
+
       if (result.status === 'ok') {
         const parsed = JSON.parse(result.workspaceJson) as PersistedWorkspace;
         if (parsed.identity && parsed.rooms) {
@@ -863,16 +890,6 @@ export default function App() {
         return;
       }
 
-      if (result.status === 'recovery_required') {
-        setStorageRecovery({
-          reason: result.reason,
-          message: result.message,
-          dataPreserved: result.dataPreserved,
-        });
-        setIdentity(null);
-        setReady(true);
-        return;
-      }
     } catch (err) {
       if (isCancelled?.()) return;
       setStorageRecovery({
@@ -4924,7 +4941,18 @@ export default function App() {
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              onClick={() => void runWorkspaceBoot()}
+              onClick={() => {
+                void (async () => {
+                  if (isTauriRuntime()) {
+                    try {
+                      await retryNativeVaultUnlock();
+                    } catch {
+                      // runWorkspaceBoot will re-surface the authoritative native error if still locked.
+                    }
+                  }
+                  await runWorkspaceBoot();
+                })();
+              }}
               className="px-4 py-2 text-xs font-semibold rounded-[4px] cursor-pointer"
               style={{ backgroundColor: 'var(--accent-fill)', color: 'var(--accent-on-fill)' }}
             >

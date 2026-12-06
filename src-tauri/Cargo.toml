@@ -25,6 +25,7 @@ serde_json.workspace = true
 tauri = { version = "2", features = [] }
 tauri-plugin-opener = "2"
 tokio.workspace = true
+zeroize.workspace = true
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
 dirs.workspace = true

@@ -28,6 +28,7 @@ use tauri::{Emitter, Manager, State};
 #[cfg(not(target_os = "android"))]
 use tokio::net::TcpStream;
 use tokio::sync::RwLock;
+use zeroize::Zeroize;
 
 const MAX_WORKSPACE_JSON_BYTES: usize = 16 * 1024 * 1024;
 const MAX_IDENTIFIER_BYTES: usize = 128;
@@ -45,15 +46,23 @@ struct CliStagedFilePayload {
     bytes_base64: String,
 }
 
+struct ZeroizedP2pSecret([u8; 32]);
+
+impl Drop for ZeroizedP2pSecret {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
+
 struct AppState {
     store: Mutex<Result<LocalStore, String>>,
-    db_path: PathBuf,
+    db_path: Mutex<Result<PathBuf, String>>,
     vault_error: Mutex<Option<String>>,
     lan_mesh: Arc<RwLock<Option<LanMeshHandle>>>,
     lan_mesh_error: Arc<RwLock<Option<String>>>,
     bulk_tcp: Arc<RwLock<Option<BulkTcpHandle>>>,
     p2p_mesh: Arc<RwLock<Option<IrohMeshHandle>>>,
-    p2p_secret_key: [u8; 32],
+    p2p_secret_key: Mutex<Option<ZeroizedP2pSecret>>,
     p2p_relay_config: Arc<RwLock<RelayConfig>>,
     peer_relay: Arc<PeerRelayService>,
     connection_registry: Arc<ConnectionRegistry>,
@@ -257,73 +266,72 @@ struct IncomingP2pEvent {
     source_addr: String,
 }
 
-fn load_or_create_p2p_secret_key(db_path: &Path) -> ([u8; 32], Option<String>) {
+fn load_or_create_p2p_secret_key(db_path: &Path) -> Result<ZeroizedP2pSecret, String> {
+    let parent = db_path
+        .parent()
+        .ok_or_else(|| "Database path has no parent directory for P2P key.".to_string())?;
+    std::fs::create_dir_all(parent)
+        .map_err(|e| format!("Unable to create DevChat storage directory: {e}"))?;
+
     let key_path = db_path.with_file_name("devchat_p2p.key");
+    let tmp_path = db_path.with_file_name("devchat_p2p.key.tmp");
     let vault = platform_default_vault();
+
     if key_path.exists() {
-        match std::fs::read(&key_path) {
-            Ok(sealed) => match vault.unprotect(&sealed) {
-                Ok(raw) => match <[u8; 32]>::try_from(raw.as_slice()) {
-                    Ok(arr) => return (arr, None),
-                    Err(_) => {
-                        let mut ephemeral = [0u8; 32];
-                        rand::thread_rng().fill_bytes(&mut ephemeral);
-                        return (
-                            ephemeral,
-                            Some("Sealed P2P transport key has invalid length; existing key file preserved.".to_string()),
-                        );
-                    }
-                },
-                Err(e) => {
-                    let mut ephemeral = [0u8; 32];
-                    rand::thread_rng().fill_bytes(&mut ephemeral);
-                    return (
-                        ephemeral,
-                        Some(format!("Unable to unlock sealed P2P transport key ({e}); existing key preserved.")),
-                    );
-                }
-            },
-            Err(e) => {
-                let mut ephemeral = [0u8; 32];
-                rand::thread_rng().fill_bytes(&mut ephemeral);
-                return (
-                    ephemeral,
-                    Some(format!("Unable to read P2P transport key ({e}).")),
-                );
-            }
+        let sealed = std::fs::read(&key_path).map_err(|e| {
+            format!("Unable to read existing sealed P2P transport key ({e}); existing key preserved.")
+        })?;
+        let mut raw = vault.unprotect(&sealed).map_err(|e| {
+            format!("Unable to unlock sealed P2P transport key via OS Keystore/Vault ({e}); existing key preserved.")
+        })?;
+        if raw.len() != 32 {
+            raw.zeroize();
+            return Err(
+                "Sealed P2P transport key has invalid length; existing key preserved without replacement."
+                    .to_string(),
+            );
         }
+        let mut out = ZeroizedP2pSecret([0u8; 32]);
+        out.0.copy_from_slice(&raw);
+        raw.zeroize();
+        return Ok(out);
     }
 
-    let mut fresh = [0u8; 32];
-    rand::thread_rng().fill_bytes(&mut fresh);
     if !vault.is_os_backed() {
-        return (
-            fresh,
-            Some("OS-backed Keystore/DPAPI vault unavailable; P2P key is ephemeral.".to_string()),
+        return Err(
+            "OS-backed Keystore/DPAPI vault is unavailable; refusing to persist unsealed P2P transport key."
+                .to_string(),
         );
     }
-    match vault.protect(&fresh) {
-        Ok(sealed) => {
-            if let Some(parent) = key_path.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            let tmp_path = key_path.with_file_name("devchat_p2p.key.tmp");
-            if let Err(e) = std::fs::write(&tmp_path, &sealed)
-                .and_then(|_| std::fs::rename(&tmp_path, &key_path).or_else(|_| std::fs::write(&key_path, &sealed)))
-            {
-                let _ = std::fs::remove_file(&tmp_path);
-                return (
-                    fresh,
-                    Some(format!("Unable to persist sealed P2P transport key ({e}).")),
-                );
-            }
-            (fresh, None)
-        }
-        Err(e) => (
-            fresh,
-            Some(format!("Unable to seal P2P transport key via OS vault ({e}).")),
-        ),
+
+    let mut fresh = ZeroizedP2pSecret([0u8; 32]);
+    rand::thread_rng().fill_bytes(&mut fresh.0);
+    let sealed = vault.protect(&fresh.0).map_err(|e| {
+        format!("Unable to protect new P2P transport key via OS Keystore/Vault: {e}")
+    })?;
+
+    use std::io::Write as _;
+    let write_res = (|| -> Result<(), std::io::Error> {
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&tmp_path)?;
+        file.write_all(&sealed)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp_path, &key_path)?;
+        Ok(())
+    })();
+
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!(
+            "Unable to atomically persist sealed P2P transport key: {e}"
+        ));
     }
+
+    Ok(fresh)
 }
 
 fn validate_relay_config(cfg: &RelayConfig) -> Result<(), String> {
@@ -338,20 +346,37 @@ fn validate_relay_config(cfg: &RelayConfig) -> Result<(), String> {
     Ok(())
 }
 
+fn ensure_private_db_dir(base: &Path) -> Result<PathBuf, String> {
+    let devchat_dir = base.join("DevChat");
+    std::fs::create_dir_all(&devchat_dir).map_err(|e| {
+        format!("Unable to create application-private DevChat database directory: {e}")
+    })?;
+    if !devchat_dir.is_dir() {
+        return Err(
+            "Application-private DevChat database path is not a directory.".to_string(),
+        );
+    }
+    Ok(devchat_dir.join("devchat.db"))
+}
+
 #[cfg(not(target_os = "android"))]
-fn resolve_db_path(_app: &tauri::AppHandle) -> PathBuf {
-    let base = dirs::data_local_dir().unwrap_or_else(|| PathBuf::from("."));
-    base.join("DevChat").join("devchat.db")
+fn resolve_db_path(_app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    let base = dirs::data_local_dir()
+        .ok_or_else(|| "Unable to resolve local application data directory.".to_string())?;
+    ensure_private_db_dir(&base)
 }
 
 #[cfg(target_os = "android")]
-fn resolve_db_path(app: &tauri::AppHandle) -> PathBuf {
+fn resolve_db_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     let base = app
         .path()
         .app_local_data_dir()
         .or_else(|_| app.path().app_data_dir())
-        .unwrap_or_else(|_| PathBuf::from("/data/local/tmp/devchat"));
-    base.join("DevChat").join("devchat.db")
+        .or_else(|_| android_bridge::app_private_files_dir())
+        .map_err(|e| {
+            format!("Unable to resolve Android application-private data directory: {e}")
+        })?;
+    ensure_private_db_dir(&base)
 }
 
 fn unix_now_ms() -> i64 {
@@ -388,6 +413,12 @@ async fn get_runtime_info(state: State<'_, AppState>) -> Result<RuntimeInfo, Str
         .lock()
         .ok()
         .and_then(|g| g.clone());
+    let db_filename = state
+        .db_path
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().ok().map(|p| redacted_db_filename(p)))
+        .unwrap_or_else(|| "devchat.db".to_string());
 
     Ok(RuntimeInfo {
         platform: std::env::consts::OS.to_string(),
@@ -396,7 +427,7 @@ async fn get_runtime_info(state: State<'_, AppState>) -> Result<RuntimeInfo, Str
         os_vault_enabled: vault.is_os_backed(),
         vault_backend: vault.backend_name().to_string(),
         vault_error,
-        db_path: redacted_db_filename(&state.db_path),
+        db_path: db_filename,
         lan_ip: chosen.and_then(|c| {
             if !c.ipv4.trim().is_empty() {
                 Some(c.ipv4)
@@ -432,37 +463,186 @@ fn save_workspace(state: State<'_, AppState>, workspace_json: String) -> Result<
     })
 }
 
+async fn start_p2p_mesh_with_key(
+    app_handle: tauri::AppHandle,
+    p2p_mesh: Arc<RwLock<Option<IrohMeshHandle>>>,
+    reg: Arc<ConnectionRegistry>,
+    relay_config: RelayConfig,
+    mut key_bytes: [u8; 32],
+) -> Result<String, String> {
+    let emitter = app_handle;
+    let res = IrohMeshHandle::start(
+        Some(key_bytes),
+        relay_config,
+        reg,
+        move |pkt| {
+            let _ = emitter.emit(
+                "devchat://p2p-packet",
+                IncomingP2pEvent {
+                    packet_json: pkt.packet_json,
+                    sender_endpoint_id: pkt.sender_endpoint_id,
+                    lane: pkt.lane,
+                    path_kind: pkt.path_kind,
+                    source_addr: pkt.source_addr,
+                },
+            );
+        },
+    )
+    .await;
+    key_bytes.zeroize();
+    let handle = res.map_err(|e| e.to_string())?;
+    let eid = handle.endpoint_id_string();
+    *p2p_mesh.write().await = Some(handle);
+    Ok(eid)
+}
+
 #[tauri::command]
-fn clear_workspace(state: State<'_, AppState>) -> Result<(), String> {
-    let mut guard = state
+async fn retry_vault_unlock(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<bool, String> {
+    let resolved_path = resolve_db_path(&app)?;
+    if let Ok(mut db_guard) = state.db_path.lock() {
+        *db_guard = Ok(resolved_path.clone());
+    }
+
+    let reopened = LocalStore::open(&resolved_path)
+        .map_err(|e| format!("Failed to open protected local database: {e}"))?;
+    {
+        let mut store_guard = state
+            .store
+            .lock()
+            .map_err(|_| "Local store lock error.".to_string())?;
+        *store_guard = Ok(reopened);
+    }
+
+    let key = load_or_create_p2p_secret_key(&resolved_path)?;
+    let mut key_copy = key.0;
+    {
+        let mut key_guard = state
+            .p2p_secret_key
+            .lock()
+            .map_err(|_| "P2P key lock error.".to_string())?;
+        *key_guard = Some(key);
+    }
+    if let Ok(mut err_guard) = state.vault_error.lock() {
+        *err_guard = None;
+    }
+
+    let needs_mesh_start = state.p2p_mesh.read().await.is_none();
+    if needs_mesh_start {
+        let relay_cfg = state.p2p_relay_config.read().await.clone();
+        let res = start_p2p_mesh_with_key(
+            app,
+            Arc::clone(&state.p2p_mesh),
+            Arc::clone(&state.connection_registry),
+            relay_cfg,
+            key_copy,
+        )
+        .await;
+        key_copy.zeroize();
+        res?;
+    } else {
+        key_copy.zeroize();
+    }
+    Ok(true)
+}
+
+#[tauri::command]
+async fn clear_workspace(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let store_ok = state
         .store
         .lock()
-        .map_err(|_| "Local store lock error.".to_string())?;
-    match guard.as_ref() {
-        Ok(store) => store.clear_workspace().map_err(|e| e.to_string()),
-        Err(_) => {
-            for candidate in [
-                state.db_path.clone(),
-                state.db_path.with_file_name("devchat.db-wal"),
-                state.db_path.with_file_name("devchat.db-shm"),
-                state.db_path.with_file_name("devchat_p2p.key"),
-            ] {
-                if candidate.exists() {
-                    let _ = std::fs::remove_file(&candidate);
-                }
-            }
-            #[cfg(target_os = "android")]
-            {
-                let _ = devchat_crypto::android_keystore::delete_vault_dek();
-            }
-            let reopened = LocalStore::open(&state.db_path).map_err(|e| e.to_string())?;
-            *guard = Ok(reopened);
-            if let Ok(mut err_guard) = state.vault_error.lock() {
-                *err_guard = None;
-            }
-            Ok(())
+        .map_err(|_| "Local store lock error.".to_string())?
+        .is_ok();
+    let key_ok = state
+        .p2p_secret_key
+        .lock()
+        .map_err(|_| "P2P key lock error.".to_string())?
+        .is_some();
+
+    if store_ok && key_ok {
+        let guard = state
+            .store
+            .lock()
+            .map_err(|_| "Local store lock error.".to_string())?;
+        if let Ok(store) = guard.as_ref() {
+            return store.clear_workspace().map_err(|e| e.to_string());
         }
     }
+
+    let path = {
+        let existing = state
+            .db_path
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().ok().cloned());
+        match existing {
+            Some(p) => p,
+            None => resolve_db_path(&app)?,
+        }
+    };
+    if let Ok(mut db_guard) = state.db_path.lock() {
+        *db_guard = Ok(path.clone());
+    }
+
+    if let Some(old_mesh) = state.p2p_mesh.write().await.take() {
+        old_mesh.close().await;
+    }
+
+    for candidate in [
+        path.clone(),
+        path.with_file_name("devchat.db-wal"),
+        path.with_file_name("devchat.db-shm"),
+        path.with_file_name("devchat_p2p.key"),
+        path.with_file_name("devchat_p2p.key.tmp"),
+    ] {
+        if candidate.exists() {
+            let _ = std::fs::remove_file(&candidate);
+        }
+    }
+    #[cfg(target_os = "android")]
+    {
+        let _ = devchat_crypto::android_keystore::delete_vault_dek();
+    }
+
+    let reopened = LocalStore::open(&path).map_err(|e| e.to_string())?;
+    {
+        let mut guard = state
+            .store
+            .lock()
+            .map_err(|_| "Local store lock error.".to_string())?;
+        *guard = Ok(reopened);
+    }
+
+    let new_key = load_or_create_p2p_secret_key(&path)?;
+    let mut key_copy = new_key.0;
+    {
+        let mut key_guard = state
+            .p2p_secret_key
+            .lock()
+            .map_err(|_| "P2P key lock error.".to_string())?;
+        *key_guard = Some(new_key);
+    }
+    if let Ok(mut err_guard) = state.vault_error.lock() {
+        *err_guard = None;
+    }
+
+    let relay_cfg = state.p2p_relay_config.read().await.clone();
+    let res = start_p2p_mesh_with_key(
+        app,
+        Arc::clone(&state.p2p_mesh),
+        Arc::clone(&state.connection_registry),
+        relay_cfg,
+        key_copy,
+    )
+    .await;
+    key_copy.zeroize();
+    res?;
+    Ok(())
 }
 
 #[tauri::command]
@@ -554,6 +734,27 @@ fn set_resource_profile(
     state.connection_registry.set_resource_profile(profile)
 }
 
+fn copy_unlocked_p2p_secret(state: &AppState) -> Result<[u8; 32], String> {
+    let key_opt = state
+        .p2p_secret_key
+        .lock()
+        .map_err(|_| "P2P identity key lock error.".to_string())?
+        .as_ref()
+        .map(|k| k.0);
+    if let Some(bytes) = key_opt {
+        return Ok(bytes);
+    }
+    let vault_err = state
+        .vault_error
+        .lock()
+        .ok()
+        .and_then(|g| g.clone());
+    Err(vault_err.unwrap_or_else(|| {
+        "Persistent P2P identity key is locked or unavailable; retry unlock before connecting."
+            .to_string()
+    }))
+}
+
 #[tauri::command]
 async fn connect_and_send_p2p_packet(
     state: State<'_, AppState>,
@@ -586,7 +787,14 @@ async fn connect_and_send_p2p_packet(
             .await
             .map_err(|e| e.to_string())
     } else {
-        Err("Cross-network P2P transport is initializing or unavailable.".to_string())
+        let vault_err = state
+            .vault_error
+            .lock()
+            .ok()
+            .and_then(|g| g.clone());
+        Err(vault_err.unwrap_or_else(|| {
+            "Cross-network P2P transport is initializing or unavailable.".to_string()
+        }))
     }
 }
 
@@ -613,6 +821,7 @@ async fn configure_p2p_relay(
     relay_config: RelayConfig,
 ) -> Result<Option<String>, String> {
     validate_relay_config(&relay_config)?;
+    let key_copy = copy_unlocked_p2p_secret(&state)?;
     {
         let mut cfg_guard = state.p2p_relay_config.write().await;
         *cfg_guard = relay_config.clone();
@@ -621,29 +830,15 @@ async fn configure_p2p_relay(
         old.close().await;
     }
     let reg = Arc::clone(&state.connection_registry);
-    let emitter = app.clone();
-    let new_handle = IrohMeshHandle::start(
-        Some(state.p2p_secret_key),
-        relay_config,
+    let eid = start_p2p_mesh_with_key(
+        app,
+        Arc::clone(&state.p2p_mesh),
         reg,
-        move |pkt| {
-            let _ = emitter.emit(
-                "devchat://p2p-packet",
-                IncomingP2pEvent {
-                    packet_json: pkt.packet_json,
-                    sender_endpoint_id: pkt.sender_endpoint_id,
-                    lane: pkt.lane,
-                    path_kind: pkt.path_kind,
-                    source_addr: pkt.source_addr,
-                },
-            );
-        },
+        relay_config,
+        key_copy,
     )
-    .await
-    .map_err(|e| e.to_string())?;
-    let eid = Some(new_handle.endpoint_id_string());
-    *state.p2p_mesh.write().await = Some(new_handle);
-    Ok(eid)
+    .await?;
+    Ok(Some(eid))
 }
 
 #[tauri::command]
@@ -768,12 +963,13 @@ async fn announce_rendezvous(
             _ => None,
         }
     };
+    let mut p2p_seed = copy_unlocked_p2p_secret(&state)?;
     let mut rnd = [0u8; 16];
     rand::thread_rng().fill_bytes(&mut rnd);
     let nonce = hex::encode(rnd);
     let issued_at = unix_now_ms().max(0) as u64;
-    let ann = SignedPeerAnnouncement::sign_new_with_seed(
-        &state.p2p_secret_key,
+    let sign_res = SignedPeerAnnouncement::sign_new_with_seed(
+        &p2p_seed,
         author_id,
         relay_url,
         direct_addrs.into_iter().take(8).collect(),
@@ -781,8 +977,9 @@ async fn announce_rendezvous(
         issued_at,
         ttl_ms.unwrap_or(180_000),
         nonce,
-    )
-    .map_err(|e| e.to_string())?;
+    );
+    p2p_seed.zeroize();
+    let ann = sign_res.map_err(|e| e.to_string())?;
     RendezvousClient::new(resolved)
         .announce(&ann)
         .await
@@ -966,25 +1163,33 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .setup(move |app| {
             let app_handle = app.handle().clone();
-            let db_path = resolve_db_path(&app_handle);
-            let (p2p_secret_key, p2p_vault_error) = load_or_create_p2p_secret_key(&db_path);
-            let store = LocalStore::open(&db_path)
-                .map_err(|e| format!("Failed to open protected local database: {e}"));
-            let initial_vault_error = store
-                .as_ref()
-                .err()
-                .cloned()
-                .or(p2p_vault_error);
+            let db_path_res = resolve_db_path(&app_handle);
+            let (store_res, p2p_key_opt, p2p_key_copy, initial_vault_error) = match &db_path_res {
+                Ok(db_path) => {
+                    let store_res = LocalStore::open(db_path)
+                        .map_err(|e| format!("Failed to open protected local database: {e}"));
+                    let key_res = load_or_create_p2p_secret_key(db_path);
+                    let store_err = store_res.as_ref().err().cloned();
+                    match key_res {
+                        Ok(secret) => {
+                            let bytes = secret.0;
+                            (store_res, Some(secret), Some(bytes), store_err)
+                        }
+                        Err(key_err) => (store_res, None, None, store_err.or(Some(key_err))),
+                    }
+                }
+                Err(path_err) => (Err(path_err.clone()), None, None, Some(path_err.clone())),
+            };
 
             app.manage(AppState {
-                store: Mutex::new(store),
-                db_path,
+                store: Mutex::new(store_res),
+                db_path: Mutex::new(db_path_res),
                 vault_error: Mutex::new(initial_vault_error),
                 lan_mesh,
                 lan_mesh_error,
                 bulk_tcp,
                 p2p_mesh,
-                p2p_secret_key,
+                p2p_secret_key: Mutex::new(p2p_key_opt),
                 p2p_relay_config,
                 peer_relay,
                 connection_registry,
@@ -996,31 +1201,19 @@ pub fn run() {
                 Arc::clone(&p2p_mesh_setup),
             );
 
-            let p2p_app_handle = app_handle.clone();
-            tauri::async_runtime::spawn(async move {
-                if let Ok(handle) = IrohMeshHandle::start(
-                    Some(p2p_secret_key),
-                    RelayConfig::default(),
-                    reg_setup,
-                    move |pkt| {
-                        let _ = p2p_app_handle.emit(
-                            "devchat://p2p-packet",
-                            IncomingP2pEvent {
-                                packet_json: pkt.packet_json,
-                                sender_endpoint_id: pkt.sender_endpoint_id,
-                                lane: pkt.lane,
-                                path_kind: pkt.path_kind,
-                                source_addr: pkt.source_addr,
-                            },
-                        );
-                    },
-                )
-                .await
-                {
-                    let mut guard = p2p_mesh_setup.write().await;
-                    *guard = Some(handle);
-                }
-            });
+            if let Some(key_bytes) = p2p_key_copy {
+                let p2p_app_handle = app_handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    let _ = start_p2p_mesh_with_key(
+                        p2p_app_handle,
+                        p2p_mesh_setup,
+                        reg_setup,
+                        RelayConfig::default(),
+                        key_bytes,
+                    )
+                    .await;
+                });
+            }
             let tcp_app_handle = app_handle.clone();
             tauri::async_runtime::spawn(async move {
                 let emitter = tcp_app_handle;
@@ -1070,6 +1263,7 @@ pub fn run() {
             load_workspace,
             save_workspace,
             clear_workspace,
+            retry_vault_unlock,
             index_message_fts,
             search_room_fts,
             delete_room_fts,
@@ -1191,5 +1385,53 @@ mod tests {
         assert!(validate_rendezvous_server_input("no-port").is_err());
         assert!(validate_rendezvous_server_input("https://host:8787/path").is_err());
         assert!(validate_rendezvous_server_input("bad\nhost:8787").is_err());
+    }
+
+    #[test]
+    fn preserves_corrupted_p2p_key_file_instead_of_overwriting_with_ephemeral() {
+        let unique = format!(
+            "devchat-p2p-key-test-{}-{}",
+            std::process::id(),
+            unix_now_ms()
+        );
+        let dir = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&dir).expect("create temp test dir");
+        let db_path = dir.join("devchat.db");
+        let key_path = dir.join("devchat_p2p.key");
+        let sentinel = b"corrupted-or-unsealable-key-bytes".to_vec();
+        std::fs::write(&key_path, &sentinel).expect("write sentinel sealed key");
+
+        let res = load_or_create_p2p_secret_key(&db_path);
+        assert!(res.is_err(), "corrupted key must fail instead of returning ephemeral key");
+        assert_eq!(
+            std::fs::read(&key_path).expect("sealed key file preserved"),
+            sentinel
+        );
+        assert!(!dir.join("devchat_p2p.key.tmp").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ensure_private_db_dir_creates_directory_and_rejects_file_parent() {
+        let unique = format!(
+            "devchat-db-dir-test-{}-{}",
+            std::process::id(),
+            unix_now_ms()
+        );
+        let dir = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&dir).expect("create temp test dir");
+
+        let ok_path = ensure_private_db_dir(&dir).expect("should create DevChat dir");
+        assert_eq!(ok_path, dir.join("DevChat").join("devchat.db"));
+        assert!(dir.join("DevChat").is_dir());
+
+        let conflict_dir = dir.join("conflict");
+        std::fs::create_dir_all(&conflict_dir).expect("create conflict dir");
+        std::fs::write(conflict_dir.join("DevChat"), b"not-a-dir")
+            .expect("create blocking file");
+        assert!(ensure_private_db_dir(&conflict_dir).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

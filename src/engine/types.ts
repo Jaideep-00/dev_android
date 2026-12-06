@@ -273,6 +273,7 @@ export interface NetworkInterfaceCandidate {
   ipv6?: string | null;
   isUp: boolean;
   isLoopback: boolean;
+  hasInternet?: boolean | null;
 }
 
 export type DiscoveryStage = 'mdns' | 'udp_broadcast' | 'manual';

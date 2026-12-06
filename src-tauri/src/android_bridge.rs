@@ -48,6 +48,77 @@ pub fn register_android_runtime(
 ) {
     let _ = ANDROID_APP_HANDLE.set(app);
     let _ = ANDROID_P2P_MESH.set(p2p_mesh);
+    let _ = start_network_monitor();
+}
+
+pub fn app_private_files_dir() -> Result<std::path::PathBuf, String> {
+    let ctx = ndk_context::android_context();
+    let vm_ptr = ctx.vm();
+    let ctx_ptr = ctx.context();
+    if vm_ptr.is_null() || ctx_ptr.is_null() {
+        return Err("Android context is unavailable.".to_string());
+    }
+    let vm = unsafe { JavaVM::from_raw(vm_ptr.cast()) }.map_err(|e| e.to_string())?;
+    let mut env = vm.attach_current_thread().map_err(|e| e.to_string())?;
+    let ctx_obj = unsafe { JObject::from_raw(ctx_ptr.cast()) };
+
+    let res = (|| {
+        let files_dir = env
+            .call_method(&ctx_obj, "getFilesDir", "()Ljava/io/File;", &[])
+            .and_then(|v| v.l())
+            .map_err(|e| format!("getFilesDir failed: {e}"))?;
+        if files_dir.is_null() {
+            return Err("Android getFilesDir returned null.".to_string());
+        }
+        let abs_path_obj = env
+            .call_method(&files_dir, "getAbsolutePath", "()Ljava/lang/String;", &[])
+            .and_then(|v| v.l())
+            .map_err(|e| format!("getAbsolutePath failed: {e}"))?;
+        let jstr = JString::from(abs_path_obj);
+        let path_str: String = env
+            .get_string(&jstr)
+            .map(String::from)
+            .map_err(|e| format!("Invalid getFilesDir string: {e}"))?;
+        if path_str.trim().is_empty() {
+            return Err("Android files directory path is empty.".to_string());
+        }
+        Ok(std::path::PathBuf::from(path_str))
+    })();
+
+    std::mem::forget(ctx_obj);
+    if env.exception_check().unwrap_or(false) {
+        let _ = env.exception_clear();
+        if res.is_ok() {
+            return Err("Android getFilesDir raised a Java exception.".to_string());
+        }
+    }
+    res
+}
+
+pub fn start_network_monitor() -> Result<(), String> {
+    with_bridge_class(|env, cls, ctx| {
+        env.call_static_method(
+            cls,
+            "startNetworkMonitor",
+            "(Landroid/content/Context;)V",
+            &[JValue::Object(ctx)],
+        )
+        .map_err(|e| format!("startNetworkMonitor failed: {e}"))?;
+        Ok(())
+    })
+}
+
+pub fn stop_network_monitor() -> Result<(), String> {
+    with_bridge_class(|env, cls, ctx| {
+        env.call_static_method(
+            cls,
+            "stopNetworkMonitor",
+            "(Landroid/content/Context;)V",
+            &[JValue::Object(ctx)],
+        )
+        .map_err(|e| format!("stopNetworkMonitor failed: {e}"))?;
+        Ok(())
+    })
 }
 
 fn next_request_id(prefix: &str) -> String {

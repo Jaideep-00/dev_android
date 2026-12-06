@@ -12,6 +12,7 @@ import android.net.ConnectivityManager
 import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.wifi.WifiManager
 import android.os.Build
 import androidx.annotation.Keep
@@ -42,6 +43,7 @@ object DevChatAndroidBridge {
 
     private var activityRef: WeakReference<MainActivity>? = null
     private var connectivityRegistered = false
+    private var connectivityCallback: ConnectivityManager.NetworkCallback? = null
     private var multicastLock: WifiManager.MulticastLock? = null
     private var multicastDesired = false
     private var isForeground = true
@@ -51,8 +53,9 @@ object DevChatAndroidBridge {
     private var pendingSafRequestId: String? = null
 
     fun ensureProcessLifecycleObserver(appContext: Context) {
-        if (!processObserverRegistered.compareAndSet(false, true)) return
         val ctx = appContext.applicationContext ?: appContext
+        startNetworkMonitor(ctx)
+        if (!processObserverRegistered.compareAndSet(false, true)) return
         val observer = object : DefaultLifecycleObserver {
             override fun onStart(owner: LifecycleOwner) {
                 onHostLifecycle(ctx, true)
@@ -83,16 +86,18 @@ object DevChatAndroidBridge {
     }
 
     fun onHostLifecycle(context: Context, foreground: Boolean) {
+        val appCtx = context.applicationContext ?: context
         synchronized(lock) {
             isForeground = foreground
             if (!foreground) {
                 releaseMulticastLockLocked()
             } else if (multicastDesired) {
-                acquireMulticastLockLocked(context.applicationContext)
+                acquireMulticastLockLocked(appCtx)
             }
         }
         if (foreground) {
-            pushNetworkSnapshot(context.applicationContext)
+            startNetworkMonitor(appCtx)
+            pushNetworkSnapshot(appCtx)
         }
         try {
             nativeOnLifecycleEvent(if (foreground) "foreground" else "background")
@@ -101,8 +106,46 @@ object DevChatAndroidBridge {
         }
     }
 
+    @Keep
+    @JvmStatic
+    fun startNetworkMonitor(context: Context) {
+        val appCtx = context.applicationContext ?: context
+        synchronized(lock) {
+            registerConnectivityCallbacksLocked(appCtx)
+        }
+        pushNetworkSnapshot(appCtx)
+    }
+
+    @Keep
+    @JvmStatic
+    fun stopNetworkMonitor(context: Context) {
+        val appCtx = context.applicationContext ?: context
+        synchronized(lock) {
+            unregisterConnectivityCallbacksLocked(appCtx)
+        }
+        try {
+            nativeUpdateNetworkInterfaces("[]")
+        } catch (_: UnsatisfiedLinkError) {
+            // Native library not loaded
+        }
+    }
+
+    private fun unregisterConnectivityCallbacksLocked(appContext: Context) {
+        val existing = connectivityCallback
+        connectivityCallback = null
+        connectivityRegistered = false
+        if (existing == null) return
+        val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            ?: return
+        try {
+            cm.unregisterNetworkCallback(existing)
+        } catch (_: Throwable) {
+            // Callback was already unregistered or system rejected cleanup
+        }
+    }
+
     private fun registerConnectivityCallbacksLocked(appContext: Context) {
-        if (connectivityRegistered) return
+        if (connectivityRegistered && connectivityCallback != null) return
         val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
             ?: return
         val callback = object : ConnectivityManager.NetworkCallback() {
@@ -122,18 +165,67 @@ object DevChatAndroidBridge {
             }
 
             override fun onLost(network: Network) {
-                pushNetworkSnapshot(appContext)
+                pushNetworkSnapshot(appContext, excludedNetwork = network)
             }
         }
+        val request = NetworkRequest.Builder()
+            .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+            .addTransportType(NetworkCapabilities.TRANSPORT_ETHERNET)
+            .addTransportType(NetworkCapabilities.TRANSPORT_CELLULAR)
+            .addTransportType(NetworkCapabilities.TRANSPORT_VPN)
+            .removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+            .build()
         try {
-            cm.registerDefaultNetworkCallback(callback)
+            cm.registerNetworkCallback(request, callback)
+            connectivityCallback = callback
             connectivityRegistered = true
         } catch (_: Throwable) {
-            // Fallback gracefully if device denies callback registration
+            try {
+                cm.registerDefaultNetworkCallback(callback)
+                connectivityCallback = callback
+                connectivityRegistered = true
+            } catch (_: Throwable) {
+                connectivityCallback = null
+                connectivityRegistered = false
+            }
         }
     }
 
-    fun pushNetworkSnapshot(context: Context) {
+    internal fun isNetworkEligibleForDiscovery(
+        isWifi: Boolean,
+        isEthernet: Boolean,
+        isCellular: Boolean,
+        isVpn: Boolean,
+        hasInternet: Boolean,
+    ): Boolean {
+        // Local-only Wi-Fi routers and offline hotspots do not carry NET_CAPABILITY_INTERNET,
+        // yet must participate in LAN discovery and local P2P connections.
+        if (isWifi || isEthernet) return true
+        if (isCellular || isVpn) return hasInternet
+        return hasInternet
+    }
+
+    internal fun formatTransportDescription(
+        isWifi: Boolean,
+        isEthernet: Boolean,
+        isCellular: Boolean,
+        isVpn: Boolean,
+        hasInternet: Boolean,
+        ifaceName: String,
+    ): String {
+        val label = when {
+            isWifi && hasInternet -> "Wi-Fi"
+            isWifi -> "Wi-Fi Local-Only"
+            isEthernet && hasInternet -> "Ethernet"
+            isEthernet -> "Ethernet Local-Only"
+            isCellular -> "Cellular"
+            isVpn -> "VPN"
+            else -> "Android Network"
+        }
+        return "$label ($ifaceName)"
+    }
+
+    fun pushNetworkSnapshot(context: Context, excludedNetwork: Network? = null) {
         val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
             ?: return
         val array = JSONArray()
@@ -149,8 +241,17 @@ object DevChatAndroidBridge {
         }
 
         for (network in networks) {
+            if (excludedNetwork != null && network == excludedNetwork) {
+                continue
+            }
             val caps = cm.getNetworkCapabilities(network) ?: continue
-            if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
+            val isWifi = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+            val isEthernet = caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+            val isCellular = caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
+            val isVpn = caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+            val hasInternet = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+
+            if (!isNetworkEligibleForDiscovery(isWifi, isEthernet, isCellular, isVpn, hasInternet)) {
                 continue
             }
             val linkProps = cm.getLinkProperties(network) ?: continue
@@ -160,11 +261,13 @@ object DevChatAndroidBridge {
             var ipv6: String? = null
             for (linkAddr in linkProps.linkAddresses) {
                 val addr = linkAddr.address
-                if (addr.isLoopbackAddress) continue
+                if (addr.isLoopbackAddress || addr.isAnyLocalAddress || addr.isMulticastAddress || addr.isLinkLocalAddress) {
+                    continue
+                }
                 when (addr) {
                     is Inet4Address -> if (ipv4 == null) ipv4 = addr.hostAddress
                     is Inet6Address -> {
-                        if (!addr.isLinkLocalAddress && !addr.isMulticastAddress && ipv6 == null) {
+                        if (ipv6 == null) {
                             ipv6 = addr.hostAddress?.substringBefore('%')
                         }
                     }
@@ -175,21 +278,24 @@ object DevChatAndroidBridge {
             val dedupKey = "$ifaceName|${chosenV4 ?: ipv6}"
             if (!seen.add(dedupKey)) continue
 
-            val transportLabel = when {
-                caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "Wi-Fi"
-                caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "Ethernet"
-                caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "Cellular"
-                caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) -> "VPN"
-                else -> "Android Network"
-            }
-
             val obj = JSONObject().apply {
                 put("name", ifaceName)
-                put("description", "$transportLabel ($ifaceName)")
+                put(
+                    "description",
+                    formatTransportDescription(
+                        isWifi = isWifi,
+                        isEthernet = isEthernet,
+                        isCellular = isCellular,
+                        isVpn = isVpn,
+                        hasInternet = hasInternet,
+                        ifaceName = ifaceName,
+                    ),
+                )
                 put("ipv4", chosenV4 ?: "")
                 put("ipv6", ipv6 ?: JSONObject.NULL)
                 put("isUp", true)
                 put("isLoopback", false)
+                put("hasInternet", hasInternet)
             }
             array.put(obj)
         }
