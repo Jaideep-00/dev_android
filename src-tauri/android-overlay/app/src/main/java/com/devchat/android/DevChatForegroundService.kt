@@ -21,19 +21,20 @@ class DevChatForegroundService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP) {
+        if (intent == null || intent.action == ACTION_STOP) {
+            DevChatAndroidBridge.onForegroundServiceStopped()
             stopForegroundCompat()
             stopSelf()
             return START_NOT_STICKY
         }
 
-        val title = intent?.getStringExtra(EXTRA_TITLE)
+        val title = intent.getStringExtra(EXTRA_TITLE)
             ?.takeIf { it.isNotBlank() }
             ?: "DevChat encrypted file transfer"
-        val body = intent?.getStringExtra(EXTRA_PROGRESS_TEXT)
+        val body = intent.getStringExtra(EXTRA_PROGRESS_TEXT)
             ?.takeIf { it.isNotBlank() }
             ?: "Transferring peer-to-peer..."
-        val pct = intent?.getIntExtra(EXTRA_PROGRESS_PCT, -1) ?: -1
+        val pct = intent.getIntExtra(EXTRA_PROGRESS_PCT, -1)
 
         ensureChannel(this)
         val notification = buildNotification(title, body, pct)
@@ -49,12 +50,21 @@ class DevChatForegroundService : Service() {
                 startForeground(NOTIFICATION_ID, notification)
             }
         } catch (_: Throwable) {
+            DevChatAndroidBridge.onForegroundServiceStopped()
             stopSelf()
         }
         return START_NOT_STICKY
     }
 
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        // Android 15+ enforces a time limit on dataSync foreground services; stop cleanly to avoid RemoteServiceException.
+        DevChatAndroidBridge.onForegroundServiceStopped()
+        stopForegroundCompat()
+        stopSelf(startId)
+    }
+
     override fun onDestroy() {
+        DevChatAndroidBridge.onForegroundServiceStopped()
         stopForegroundCompat()
         super.onDestroy()
     }

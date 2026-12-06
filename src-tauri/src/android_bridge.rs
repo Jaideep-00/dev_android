@@ -108,6 +108,7 @@ pub fn start_network_monitor() -> Result<(), String> {
     })
 }
 
+#[allow(dead_code)]
 pub fn stop_network_monitor() -> Result<(), String> {
     with_bridge_class(|env, cls, ctx| {
         env.call_static_method(
@@ -222,6 +223,17 @@ pub async fn start_qr_scanner() -> Result<Option<String>, String> {
             if let Ok(mut guard) = qr_map().lock() {
                 guard.remove(&request_id);
             }
+            let _ = with_bridge_class(|env, cls, ctx| {
+                let jreq = env.new_string(&request_id).map_err(|e| e.to_string())?;
+                env.call_static_method(
+                    cls,
+                    "cancelQrScanner",
+                    "(Landroid/content/Context;Ljava/lang/String;)V",
+                    &[JValue::Object(ctx), JValue::Object(&jreq)],
+                )
+                .map_err(|e| e.to_string())?;
+                Ok(())
+            });
             Ok(None)
         }
     }
@@ -285,6 +297,17 @@ pub async fn save_file_via_saf(
             if let Ok(mut saves) = saf_save_map().lock() {
                 saves.remove(&request_id);
             }
+            let _ = with_bridge_class(|env, cls, ctx| {
+                let jreq = env.new_string(&request_id).map_err(|e| e.to_string())?;
+                env.call_static_method(
+                    cls,
+                    "cancelSafSave",
+                    "(Landroid/content/Context;Ljava/lang/String;)V",
+                    &[JValue::Object(ctx), JValue::Object(&jreq)],
+                )
+                .map_err(|e| e.to_string())?;
+                Ok(())
+            });
             Ok(false)
         }
     }

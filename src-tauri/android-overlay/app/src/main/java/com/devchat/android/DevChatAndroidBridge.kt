@@ -19,6 +19,7 @@ import androidx.annotation.Keep
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.DefaultLifecycleObserver
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ProcessLifecycleOwner
 import org.json.JSONArray
@@ -26,6 +27,9 @@ import org.json.JSONObject
 import java.lang.ref.WeakReference
 import java.net.Inet4Address
 import java.net.Inet6Address
+import java.net.NetworkInterface
+import java.util.Arrays
+import java.util.Collections
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -38,16 +42,19 @@ import java.util.concurrent.atomic.AtomicBoolean
 object DevChatAndroidBridge {
     private const val MSG_CHANNEL_ID = "devchat_messages"
     private val ioExecutor = Executors.newSingleThreadExecutor()
+    private val snapshotExecutor = Executors.newSingleThreadExecutor()
     private val lock = Any()
     private val processObserverRegistered = AtomicBoolean(false)
 
     private var activityRef: WeakReference<MainActivity>? = null
     private var connectivityRegistered = false
     private var connectivityCallback: ConnectivityManager.NetworkCallback? = null
+    private val trackedNetworks = LinkedHashSet<Network>()
     private var multicastLock: WifiManager.MulticastLock? = null
     private var multicastDesired = false
-    private var isForeground = true
+    private var isForeground = false
     private var foregroundServiceActive = false
+    private val pendingQrRequestIds = HashSet<String>()
 
     @Volatile
     private var pendingSafRequestId: String? = null
@@ -56,6 +63,11 @@ object DevChatAndroidBridge {
         val ctx = appContext.applicationContext ?: appContext
         startNetworkMonitor(ctx)
         if (!processObserverRegistered.compareAndSet(false, true)) return
+        val lifecycle = ProcessLifecycleOwner.get().lifecycle
+        val startedNow = lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+        synchronized(lock) {
+            isForeground = startedNow
+        }
         val observer = object : DefaultLifecycleObserver {
             override fun onStart(owner: LifecycleOwner) {
                 onHostLifecycle(ctx, true)
@@ -65,23 +77,33 @@ object DevChatAndroidBridge {
                 onHostLifecycle(ctx, false)
             }
         }
-        ProcessLifecycleOwner.get().lifecycle.addObserver(observer)
+        lifecycle.addObserver(observer)
     }
 
     fun attachActivity(activity: MainActivity) {
         val appCtx = activity.applicationContext ?: activity
         synchronized(lock) {
             activityRef = WeakReference(activity)
+            if (!activity.isFinishing && !activity.isDestroyed) {
+                isForeground = true
+            }
             registerConnectivityCallbacksLocked(appCtx)
         }
         pushNetworkSnapshot(appCtx)
     }
 
     fun detachActivity(activity: MainActivity) {
-        synchronized(lock) {
+        val finished = synchronized(lock) {
             if (activityRef?.get() === activity) {
                 activityRef = null
+                activity.isFinishing
+            } else {
+                false
             }
+        }
+        if (finished) {
+            failPendingSafSave("DevChat window closed before file save completed.")
+            failPendingQrRequests("DevChat window closed before QR scan completed.")
         }
     }
 
@@ -122,11 +144,15 @@ object DevChatAndroidBridge {
         val appCtx = context.applicationContext ?: context
         synchronized(lock) {
             unregisterConnectivityCallbacksLocked(appCtx)
+            trackedNetworks.clear()
+            releaseMulticastLockLocked()
         }
-        try {
-            nativeUpdateNetworkInterfaces("[]")
-        } catch (_: UnsatisfiedLinkError) {
-            // Native library not loaded
+        snapshotExecutor.execute {
+            try {
+                nativeUpdateNetworkInterfaces("[]")
+            } catch (_: UnsatisfiedLinkError) {
+                // Native library not loaded
+            }
         }
     }
 
@@ -150,10 +176,16 @@ object DevChatAndroidBridge {
             ?: return
         val callback = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
+                synchronized(lock) {
+                    trackedNetworks.add(network)
+                }
                 pushNetworkSnapshot(appContext)
             }
 
             override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+                synchronized(lock) {
+                    trackedNetworks.add(network)
+                }
                 pushNetworkSnapshot(appContext)
             }
 
@@ -161,10 +193,16 @@ object DevChatAndroidBridge {
                 network: Network,
                 networkCapabilities: NetworkCapabilities,
             ) {
+                synchronized(lock) {
+                    trackedNetworks.add(network)
+                }
                 pushNetworkSnapshot(appContext)
             }
 
             override fun onLost(network: Network) {
+                synchronized(lock) {
+                    trackedNetworks.remove(network)
+                }
                 pushNetworkSnapshot(appContext, excludedNetwork = network)
             }
         }
@@ -205,6 +243,19 @@ object DevChatAndroidBridge {
         return hasInternet
     }
 
+    internal fun isHotspotOrLocalLanInterfaceName(ifaceName: String): Boolean {
+        val lower = ifaceName.trim().lowercase()
+        if (lower.isEmpty()) return false
+        return lower.startsWith("wlan")
+            || lower.startsWith("ap")
+            || lower.startsWith("swlan")
+            || lower.startsWith("softap")
+            || lower.startsWith("p2p-")
+            || lower.startsWith("eth")
+            || lower.startsWith("rndis")
+            || lower.startsWith("usb")
+    }
+
     internal fun formatTransportDescription(
         isWifi: Boolean,
         isEthernet: Boolean,
@@ -226,13 +277,33 @@ object DevChatAndroidBridge {
     }
 
     fun pushNetworkSnapshot(context: Context, excludedNetwork: Network? = null) {
+        val appCtx = context.applicationContext ?: context
+        snapshotExecutor.execute {
+            val payload = buildNetworkSnapshotJson(appCtx, excludedNetwork) ?: return@execute
+            try {
+                nativeUpdateNetworkInterfaces(payload)
+            } catch (_: UnsatisfiedLinkError) {
+                // Native library not loaded yet
+            }
+        }
+    }
+
+    private fun buildNetworkSnapshotJson(context: Context, excludedNetwork: Network?): String? {
         val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-            ?: return
+            ?: return null
         val array = JSONArray()
         val seen = HashSet<String>()
+        val seenIfaces = HashSet<String>()
 
         val networks = ArrayList<Network>()
         cm.activeNetwork?.let { networks.add(it) }
+        synchronized(lock) {
+            for (net in trackedNetworks) {
+                if (!networks.contains(net)) {
+                    networks.add(net)
+                }
+            }
+        }
         @Suppress("DEPRECATION")
         for (net in cm.allNetworks) {
             if (!networks.contains(net)) {
@@ -277,6 +348,7 @@ object DevChatAndroidBridge {
             if (chosenV4 == null && ipv6 == null) continue
             val dedupKey = "$ifaceName|${chosenV4 ?: ipv6}"
             if (!seen.add(dedupKey)) continue
+            seenIfaces.add(ifaceName)
 
             val obj = JSONObject().apply {
                 put("name", ifaceName)
@@ -300,11 +372,67 @@ object DevChatAndroidBridge {
             array.put(obj)
         }
 
+        // Supplement with Android Wi-Fi Hotspot / SoftAP / USB tethering interfaces that may not
+        // appear as ConnectivityManager.Network entries when no upstream router is connected.
         try {
-            nativeUpdateNetworkInterfaces(array.toString())
-        } catch (_: UnsatisfiedLinkError) {
-            // Native library not loaded yet
+            val rawIfaces = NetworkInterface.getNetworkInterfaces()
+            if (rawIfaces != null) {
+                for (iface in Collections.list(rawIfaces)) {
+                    val ifaceName = iface.name ?: continue
+                    if (seenIfaces.contains(ifaceName)) continue
+                    if (!iface.isUp || iface.isLoopback || iface.isVirtual) continue
+                    if (!isHotspotOrLocalLanInterfaceName(ifaceName)) continue
+
+                    var ipv4: String? = null
+                    var ipv6: String? = null
+                    for (addr in Collections.list(iface.inetAddresses)) {
+                        if (addr.isLoopbackAddress || addr.isAnyLocalAddress || addr.isMulticastAddress || addr.isLinkLocalAddress) {
+                            continue
+                        }
+                        when (addr) {
+                            is Inet4Address -> if (ipv4 == null) ipv4 = addr.hostAddress
+                            is Inet6Address -> {
+                                if (ipv6 == null) {
+                                    ipv6 = addr.hostAddress?.substringBefore('%')
+                                }
+                            }
+                        }
+                    }
+                    val chosenV4 = ipv4
+                    if (chosenV4 == null && ipv6 == null) continue
+                    val dedupKey = "$ifaceName|${chosenV4 ?: ipv6}"
+                    if (!seen.add(dedupKey)) continue
+
+                    val isEth = ifaceName.startsWith("eth", ignoreCase = true) ||
+                        ifaceName.startsWith("usb", ignoreCase = true) ||
+                        ifaceName.startsWith("rndis", ignoreCase = true)
+                    val obj = JSONObject().apply {
+                        put("name", ifaceName)
+                        put(
+                            "description",
+                            formatTransportDescription(
+                                isWifi = !isEth,
+                                isEthernet = isEth,
+                                isCellular = false,
+                                isVpn = false,
+                                hasInternet = false,
+                                ifaceName = ifaceName,
+                            ),
+                        )
+                        put("ipv4", chosenV4 ?: "")
+                        put("ipv6", ipv6 ?: JSONObject.NULL)
+                        put("isUp", true)
+                        put("isLoopback", false)
+                        put("hasInternet", false)
+                    }
+                    array.put(obj)
+                }
+            }
+        } catch (_: Throwable) {
+            // SELinux or vendor restrictions on raw getNetworkInterfaces() must not block ConnectivityManager updates
         }
+
+        return array.toString()
     }
 
     @Keep
@@ -354,22 +482,57 @@ object DevChatAndroidBridge {
     @JvmStatic
     fun startQrScanner(context: Context, requestId: String) {
         val activity = activityRef?.get()
-        val intent = Intent(activity ?: context, QrScannerActivity::class.java).apply {
+        synchronized(lock) {
+            pendingQrRequestIds.add(requestId)
+        }
+        val launchTarget: Context = activity ?: context
+        val intent = Intent(launchTarget, QrScannerActivity::class.java).apply {
             putExtra(QrScannerActivity.EXTRA_REQUEST_ID, requestId)
             if (activity == null) {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
         }
-        if (activity != null) {
-            activity.runOnUiThread {
-                activity.startActivity(intent)
+        val launchAction = {
+            try {
+                launchTarget.startActivity(intent)
+            } catch (t: Throwable) {
+                deliverQrResult(
+                    requestId,
+                    false,
+                    t.message ?: "Unable to launch camera QR scanner.",
+                )
             }
+        }
+        if (activity != null && !activity.isFinishing && !activity.isDestroyed) {
+            activity.runOnUiThread(launchAction)
         } else {
-            context.startActivity(intent)
+            launchAction()
+        }
+    }
+
+    @Keep
+    @JvmStatic
+    fun cancelQrScanner(context: Context, requestId: String) {
+        synchronized(lock) {
+            pendingQrRequestIds.remove(requestId)
+        }
+    }
+
+    fun failPendingQrRequests(reason: String) {
+        val stale = synchronized(lock) {
+            val copy = pendingQrRequestIds.toList()
+            pendingQrRequestIds.clear()
+            copy
+        }
+        for (reqId in stale) {
+            deliverQrResult(reqId, false, reason)
         }
     }
 
     fun deliverQrResult(requestId: String, ok: Boolean, valueOrError: String) {
+        synchronized(lock) {
+            pendingQrRequestIds.remove(requestId)
+        }
         try {
             nativeOnQrScanResult(requestId, ok, valueOrError)
         } catch (_: Throwable) {
@@ -396,6 +559,16 @@ object DevChatAndroidBridge {
 
     @Keep
     @JvmStatic
+    fun cancelSafSave(context: Context, requestId: String) {
+        synchronized(lock) {
+            if (pendingSafRequestId == requestId) {
+                pendingSafRequestId = null
+            }
+        }
+    }
+
+    @Keep
+    @JvmStatic
     fun startSafSave(context: Context, requestId: String, filename: String, mimeType: String) {
         val activity = activityRef?.get()
         if (activity == null || activity.isFinishing || activity.isDestroyed) {
@@ -414,7 +587,9 @@ object DevChatAndroidBridge {
                 activity.launchSafCreateDocument(filename, mimeType)
             } catch (t: Throwable) {
                 synchronized(lock) {
-                    pendingSafRequestId = null
+                    if (pendingSafRequestId == requestId) {
+                        pendingSafRequestId = null
+                    }
                 }
                 deliverSafResult(requestId, false, false, t.message ?: "Unable to launch file picker.")
             }
@@ -435,8 +610,9 @@ object DevChatAndroidBridge {
 
         val resolver = activity.contentResolver
         ioExecutor.execute {
+            var payload: ByteArray? = null
             try {
-                val payload = try {
+                payload = try {
                     nativeTakeSafPayload(reqId)
                 } catch (_: UnsatisfiedLinkError) {
                     null
@@ -454,6 +630,8 @@ object DevChatAndroidBridge {
                 deliverSafResult(reqId, true, true, "")
             } catch (t: Throwable) {
                 deliverSafResult(reqId, false, false, t.message ?: "Failed writing document.")
+            } finally {
+                payload?.let { Arrays.fill(it, 0.toByte()) }
             }
         }
     }
@@ -517,6 +695,12 @@ object DevChatAndroidBridge {
                 description = "Peer-to-peer room activity alerts (privacy-protected by default)."
             }
             nm.createNotificationChannel(channel)
+        }
+    }
+
+    internal fun onForegroundServiceStopped() {
+        synchronized(lock) {
+            foregroundServiceActive = false
         }
     }
 

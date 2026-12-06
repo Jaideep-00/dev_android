@@ -71,4 +71,15 @@ class DevChatNetworkFilterTest {
             ),
         )
     }
+
+    @Test
+    fun recognizesHotspotAndExcludesCellularAndTunnelNames() {
+        assertTrue(DevChatAndroidBridge.isHotspotOrLocalLanInterfaceName("ap0"))
+        assertTrue(DevChatAndroidBridge.isHotspotOrLocalLanInterfaceName("swlan0"))
+        assertTrue(DevChatAndroidBridge.isHotspotOrLocalLanInterfaceName("wlan1"))
+        assertTrue(DevChatAndroidBridge.isHotspotOrLocalLanInterfaceName("eth0"))
+        assertFalse(DevChatAndroidBridge.isHotspotOrLocalLanInterfaceName("rmnet0"))
+        assertFalse(DevChatAndroidBridge.isHotspotOrLocalLanInterfaceName("tun0"))
+        assertFalse(DevChatAndroidBridge.isHotspotOrLocalLanInterfaceName("lo"))
+    }
 }

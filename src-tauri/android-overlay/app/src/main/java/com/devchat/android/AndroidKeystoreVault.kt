@@ -6,11 +6,13 @@ import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
 import androidx.annotation.Keep
 import java.io.File
+import java.io.FileOutputStream
 import java.nio.charset.StandardCharsets
 import java.security.InvalidKeyException
 import java.security.KeyStore
 import java.security.SecureRandom
 import java.security.UnrecoverableKeyException
+import java.util.Arrays
 import javax.crypto.AEADBadTagException
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
@@ -38,7 +40,16 @@ object AndroidKeystoreVault {
     private const val IV_LEN = 12
     private const val DEK_LEN = 32
     private const val GCM_TAG_BITS = 128
+    private const val MAX_DEK_FILE_BYTES = 4096L
     private val lock = Any()
+
+    internal fun validateInitialInstallState(dekExists: Boolean, kekAliasExists: Boolean) {
+        if (!dekExists && kekAliasExists) {
+            throw SecurityException(
+                "Android Keystore master key exists, but the sealed vault DEK file is missing; refusing to generate a replacement DEK so existing encrypted data is preserved.",
+            )
+        }
+    }
 
     @Keep
     @JvmStatic
@@ -51,6 +62,8 @@ object AndroidKeystoreVault {
             if (dekFile.exists()) {
                 return unsealExistingDek(dekFile)
             }
+            val kekAliasExists = hasKekAlias()
+            validateInitialInstallState(dekExists = false, kekAliasExists = kekAliasExists)
             return createAndSealNewDek(dekFile)
         }
     }
@@ -123,6 +136,15 @@ object AndroidKeystoreVault {
         return Pair(iv, ciphertext)
     }
 
+    private fun hasKekAlias(): Boolean {
+        val ks = try {
+            KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+        } catch (e: Throwable) {
+            throw SecurityException("Unable to inspect AndroidKeyStore state: ${e.message ?: "unavailable"}", e)
+        }
+        return ks.containsAlias(KEY_ALIAS)
+    }
+
     private fun getExistingKek(): SecretKey? {
         val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
         if (!ks.containsAlias(KEY_ALIAS)) {
@@ -131,8 +153,7 @@ object AndroidKeystoreVault {
         return ks.getKey(KEY_ALIAS, null) as? SecretKey
     }
 
-    private fun getOrCreateKek(): SecretKey {
-        getExistingKek()?.let { return it }
+    private fun generateFreshKek(): SecretKey {
         val keyGenerator = KeyGenerator.getInstance(
             KeyProperties.KEY_ALGORITHM_AES,
             ANDROID_KEYSTORE,
@@ -152,6 +173,17 @@ object AndroidKeystoreVault {
     }
 
     private fun unsealExistingDek(dekFile: File): ByteArray {
+        if (!dekFile.isFile || !dekFile.canRead()) {
+            throw SecurityException(
+                "Sealed vault DEK file is unreadable; existing encrypted data preserved.",
+            )
+        }
+        val fileLen = dekFile.length()
+        if (fileLen <= 0L || fileLen > MAX_DEK_FILE_BYTES) {
+            throw SecurityException(
+                "Sealed vault DEK file has invalid size ($fileLen bytes); existing encrypted data preserved.",
+            )
+        }
         val kek = try {
             getExistingKek()
         } catch (e: UnrecoverableKeyException) {
@@ -168,11 +200,18 @@ object AndroidKeystoreVault {
             cipher.updateAAD(DEK_AAD)
             cipher.doFinal(ciphertext)
         } catch (e: KeyPermanentlyInvalidatedException) {
-            throw SecurityException("AndroidKeyStore master key was permanently invalidated.", e)
+            throw SecurityException(
+                "AndroidKeyStore master key was permanently invalidated by device security changes; existing data preserved for explicit recovery.",
+                e,
+            )
         } catch (e: InvalidKeyException) {
             throw SecurityException("AndroidKeyStore master key is invalid for sealed DEK.", e)
         } catch (e: AEADBadTagException) {
             throw SecurityException("DevChat vault DEK failed GCM authentication.", e)
+        } finally {
+            Arrays.fill(iv, 0.toByte())
+            Arrays.fill(ciphertext, 0.toByte())
+            Arrays.fill(raw, 0.toByte())
         }
         if (dek.size != DEK_LEN) {
             dek.fill(0)
@@ -182,7 +221,17 @@ object AndroidKeystoreVault {
     }
 
     private fun createAndSealNewDek(dekFile: File): ByteArray {
-        val kek = getOrCreateKek()
+        val parentDir = dekFile.parentFile
+            ?: throw SecurityException("Vault storage directory is unavailable.")
+        if (!parentDir.exists() && !parentDir.mkdirs()) {
+            throw SecurityException("Unable to create protected Android vault directory.")
+        }
+        val tmpFile = File(parentDir, "$DEK_FILENAME.tmp")
+        if (tmpFile.exists()) {
+            tmpFile.delete()
+        }
+
+        val kek = generateFreshKek()
         val dek = ByteArray(DEK_LEN)
         SecureRandom().nextBytes(dek)
         return try {
@@ -196,16 +245,29 @@ object AndroidKeystoreVault {
             val ciphertext = cipher.doFinal(dek)
             val envelope = encodeDekEnvelope(iv, ciphertext)
 
-            dekFile.parentFile?.mkdirs()
-            val tmpFile = File(dekFile.parentFile, "$DEK_FILENAME.tmp")
-            tmpFile.writeBytes(envelope)
+            FileOutputStream(tmpFile).use { out ->
+                out.write(envelope)
+                out.flush()
+                out.fd.sync()
+            }
             if (!tmpFile.renameTo(dekFile)) {
-                dekFile.writeBytes(envelope)
                 tmpFile.delete()
+                throw SecurityException("Atomic replacement of sealed vault DEK file failed.")
             }
             dek
         } catch (t: Throwable) {
             dek.fill(0)
+            tmpFile.delete()
+            // Clean up the newly generated KEK if committing the initial DEK failed before persistence,
+            // so a failed first launch does not lock out retry as a partial-key recovery error.
+            try {
+                val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+                if (!dekFile.exists() && ks.containsAlias(KEY_ALIAS)) {
+                    ks.deleteEntry(KEY_ALIAS)
+                }
+            } catch (_: Throwable) {
+                // ignore secondary cleanup failure
+            }
             throw t
         }
     }

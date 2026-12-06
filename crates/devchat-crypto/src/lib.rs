@@ -32,6 +32,8 @@ pub enum CryptoError {
     DpapiFailed,
     #[error("Android Keystore protection failed")]
     KeystoreFailed,
+    #[error("Android Keystore protection failed: {0}")]
+    KeystoreDetail(String),
     #[error("secure native storage is unsupported on this platform (Windows DPAPI or Android Keystore is required)")]
     UnsupportedPlatform,
     #[error("invalid backup envelope")]

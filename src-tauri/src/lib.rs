@@ -593,6 +593,15 @@ async fn clear_workspace(
         old_mesh.close().await;
     }
 
+    // Close and drop any active SQLite connection before removing database and WAL/SHM files.
+    {
+        let mut store_guard = state
+            .store
+            .lock()
+            .map_err(|_| "Local store lock error.".to_string())?;
+        *store_guard = Err("Workspace recovery reset in progress.".to_string());
+    }
+
     for candidate in [
         path.clone(),
         path.with_file_name("devchat.db-wal"),

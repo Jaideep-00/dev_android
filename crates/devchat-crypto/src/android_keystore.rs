@@ -1,7 +1,7 @@
 use crate::vault::{open_vault_envelope, seal_vault_envelope};
 use crate::CryptoError;
-use jni::objects::{JByteArray, JClass, JObject, JValue};
-use jni::JavaVM;
+use jni::objects::{JByteArray, JClass, JObject, JString, JValue};
+use jni::{JNIEnv, JavaVM};
 use zeroize::Zeroize;
 
 struct ZeroizedDek([u8; 32]);
@@ -10,6 +10,38 @@ impl Drop for ZeroizedDek {
     fn drop(&mut self) {
         self.0.zeroize();
     }
+}
+
+fn take_java_exception_detail(env: &mut JNIEnv<'_>) -> Option<String> {
+    if !env.exception_check().unwrap_or(false) {
+        return None;
+    }
+    let msg = (|| -> Option<String> {
+        let throwable = env.exception_occurred().ok()?;
+        let _ = env.exception_clear();
+        if throwable.is_null() {
+            return None;
+        }
+        let msg_obj = env
+            .call_method(&throwable, "getMessage", "()Ljava/lang/String;", &[])
+            .and_then(|v| v.l())
+            .ok()?;
+        if msg_obj.is_null() {
+            return None;
+        }
+        let jstr = JString::from(msg_obj);
+        let text: String = env.get_string(&jstr).ok()?.into();
+        let trimmed = text.trim().to_string();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed)
+        }
+    })();
+    if env.exception_check().unwrap_or(false) {
+        let _ = env.exception_clear();
+    }
+    msg
 }
 
 fn fetch_keystore_dek() -> Result<ZeroizedDek, CryptoError> {
@@ -72,9 +104,8 @@ fn fetch_keystore_dek() -> Result<ZeroizedDek, CryptoError> {
     // Forget the borrowed raw JObject wrapper; `ndk_context` retains ownership of the global ref.
     std::mem::forget(ctx_obj);
 
-    if env.exception_check().unwrap_or(false) {
-        let _ = env.exception_clear();
-        return Err(CryptoError::KeystoreFailed);
+    if let Some(detail) = take_java_exception_detail(&mut env) {
+        return Err(CryptoError::KeystoreDetail(detail));
     }
 
     result
