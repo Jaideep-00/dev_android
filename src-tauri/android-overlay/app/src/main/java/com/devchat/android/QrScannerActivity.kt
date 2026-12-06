@@ -1,10 +1,13 @@
 package com.devchat.android
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
+import android.net.Uri
 import android.os.Bundle
+import android.provider.Settings
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
@@ -47,8 +50,10 @@ class QrScannerActivity : AppCompatActivity() {
     private lateinit var previewView: PreviewView
     private lateinit var statusText: TextView
     private lateinit var torchButton: Button
+    private lateinit var settingsButton: Button
     private lateinit var cameraExecutor: ExecutorService
     private var requestId: String = ""
+    private var cameraProvider: ProcessCameraProvider? = null
     private var camera: Camera? = null
     private var torchEnabled = false
     private val completed = AtomicBoolean(false)
@@ -65,8 +70,10 @@ class QrScannerActivity : AppCompatActivity() {
     private val cameraPermissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
             if (granted) {
+                settingsButton.visibility = View.GONE
                 startCameraPreview()
             } else {
+                settingsButton.visibility = View.VISIBLE
                 statusText.text =
                     "Camera permission was denied. Grant Camera permission in Android Settings to scan DevChat invite QR codes."
             }
@@ -167,6 +174,28 @@ class QrScannerActivity : AppCompatActivity() {
         }
         headerRow.addView(torchButton)
 
+        settingsButton = Button(this).apply {
+            text = "Settings"
+            isAllCaps = false
+            setTextColor(Color.parseColor("#F5F6FA"))
+            setBackgroundColor(Color.parseColor("#23273A"))
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                marginStart = dp(8)
+            }
+            setOnClickListener {
+                val appSettingsIntent = Intent(
+                    Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.fromParts("package", packageName, null),
+                )
+                startActivity(appSettingsIntent)
+            }
+        }
+        headerRow.addView(settingsButton)
+
         val cancelBtn = Button(this).apply {
             text = "Cancel"
             isAllCaps = false
@@ -206,7 +235,8 @@ class QrScannerActivity : AppCompatActivity() {
         providerFuture.addListener(
             {
                 try {
-                    val cameraProvider = providerFuture.get()
+                    val provider = providerFuture.get()
+                    cameraProvider = provider
                     val preview = Preview.Builder().build().also {
                         it.surfaceProvider = previewView.surfaceProvider
                     }
@@ -219,8 +249,8 @@ class QrScannerActivity : AppCompatActivity() {
                             }
                         }
 
-                    cameraProvider.unbindAll()
-                    val boundCamera = cameraProvider.bindToLifecycle(
+                    provider.unbindAll()
+                    val boundCamera = provider.bindToLifecycle(
                         this,
                         CameraSelector.DEFAULT_BACK_CAMERA,
                         preview,
@@ -247,33 +277,36 @@ class QrScannerActivity : AppCompatActivity() {
             return
         }
         try {
-            val yPlane = image.planes.firstOrNull() ?: return
-            val buffer = yPlane.buffer.duplicate().apply { rewind() }
-            val tightY = compactYPlane(
-                buffer = buffer,
-                width = image.width,
-                height = image.height,
-                rowStride = yPlane.rowStride,
-                pixelStride = yPlane.pixelStride,
-            )
+            val yPlane = image.planes.firstOrNull()
+            if (yPlane != null) {
+                val buffer = yPlane.buffer.duplicate().apply { rewind() }
+                val tightY = compactYPlane(
+                    buffer = buffer,
+                    width = image.width,
+                    height = image.height,
+                    rowStride = yPlane.rowStride,
+                    pixelStride = yPlane.pixelStride,
+                )
 
-            val source = PlanarYUVLuminanceSource(
-                tightY,
-                image.width,
-                image.height,
-                0,
-                0,
-                image.width,
-                image.height,
-                false,
-            )
-            val bitmap = BinaryBitmap(HybridBinarizer(source))
-            val result = qrReader.decodeWithState(bitmap)
-            val text = result?.text?.trim().orEmpty()
-            if (text.isNotEmpty() && completed.compareAndSet(false, true)) {
-                runOnUiThread {
-                    DevChatAndroidBridge.deliverQrResult(requestId, true, text)
-                    finish()
+                val source = PlanarYUVLuminanceSource(
+                    tightY,
+                    image.width,
+                    image.height,
+                    0,
+                    0,
+                    image.width,
+                    image.height,
+                    false,
+                )
+                val bitmap = BinaryBitmap(HybridBinarizer(source))
+                val result = qrReader.decodeWithState(bitmap)
+                val text = result?.text?.trim().orEmpty()
+                if (text.isNotEmpty() && completed.compareAndSet(false, true)) {
+                    runOnUiThread {
+                        releaseCameraResources()
+                        DevChatAndroidBridge.deliverQrResult(requestId, true, text)
+                        finish()
+                    }
                 }
             }
         } catch (_: NotFoundException) {
@@ -286,8 +319,18 @@ class QrScannerActivity : AppCompatActivity() {
         }
     }
 
+    private fun releaseCameraResources() {
+        try {
+            cameraProvider?.unbindAll()
+        } catch (_: Throwable) {
+            // Ignore camera teardown races
+        }
+        camera = null
+    }
+
     private fun finishCancelled() {
         if (completed.compareAndSet(false, true)) {
+            releaseCameraResources()
             DevChatAndroidBridge.deliverQrResult(requestId, true, "")
         }
         finish()
@@ -295,6 +338,7 @@ class QrScannerActivity : AppCompatActivity() {
 
     private fun finishError(message: String) {
         if (completed.compareAndSet(false, true)) {
+            releaseCameraResources()
             DevChatAndroidBridge.deliverQrResult(requestId, false, message)
         }
         finish()
@@ -304,6 +348,7 @@ class QrScannerActivity : AppCompatActivity() {
         if (completed.compareAndSet(false, true)) {
             DevChatAndroidBridge.deliverQrResult(requestId, true, "")
         }
+        releaseCameraResources()
         cameraExecutor.shutdownNow()
         super.onDestroy()
     }

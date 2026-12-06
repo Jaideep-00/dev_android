@@ -8,9 +8,6 @@ import android.os.Bundle
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
-import androidx.lifecycle.DefaultLifecycleObserver
-import androidx.lifecycle.LifecycleOwner
-import androidx.lifecycle.ProcessLifecycleOwner
 
 class MainActivity : TauriActivity() {
     private val safCreateDocumentLauncher =
@@ -24,21 +21,11 @@ class MainActivity : TauriActivity() {
             // App continues gracefully if notification permission is declined
         }
 
-    private val processObserver = object : DefaultLifecycleObserver {
-        override fun onStart(owner: LifecycleOwner) {
-            DevChatAndroidBridge.onHostLifecycle(applicationContext, true)
-        }
-
-        override fun onStop(owner: LifecycleOwner) {
-            DevChatAndroidBridge.onHostLifecycle(applicationContext, false)
-        }
-    }
-
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         DevChatAndroidBridge.attachActivity(this)
-        ProcessLifecycleOwner.get().lifecycle.addObserver(processObserver)
+        DevChatAndroidBridge.ensureProcessLifecycleObserver(applicationContext)
         requestNotificationsOnceIfNeeded()
     }
 
@@ -49,7 +36,7 @@ class MainActivity : TauriActivity() {
     }
 
     override fun onDestroy() {
-        ProcessLifecycleOwner.get().lifecycle.removeObserver(processObserver)
+        DevChatAndroidBridge.detachActivity(this)
         super.onDestroy()
     }
 
@@ -59,7 +46,13 @@ class MainActivity : TauriActivity() {
             type = mimeType
             putExtra(Intent.EXTRA_TITLE, filename)
         }
-        safCreateDocumentLauncher.launch(intent)
+        try {
+            safCreateDocumentLauncher.launch(intent)
+        } catch (t: Throwable) {
+            DevChatAndroidBridge.failPendingSafSave(
+                t.message ?: "Unable to open Android file save dialog.",
+            )
+        }
     }
 
     private fun requestNotificationsOnceIfNeeded() {

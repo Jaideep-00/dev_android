@@ -2,6 +2,7 @@ param(
   [ValidateSet("debug", "release")]
   [string]$Profile = "debug",
   [string[]]$Abis = @("arm64-v8a"),
+  [switch]$ForceOverlay,
   [switch]$SkipOverlay
 )
 
@@ -92,6 +93,7 @@ try {
   $env:ANDROID_HOME = $androidSdk
   $env:NDK_HOME = $ndkDir
 
+  $freshlyInitialized = $false
   if (-not (Test-Path -LiteralPath $gradlew)) {
     Write-Host "[0/4] Initializing Tauri Android project (src-tauri/gen/android)..."
     if (-not (Test-Path -LiteralPath (Join-Path $repoRoot "node_modules"))) {
@@ -101,11 +103,13 @@ try {
     if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $gradlew)) {
       throw "Failed to initialize Android project via 'npx tauri android init --ci'."
     }
+    $freshlyInitialized = $true
   }
 
   $overlayDir = Join-Path $repoRoot "src-tauri\android-overlay"
   if (-not $SkipOverlay -and (Test-Path -LiteralPath $overlayDir)) {
-    Write-Host "[0/4] Syncing tracked Android source overlay..."
+    $copiedCount = 0
+    $preservedCount = 0
     Get-ChildItem -LiteralPath $overlayDir -Recurse -File | ForEach-Object {
       $rel = $_.FullName.Substring($overlayDir.Length).TrimStart('\', '/')
       $dest = Join-Path $androidDir $rel
@@ -113,8 +117,21 @@ try {
       if (-not (Test-Path -LiteralPath $destParent)) {
         New-Item -ItemType Directory -Force -Path $destParent | Out-Null
       }
-      Copy-Item -Force $_.FullName $dest
+      $shouldCopy = $freshlyInitialized -or $ForceOverlay -or (-not (Test-Path -LiteralPath $dest))
+      if (-not $shouldCopy) {
+        $destItem = Get-Item -LiteralPath $dest
+        if ($_.LastWriteTimeUtc -gt $destItem.LastWriteTimeUtc) {
+          $shouldCopy = $true
+        }
+      }
+      if ($shouldCopy) {
+        Copy-Item -Force $_.FullName $dest
+        $copiedCount++
+      } else {
+        $preservedCount++
+      }
     }
+    Write-Host "[0/4] Android overlay sync complete (applied: $copiedCount, preserved existing: $preservedCount)."
   }
 
   Write-Host "[1/4] Building React + TypeScript frontend (dist/)..."

@@ -18,7 +18,6 @@ devchat-core = { path = "../crates/devchat-core" }
 devchat-crypto = { path = "../crates/devchat-crypto" }
 devchat-net = { path = "../crates/devchat-net" }
 devchat-store = { path = "../crates/devchat-store" }
-dirs.workspace = true
 hex.workspace = true
 rand.workspace = true
 serde.workspace = true
@@ -26,6 +25,9 @@ serde_json.workspace = true
 tauri = { version = "2", features = [] }
 tauri-plugin-opener = "2"
 tokio.workspace = true
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+dirs.workspace = true
 
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.21"

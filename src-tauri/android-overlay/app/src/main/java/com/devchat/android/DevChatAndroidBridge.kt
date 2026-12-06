@@ -17,12 +17,16 @@ import android.os.Build
 import androidx.annotation.Keep
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.DefaultLifecycleObserver
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.ProcessLifecycleOwner
 import org.json.JSONArray
 import org.json.JSONObject
 import java.lang.ref.WeakReference
 import java.net.Inet4Address
 import java.net.Inet6Address
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Central Android native platform bridge invoked from Rust via JNI and from MainActivity.
@@ -34,22 +38,48 @@ object DevChatAndroidBridge {
     private const val MSG_CHANNEL_ID = "devchat_messages"
     private val ioExecutor = Executors.newSingleThreadExecutor()
     private val lock = Any()
+    private val processObserverRegistered = AtomicBoolean(false)
 
     private var activityRef: WeakReference<MainActivity>? = null
     private var connectivityRegistered = false
     private var multicastLock: WifiManager.MulticastLock? = null
     private var multicastDesired = false
     private var isForeground = true
+    private var foregroundServiceActive = false
 
     @Volatile
     private var pendingSafRequestId: String? = null
 
+    fun ensureProcessLifecycleObserver(appContext: Context) {
+        if (!processObserverRegistered.compareAndSet(false, true)) return
+        val ctx = appContext.applicationContext ?: appContext
+        val observer = object : DefaultLifecycleObserver {
+            override fun onStart(owner: LifecycleOwner) {
+                onHostLifecycle(ctx, true)
+            }
+
+            override fun onStop(owner: LifecycleOwner) {
+                onHostLifecycle(ctx, false)
+            }
+        }
+        ProcessLifecycleOwner.get().lifecycle.addObserver(observer)
+    }
+
     fun attachActivity(activity: MainActivity) {
+        val appCtx = activity.applicationContext ?: activity
         synchronized(lock) {
             activityRef = WeakReference(activity)
-            registerConnectivityCallbacksLocked(activity.applicationContext)
+            registerConnectivityCallbacksLocked(appCtx)
         }
-        pushNetworkSnapshot(activity.applicationContext)
+        pushNetworkSnapshot(appCtx)
+    }
+
+    fun detachActivity(activity: MainActivity) {
+        synchronized(lock) {
+            if (activityRef?.get() === activity) {
+                activityRef = null
+            }
+        }
     }
 
     fun onHostLifecycle(context: Context, foreground: Boolean) {
@@ -241,17 +271,34 @@ object DevChatAndroidBridge {
         }
     }
 
+    private fun deliverSafResult(requestId: String, ok: Boolean, saved: Boolean, error: String) {
+        try {
+            nativeOnSafSaveResult(requestId, ok, saved, error)
+        } catch (_: UnsatisfiedLinkError) {
+            // Native library not loaded
+        }
+    }
+
+    fun failPendingSafSave(reason: String) {
+        val reqId = synchronized(lock) {
+            val current = pendingSafRequestId
+            pendingSafRequestId = null
+            current
+        } ?: return
+        deliverSafResult(reqId, false, false, reason)
+    }
+
     @Keep
     @JvmStatic
     fun startSafSave(context: Context, requestId: String, filename: String, mimeType: String) {
         val activity = activityRef?.get()
-        if (activity == null) {
-            nativeOnSafSaveResult(requestId, false, false, "DevChat window is not active.")
+        if (activity == null || activity.isFinishing || activity.isDestroyed) {
+            deliverSafResult(requestId, false, false, "DevChat window is not active.")
             return
         }
         synchronized(lock) {
             if (pendingSafRequestId != null) {
-                nativeOnSafSaveResult(requestId, false, false, "Another file save dialog is already open.")
+                deliverSafResult(requestId, false, false, "Another file save dialog is already open.")
                 return
             }
             pendingSafRequestId = requestId
@@ -263,7 +310,7 @@ object DevChatAndroidBridge {
                 synchronized(lock) {
                     pendingSafRequestId = null
                 }
-                nativeOnSafSaveResult(requestId, false, false, t.message ?: "Unable to launch file picker.")
+                deliverSafResult(requestId, false, false, t.message ?: "Unable to launch file picker.")
             }
         }
     }
@@ -276,16 +323,20 @@ object DevChatAndroidBridge {
         } ?: return
 
         if (uri == null) {
-            nativeOnSafSaveResult(reqId, true, false, "")
+            deliverSafResult(reqId, true, false, "")
             return
         }
 
         val resolver = activity.contentResolver
         ioExecutor.execute {
             try {
-                val payload = nativeTakeSafPayload(reqId)
+                val payload = try {
+                    nativeTakeSafPayload(reqId)
+                } catch (_: UnsatisfiedLinkError) {
+                    null
+                }
                 if (payload == null) {
-                    nativeOnSafSaveResult(reqId, false, false, "File payload expired before write.")
+                    deliverSafResult(reqId, false, false, "File payload expired before write.")
                     return@execute
                 }
                 val stream = resolver.openOutputStream(uri)
@@ -294,9 +345,9 @@ object DevChatAndroidBridge {
                     out.write(payload)
                     out.flush()
                 }
-                nativeOnSafSaveResult(reqId, true, true, "")
+                deliverSafResult(reqId, true, true, "")
             } catch (t: Throwable) {
-                nativeOnSafSaveResult(reqId, false, false, t.message ?: "Failed writing document.")
+                deliverSafResult(reqId, false, false, t.message ?: "Failed writing document.")
             }
         }
     }
@@ -373,9 +424,22 @@ object DevChatAndroidBridge {
         progressPct: Int,
     ) {
         val appCtx = context.applicationContext ?: context
-        if (active && !synchronized(lock) { isForeground }) {
-            return
+        val shouldProceed = synchronized(lock) {
+            if (active) {
+                if (!isForeground && !foregroundServiceActive) {
+                    false
+                } else {
+                    foregroundServiceActive = true
+                    true
+                }
+            } else {
+                val wasActive = foregroundServiceActive
+                foregroundServiceActive = false
+                wasActive
+            }
         }
+        if (!shouldProceed) return
+
         val intent = Intent(appCtx, DevChatForegroundService::class.java).apply {
             action = if (active) {
                 DevChatForegroundService.ACTION_START_OR_UPDATE
@@ -395,7 +459,9 @@ object DevChatAndroidBridge {
                 appCtx.startService(intent)
             }
         } catch (_: Throwable) {
-            // Android 12+ may restrict starting FGS while app is backgrounded
+            synchronized(lock) {
+                if (active) foregroundServiceActive = false
+            }
         }
     }
 
