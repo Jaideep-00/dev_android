@@ -24,6 +24,8 @@ struct AndroidLifecycleEvent {
 #[serde(rename_all = "camelCase")]
 struct AndroidNetworkChangedEvent {
     interfaces: Vec<NetworkInterfaceCandidate>,
+    direct_addrs: Vec<String>,
+    relay_urls: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -345,20 +347,37 @@ pub extern "system" fn Java_com_devchat_android_DevChatAndroidBridge_nativeUpdat
         return;
     };
     let updated = update_android_interfaces(parsed);
+    let app_opt = ANDROID_APP_HANDLE.get().cloned();
     if let Some(p2p_mesh) = ANDROID_P2P_MESH.get() {
         let p2p_clone = Arc::clone(p2p_mesh);
         tauri::async_runtime::spawn(async move {
-            let guard = p2p_clone.read().await;
-            if let Some(handle) = guard.as_ref() {
-                handle.reset_paths_on_network_change().await;
+            let (direct_addrs, relay_urls) = {
+                let guard = p2p_clone.read().await;
+                if let Some(handle) = guard.as_ref() {
+                    handle.reset_paths_on_network_change().await;
+                    (handle.local_direct_addrs(), handle.local_relay_urls())
+                } else {
+                    (Vec::new(), Vec::new())
+                }
+            };
+            if let Some(app) = app_opt {
+                let _ = app.emit(
+                    "devchat://network-changed",
+                    AndroidNetworkChangedEvent {
+                        interfaces: updated,
+                        direct_addrs,
+                        relay_urls,
+                    },
+                );
             }
         });
-    }
-    if let Some(app) = ANDROID_APP_HANDLE.get() {
+    } else if let Some(app) = app_opt {
         let _ = app.emit(
             "devchat://network-changed",
             AndroidNetworkChangedEvent {
                 interfaces: updated,
+                direct_addrs: Vec::new(),
+                relay_urls: Vec::new(),
             },
         );
     }

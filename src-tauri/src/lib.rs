@@ -505,13 +505,14 @@ async fn start_p2p_mesh_with_key(
     relay_config: RelayConfig,
     mut key_bytes: [u8; 32],
 ) -> Result<String, String> {
-    let emitter = app_handle.clone();
-    let res = IrohMeshHandle::start(
+    let emitter_pkt = app_handle.clone();
+    let emitter_addr = app_handle.clone();
+    let res = IrohMeshHandle::start_with_addr_watcher(
         Some(key_bytes),
         relay_config,
         reg,
         move |pkt| {
-            let _ = emitter.emit(
+            let _ = emitter_pkt.emit(
                 "devchat://p2p-packet",
                 IncomingP2pEvent {
                     packet_json: pkt.packet_json,
@@ -519,6 +520,18 @@ async fn start_p2p_mesh_with_key(
                     lane: pkt.lane,
                     path_kind: pkt.path_kind,
                     source_addr: pkt.source_addr,
+                },
+            );
+        },
+        move |snap| {
+            let _ = emitter_addr.emit(
+                "devchat://p2p-status",
+                P2pStatusEvent {
+                    ready: true,
+                    endpoint_id: Some(snap.endpoint_id),
+                    direct_addrs: snap.direct_addrs,
+                    relay_urls: snap.relay_urls,
+                    error: None,
                 },
             );
         },
@@ -996,33 +1009,19 @@ fn validate_rendezvous_server_input(server_addr: &str) -> Result<String, String>
     }
     if trimmed
         .chars()
-        .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '/' | '?' | '#' | '@'))
+        .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '?' | '#' | '@' | '\\'))
     {
-        return Err("Rendezvous server must be a clean host:port address.".to_string());
+        return Err("Rendezvous server must be a clean https://host[:port] or host:port address.".to_string());
     }
-    if !trimmed.contains(':') {
-        return Err("Rendezvous server address must include a TCP port (host:port).".to_string());
-    }
-    Ok(trimmed.to_string())
-}
-
-async fn resolve_rendezvous_addr(server_addr: &str) -> Result<SocketAddr, String> {
-    let clean = validate_rendezvous_server_input(server_addr)?;
-    if let Ok(sock) = clean.parse::<SocketAddr>() {
-        if sock.port() == 0 || sock.ip().is_unspecified() || sock.ip().is_multicast() {
-            return Err("Refusing unspecified, multicast, or zero-port rendezvous address.".to_string());
+    if let Some(rest) = trimmed.strip_prefix("https://") {
+        if rest.contains('/') {
+            return Err("Rendezvous server HTTPS endpoint must not contain a path.".to_string());
         }
-        return Ok(sock);
+    } else if trimmed.contains("://") || trimmed.contains('/') {
+        return Err("Rendezvous server must use https:// or host:port over TLS.".to_string());
     }
-    let resolved = tokio::time::timeout(
-        std::time::Duration::from_secs(3),
-        tokio::net::lookup_host(&clean),
-    )
-    .await
-    .map_err(|_| "Rendezvous DNS lookup timed out.".to_string())?
-    .map_err(|e| format!("Rendezvous DNS lookup failed: {e}"))?
-    .find(|addr| addr.port() > 0 && !addr.ip().is_unspecified() && !addr.ip().is_multicast());
-    resolved.ok_or_else(|| "Unable to resolve a usable rendezvous host address.".to_string())
+    devchat_net::parse_rendezvous_endpoint(trimmed).map_err(|e| e.to_string())?;
+    Ok(trimmed.to_string())
 }
 
 #[tauri::command]
@@ -1033,9 +1032,10 @@ async fn announce_rendezvous(
     direct_addrs: Vec<String>,
     room_tags: Vec<String>,
     ttl_ms: Option<u64>,
+    custom_ca_pem: Option<String>,
 ) -> Result<SignedPeerAnnouncement, String> {
     validate_identifier(&author_id, "Author ID")?;
-    let resolved = resolve_rendezvous_addr(&server_addr).await?;
+    let clean_server = validate_rendezvous_server_input(&server_addr)?;
     let (live_addrs, live_relays) = {
         let guard = state.p2p_mesh.read().await;
         if let Some(handle) = guard.as_ref() {
@@ -1085,7 +1085,9 @@ async fn announce_rendezvous(
     );
     p2p_seed.zeroize();
     let ann = sign_res.map_err(|e| e.to_string())?;
-    RendezvousClient::new(resolved)
+    RendezvousClient::connect_configured(&clean_server, custom_ca_pem.as_deref())
+        .await
+        .map_err(|e| e.to_string())?
         .announce(&ann)
         .await
         .map_err(|e| e.to_string())?;
@@ -1096,9 +1098,12 @@ async fn announce_rendezvous(
 async fn lookup_rendezvous_peer(
     server_addr: String,
     endpoint_id: String,
+    custom_ca_pem: Option<String>,
 ) -> Result<Option<SignedPeerAnnouncement>, String> {
-    let resolved = resolve_rendezvous_addr(&server_addr).await?;
-    RendezvousClient::new(resolved)
+    let clean_server = validate_rendezvous_server_input(&server_addr)?;
+    RendezvousClient::connect_configured(&clean_server, custom_ca_pem.as_deref())
+        .await
+        .map_err(|e| e.to_string())?
         .lookup_peer(endpoint_id.trim())
         .await
         .map_err(|e| e.to_string())
@@ -1108,9 +1113,12 @@ async fn lookup_rendezvous_peer(
 async fn lookup_rendezvous_room(
     server_addr: String,
     room_tag: String,
+    custom_ca_pem: Option<String>,
 ) -> Result<Vec<SignedPeerAnnouncement>, String> {
-    let resolved = resolve_rendezvous_addr(&server_addr).await?;
-    RendezvousClient::new(resolved)
+    let clean_server = validate_rendezvous_server_input(&server_addr)?;
+    RendezvousClient::connect_configured(&clean_server, custom_ca_pem.as_deref())
+        .await
+        .map_err(|e| e.to_string())?
         .lookup_room_tag(room_tag.trim())
         .await
         .map_err(|e| e.to_string())
@@ -1528,6 +1536,9 @@ mod tests {
             "192.168.1.10:8787"
         );
         assert!(validate_rendezvous_server_input("rendezvous.devchat.example:8787").is_ok());
+        assert!(validate_rendezvous_server_input("https://rendezvous.devchat.example").is_ok());
+        assert!(validate_rendezvous_server_input("https://rendezvous.devchat.example:8443").is_ok());
+        assert!(validate_rendezvous_server_input("http://rendezvous.devchat.example:8787").is_err());
         assert!(validate_rendezvous_server_input("no-port").is_err());
         assert!(validate_rendezvous_server_input("https://host:8787/path").is_err());
         assert!(validate_rendezvous_server_input("bad\nhost:8787").is_err());

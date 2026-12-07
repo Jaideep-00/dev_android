@@ -5,14 +5,14 @@ use devchat_core::transport::{
     DEVCHAT_ALPN_CTRL,
 };
 use iroh::endpoint::{presets, Connection, SendStream};
-use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMap, RelayMode, RelayUrl, SecretKey, TransportAddr};
+use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMap, RelayMode, RelayUrl, SecretKey, TransportAddr, Watcher};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex as StdMutex};
 use std::time::Duration;
 use thiserror::Error;
-use tokio::sync::{Mutex as AsyncMutex, Semaphore};
+use tokio::sync::{watch, Mutex as AsyncMutex, Semaphore};
 
 pub const MAX_P2P_PEERS: usize = 64;
 const P2P_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -207,6 +207,63 @@ pub fn build_endpoint_addr(
     Ok(EndpointAddr::from_parts(endpoint_id, addrs))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EndpointAddressSnapshot {
+    pub endpoint_id: String,
+    pub direct_addrs: Vec<String>,
+    pub relay_urls: Vec<String>,
+}
+
+fn collect_snapshot_from_endpoint(
+    endpoint: &Endpoint,
+    ep_addr: &EndpointAddr,
+) -> EndpointAddressSnapshot {
+    let mut raw_addrs: Vec<SocketAddr> = ep_addr.ip_addrs().copied().collect();
+    let bound = endpoint.bound_sockets();
+    let lan_ifaces = crate::interface::enumerate_lan_interfaces();
+    for b in bound {
+        if !b.ip().is_unspecified() && !b.ip().is_loopback() {
+            raw_addrs.push(b);
+            continue;
+        }
+        if b.port() == 0 {
+            continue;
+        }
+        for iface in &lan_ifaces {
+            if !iface.is_up || iface.is_loopback {
+                continue;
+            }
+            if b.is_ipv4() && !iface.ipv4.trim().is_empty() {
+                if let Ok(ip4) = iface.ipv4.trim().parse::<std::net::Ipv4Addr>() {
+                    raw_addrs.push(SocketAddr::from((ip4, b.port())));
+                }
+            } else if b.is_ipv6() {
+                if let Some(ref v6_raw) = iface.ipv6 {
+                    let clean = v6_raw.split('%').next().unwrap_or("").trim();
+                    if let Ok(ip6) = clean.parse::<std::net::Ipv6Addr>() {
+                        raw_addrs.push(SocketAddr::from((ip6, b.port())));
+                    }
+                }
+            }
+        }
+    }
+
+    let direct_addrs = collect_valid_direct_addrs(raw_addrs)
+        .into_iter()
+        .map(|sa| sa.to_string())
+        .collect();
+    let mut relay_urls: Vec<String> = ep_addr.relay_urls().map(|u| u.to_string()).collect();
+    relay_urls.sort();
+    relay_urls.dedup();
+
+    EndpointAddressSnapshot {
+        endpoint_id: endpoint.id().to_string(),
+        direct_addrs,
+        relay_urls,
+    }
+}
+
 /// Encrypted, peer-authenticated cross-network P2P QUIC transport backed by `iroh`.
 /// Preserves full LAN independence while enabling IPv6, IPv4 hole punching, and
 /// replaceable external relay fallback.
@@ -216,6 +273,10 @@ pub struct IrohMeshHandle {
     connections: Arc<AsyncMutex<HashMap<(EndpointId, TrafficLane), Connection>>>,
     send_streams: Arc<AsyncMutex<HashMap<(EndpointId, TrafficLane), Arc<AsyncMutex<SendStream>>>>>,
     peer_author_hints: Arc<AsyncMutex<HashMap<EndpointId, String>>>,
+    latest_snapshot: Arc<StdMutex<EndpointAddressSnapshot>>,
+    shutdown_tx: watch::Sender<bool>,
+    nudge_addr_tx: watch::Sender<u64>,
+    watcher_started: Arc<AtomicBool>,
 }
 
 impl IrohMeshHandle {
@@ -227,6 +288,21 @@ impl IrohMeshHandle {
     ) -> Result<Self, P2pError>
     where
         F: Fn(IncomingP2pPacket) + Send + Sync + 'static,
+    {
+        Self::start_with_addr_watcher(secret_key_bytes, relay_config, registry, on_packet, |_| {})
+            .await
+    }
+
+    pub async fn start_with_addr_watcher<F, W>(
+        secret_key_bytes: Option<[u8; 32]>,
+        relay_config: RelayConfig,
+        registry: Arc<ConnectionRegistry>,
+        on_packet: F,
+        on_addr_change: W,
+    ) -> Result<Self, P2pError>
+    where
+        F: Fn(IncomingP2pPacket) + Send + Sync + 'static,
+        W: Fn(EndpointAddressSnapshot) + Send + Sync + 'static,
     {
         let secret_key = match secret_key_bytes {
             Some(raw) => SecretKey::from_bytes(&raw),
@@ -293,13 +369,88 @@ impl IrohMeshHandle {
         let peer_author_hints: Arc<AsyncMutex<HashMap<EndpointId, String>>> =
             Arc::new(AsyncMutex::new(HashMap::new()));
 
+        let initial_snap = collect_snapshot_from_endpoint(&endpoint, &endpoint.addr());
+        let latest_snapshot = Arc::new(StdMutex::new(initial_snap.clone()));
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let (nudge_addr_tx, mut nudge_addr_rx) = watch::channel(0u64);
+        let watcher_started = Arc::new(AtomicBool::new(false));
+
         let handle = Self {
             endpoint: endpoint.clone(),
             registry: Arc::clone(&registry),
             connections: Arc::clone(&connections),
             send_streams: Arc::clone(&send_streams),
             peer_author_hints: Arc::clone(&peer_author_hints),
+            latest_snapshot: Arc::clone(&latest_snapshot),
+            shutdown_tx: shutdown_tx.clone(),
+            nudge_addr_tx: nudge_addr_tx.clone(),
+            watcher_started: Arc::clone(&watcher_started),
         };
+
+        if watcher_started
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            let watch_ep = endpoint.clone();
+            let snap_store = Arc::clone(&latest_snapshot);
+            let watch_cb = Arc::new(on_addr_change);
+            tokio::spawn(async move {
+                let mut addr_watcher = watch_ep.watch_addr();
+                let mut last_emitted = collect_snapshot_from_endpoint(&watch_ep, &addr_watcher.get());
+                if let Ok(mut g) = snap_store.lock() {
+                    *g = last_emitted.clone();
+                }
+
+                loop {
+                    tokio::select! {
+                        changed = shutdown_rx.changed() => {
+                            if changed.is_err() || *shutdown_rx.borrow() {
+                                break;
+                            }
+                        }
+                        upd = addr_watcher.updated() => {
+                            match upd {
+                                Ok(_ep_addr) => {
+                                    // Brief coalesce so simultaneous IP/relay interface events emit one clean update.
+                                    tokio::select! {
+                                        _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+                                        ch = shutdown_rx.changed() => {
+                                            if ch.is_err() || *shutdown_rx.borrow() {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    let current = addr_watcher.get();
+                                    let next_snap = collect_snapshot_from_endpoint(&watch_ep, &current);
+                                    if next_snap != last_emitted {
+                                        last_emitted = next_snap.clone();
+                                        if let Ok(mut g) = snap_store.lock() {
+                                            *g = next_snap.clone();
+                                        }
+                                        watch_cb(next_snap);
+                                    }
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        nudged = nudge_addr_rx.changed() => {
+                            if nudged.is_err() {
+                                break;
+                            }
+                            let current = watch_ep.addr();
+                            let next_snap = collect_snapshot_from_endpoint(&watch_ep, &current);
+                            if next_snap != last_emitted {
+                                last_emitted = next_snap.clone();
+                                if let Ok(mut g) = snap_store.lock() {
+                                    *g = next_snap.clone();
+                                }
+                                watch_cb(next_snap);
+                            }
+                        }
+                    }
+                }
+            });
+        }
 
         let accept_ep = endpoint;
         let accept_cb = Arc::new(on_packet);
@@ -458,51 +609,19 @@ impl IrohMeshHandle {
     /// Returns deduplicated, validated `ip:port` / `[ipv6]:port` direct candidates currently
     /// known for this endpoint (endpoint-discovered reflexive/mapped addrs + bound LAN sockets).
     pub fn local_direct_addrs(&self) -> Vec<String> {
-        let ep_addr = self.endpoint.addr();
-        let mut raw_addrs: Vec<SocketAddr> = ep_addr.ip_addrs().copied().collect();
-
-        let bound = self.endpoint.bound_sockets();
-        let lan_ifaces = crate::interface::enumerate_lan_interfaces();
-        for b in bound {
-            if !b.ip().is_unspecified() && !b.ip().is_loopback() {
-                raw_addrs.push(b);
-                continue;
-            }
-            if b.port() == 0 {
-                continue;
-            }
-            for iface in &lan_ifaces {
-                if !iface.is_up || iface.is_loopback {
-                    continue;
-                }
-                if b.is_ipv4() && !iface.ipv4.trim().is_empty() {
-                    if let Ok(ip4) = iface.ipv4.trim().parse::<std::net::Ipv4Addr>() {
-                        raw_addrs.push(SocketAddr::from((ip4, b.port())));
-                    }
-                } else if b.is_ipv6() {
-                    if let Some(ref v6_raw) = iface.ipv6 {
-                        let clean = v6_raw.split('%').next().unwrap_or("").trim();
-                        if let Ok(ip6) = clean.parse::<std::net::Ipv6Addr>() {
-                            raw_addrs.push(SocketAddr::from((ip6, b.port())));
-                        }
-                    }
-                }
-            }
-        }
-
-        collect_valid_direct_addrs(raw_addrs)
-            .into_iter()
-            .map(|sa| sa.to_string())
-            .collect()
+        collect_snapshot_from_endpoint(&self.endpoint, &self.endpoint.addr()).direct_addrs
     }
 
     /// Returns active HTTPS relay URLs currently assigned to this endpoint.
     pub fn local_relay_urls(&self) -> Vec<String> {
-        self.endpoint
-            .addr()
-            .relay_urls()
-            .map(|u| u.to_string())
-            .collect()
+        collect_snapshot_from_endpoint(&self.endpoint, &self.endpoint.addr()).relay_urls
+    }
+
+    pub fn current_address_snapshot(&self) -> EndpointAddressSnapshot {
+        self.latest_snapshot
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| collect_snapshot_from_endpoint(&self.endpoint, &self.endpoint.addr()))
     }
 
     pub async fn bind_author_to_endpoint(&self, endpoint_id_str: &str, author_id: String) -> Result<(), P2pError> {
@@ -686,8 +805,8 @@ impl IrohMeshHandle {
         }
     }
 
-    /// Clears cached send streams and QUIC connections so subsequent sends
-    /// immediately negotiate fresh sockets/relays after a host network transition.
+    /// Clears cached QUIC send streams and connections and triggers an address snapshot refresh so
+    /// iroh/ICE immediately negotiate fresh sockets/relays after a host network transition.
     pub async fn reset_paths_on_network_change(&self) {
         self.send_streams.lock().await.clear();
         let drained: Vec<Connection> = {
@@ -697,9 +816,12 @@ impl IrohMeshHandle {
         for conn in drained {
             conn.close(0u32.into(), b"network-changed");
         }
+        let next = self.nudge_addr_tx.borrow().wrapping_add(1);
+        let _ = self.nudge_addr_tx.send(next);
     }
 
     pub async fn close(&self) {
+        let _ = self.shutdown_tx.send(true);
         self.endpoint.close().await;
     }
 }
@@ -999,5 +1121,57 @@ mod tests {
 
         peer_a.close().await;
         peer_b.close().await;
+    }
+
+    #[tokio::test]
+    async fn address_watcher_emits_endpoint_and_relay_updates_and_stops_on_close() {
+        let (_relay_map, relay_url, _server) = iroh::test_utils::run_relay_server()
+            .await
+            .expect("in-process iroh relay server starts");
+        let relay_cfg = RelayConfig {
+            mode: RelayConfigMode::Custom,
+            custom_relay_urls: vec![relay_url.to_string()],
+            insecure_skip_relay_cert_verify: true,
+        };
+        let reg = Arc::new(ConnectionRegistry::new(false));
+        let (addr_tx, mut addr_rx) = mpsc::unbounded_channel::<EndpointAddressSnapshot>();
+
+        let peer = IrohMeshHandle::start_with_addr_watcher(
+            None,
+            relay_cfg,
+            Arc::clone(&reg),
+            |_| {},
+            move |snap| {
+                let _ = addr_tx.send(snap);
+            },
+        )
+        .await
+        .expect("peer starts with address watcher");
+
+        peer.endpoint.online().await;
+        peer.reset_paths_on_network_change().await;
+
+        let update = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(snap) = addr_rx.recv().await {
+                    if !snap.relay_urls.is_empty() || !snap.direct_addrs.is_empty() {
+                        break snap;
+                    }
+                } else {
+                    panic!("address watcher channel closed unexpectedly");
+                }
+            }
+        })
+        .await
+        .expect("address watcher published updated endpoint snapshot");
+
+        assert_eq!(update.endpoint_id, peer.endpoint_id_string());
+        assert_eq!(update.relay_urls, vec![relay_url.to_string()]);
+        assert_eq!(peer.current_address_snapshot().endpoint_id, peer.endpoint_id_string());
+
+        // Closing the handle cleanly shuts down the watcher without hanging.
+        tokio::time::timeout(Duration::from_secs(3), peer.close())
+            .await
+            .expect("peer closes promptly with watcher shutdown");
     }
 }

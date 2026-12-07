@@ -3,6 +3,7 @@ import {
   PeerEndpointDirectory,
   deriveBlindedRoomTag,
   sanitizeDirectSocketAddrs,
+  validateCustomCaPem,
   validateDirectSocketAddr,
   validateRendezvousServerHostPort,
 } from './rendezvous';
@@ -48,12 +49,20 @@ describe('rendezvous - address sanitization, blinded tags, and PeerEndpointDirec
     ]);
   });
 
-  it('validates explicit rendezvous host:port strings', () => {
+  it('validates explicit TLS rendezvous endpoints and rejects plaintext http:// or path inputs', () => {
     expect(validateRendezvousServerHostPort('203.0.113.10:8787')).toBe('203.0.113.10:8787');
     expect(validateRendezvousServerHostPort('rendezvous.example.com:8787')).toBe('rendezvous.example.com:8787');
-    expect(validateRendezvousServerHostPort('https://rendezvous.example.com:8787')).toBeNull();
+    expect(validateRendezvousServerHostPort('https://rendezvous.example.com')).toBe('https://rendezvous.example.com');
+    expect(validateRendezvousServerHostPort('https://rendezvous.example.com:8443')).toBe('https://rendezvous.example.com:8443');
+    expect(validateRendezvousServerHostPort('http://rendezvous.example.com:8787')).toBeNull();
+    expect(validateRendezvousServerHostPort('https://rendezvous.example.com/path')).toBeNull();
     expect(validateRendezvousServerHostPort('rendezvous.example.com:0')).toBeNull();
     expect(validateRendezvousServerHostPort('rendezvous.example.com/path:8787')).toBeNull();
+
+    expect(
+      validateCustomCaPem('-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----'),
+    ).not.toBeNull();
+    expect(validateCustomCaPem('not a pem')).toBeNull();
   });
 
   it('preserves non-empty directAddrs across merges, rejects expired/unauthorized/spoofed announcements, and prunes stale entries', () => {
@@ -160,5 +169,47 @@ describe('rendezvous - address sanitization, blinded tags, and PeerEndpointDirec
     expect(dir.needsRefresh('alice', now + 90_000, 45_000)).toBe(true);
     expect(dir.getCandidate('alice', now + 125_000)).toBeUndefined();
     expect(dir.pruneExpired(now + 125_000)).toBe(1);
+
+    // 6. Rejects nonce replay and clears old stale directAddrs on newer network-change announcement
+    const replay = dir.upsertRendezvousAnnouncement({
+      announcement: {
+        version: 1,
+        authorId: 'alice',
+        endpointId: EP_ALICE,
+        relayUrl: 'https://relay.devchat.example',
+        directAddrs: ['198.51.100.44:41739'],
+        roomTags: ['0123456789abcdef0123456789abcdef'],
+        issuedAtMs: now,
+        expiresAtMs: now + 180_000,
+        nonce: 'n-1',
+        signatureHex: 'f'.repeat(128),
+      },
+      authorizedAuthors: new Set(['alice', 'bob']),
+      expectedEndpointByAuthor: new Map([['alice', EP_ALICE]]),
+      nowMs: now + 1_000,
+    });
+    expect(replay.accepted).toBe(false);
+    expect(replay.reason).toBe('replayed_nonce');
+
+    const freshCellular = dir.upsertRendezvousAnnouncement({
+      announcement: {
+        version: 1,
+        authorId: 'alice',
+        endpointId: EP_ALICE,
+        relayUrl: 'https://relay2.devchat.example',
+        directAddrs: [],
+        roomTags: ['0123456789abcdef0123456789abcdef'],
+        issuedAtMs: now + 5_000,
+        expiresAtMs: now + 240_000,
+        nonce: 'n-cellular-2',
+        signatureHex: 'a'.repeat(128),
+      },
+      authorizedAuthors: new Set(['alice', 'bob']),
+      expectedEndpointByAuthor: new Map([['alice', EP_ALICE]]),
+      nowMs: now + 130_000,
+    });
+    expect(freshCellular.accepted).toBe(true);
+    expect(freshCellular.candidate?.directAddrs).toEqual([]);
+    expect(freshCellular.candidate?.relayUrl).toBe('https://relay2.devchat.example');
   });
 });

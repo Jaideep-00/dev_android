@@ -10,12 +10,13 @@ use devchat_core::types::NetworkInterfaceCandidate;
 pub use interface::{cached_android_interfaces, enumerate_lan_interfaces, update_android_interfaces};
 pub use p2p::{
     build_endpoint_addr, collect_valid_direct_addrs, validate_external_direct_addr,
-    IncomingP2pPacket, IrohMeshHandle, P2pError, RelayConfig, RelayConfigMode,
+    EndpointAddressSnapshot, IncomingP2pPacket, IrohMeshHandle, P2pError, RelayConfig,
+    RelayConfigMode,
 };
 pub use peer_relay::{PeerRelayEnvelope, PeerRelayService, RelayDecision};
 pub use signaling::{
-    RendezvousClient, RendezvousDirectory, RendezvousServerHandle, SignalingError,
-    SignedPeerAnnouncement,
+    parse_rendezvous_endpoint, RendezvousClient, RendezvousDirectory, RendezvousEndpoint,
+    RendezvousServerHandle, SignalingError, SignedPeerAnnouncement,
 };
 pub use transport::{ConnectionRegistry, TransportEnvelopeMeta};
 use std::collections::HashMap;

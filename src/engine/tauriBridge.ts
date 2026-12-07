@@ -502,6 +502,7 @@ export async function announceNativeRendezvous(params: {
   directAddrs?: string[];
   roomTags?: string[];
   ttlMs?: number;
+  customCaPem?: string | null;
 }): Promise<{ ok: true; announcement: SignedPeerAnnouncement } | { ok: false; error: string }> {
   if (!isTauriRuntime()) {
     return { ok: false, error: 'Tauri runtime is unavailable' };
@@ -513,6 +514,7 @@ export async function announceNativeRendezvous(params: {
       directAddrs: params.directAddrs ?? [],
       roomTags: params.roomTags ?? [],
       ttlMs: params.ttlMs ?? null,
+      customCaPem: params.customCaPem ?? null,
     });
     return { ok: true, announcement };
   } catch (err) {
@@ -526,12 +528,14 @@ export async function announceNativeRendezvous(params: {
 export async function lookupNativeRendezvousPeer(
   serverAddr: string,
   endpointId: string,
+  customCaPem?: string | null,
 ): Promise<SignedPeerAnnouncement | null> {
   if (!isTauriRuntime()) return null;
   try {
     return await invoke<SignedPeerAnnouncement | null>('lookup_rendezvous_peer', {
       serverAddr,
       endpointId,
+      customCaPem: customCaPem ?? null,
     });
   } catch {
     return null;
@@ -541,12 +545,14 @@ export async function lookupNativeRendezvousPeer(
 export async function lookupNativeRendezvousRoom(
   serverAddr: string,
   roomTag: string,
+  customCaPem?: string | null,
 ): Promise<SignedPeerAnnouncement[]> {
   if (!isTauriRuntime()) return [];
   try {
     return await invoke<SignedPeerAnnouncement[]>('lookup_rendezvous_room', {
       serverAddr,
       roomTag,
+      customCaPem: customCaPem ?? null,
     });
   } catch {
     return [];

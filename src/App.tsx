@@ -201,6 +201,7 @@ import {
   RENDEZVOUS_DEFAULT_TTL_MS,
   deriveBlindedRoomTag,
   sanitizeDirectSocketAddrs,
+  validateCustomCaPem,
   validateRendezvousServerHostPort,
 } from './engine/rendezvous';
 import {
@@ -289,6 +290,7 @@ interface PersistedWorkspace {
   secretScanPrefs?: SecretScanPreferences;
   relayConfig?: RelayConfig;
   rendezvousServer?: string;
+  rendezvousCaPem?: string;
 }
 
 const CODE_LANGUAGES = [
@@ -742,11 +744,21 @@ export default function App() {
     mode: 'default_public',
     customRelayUrls: [],
   });
-  const [rendezvousServer, setRendezvousServer] = useState<string>('');
-  const [rendezvousStatus, setRendezvousStatus] = useState<string | null>(null);
+  const envDefaultRendezvous =
+    typeof import.meta !== 'undefined' &&
+    import.meta.env &&
+    typeof import.meta.env.VITE_DEVCHAT_RENDEZVOUS_URL === 'string'
+      ? validateRendezvousServerHostPort(import.meta.env.VITE_DEVCHAT_RENDEZVOUS_URL) ?? ''
+      : '';
+  const [rendezvousServer, setRendezvousServer] = useState<string>(envDefaultRendezvous);
+  const [rendezvousCaPem, setRendezvousCaPem] = useState<string>('');
+  const [rendezvousStatus, setRendezvousStatus] = useState<string | null>(
+    envDefaultRendezvous ? `Configured (${envDefaultRendezvous}, awaiting endpoint)` : null,
+  );
   const lastNetworkTransitionAtRef = useRef<number>(0);
   const lastResumeAtRef = useRef<number>(0);
   const lastRendezvousAnnounceAtRef = useRef<number>(0);
+  const lastWatcherAnnounceAtRef = useRef<number>(0);
   const rendezvousBackoffMsRef = useRef<number>(0);
   const rendezvousNextAllowedAtRef = useRef<number>(0);
   const rendezvousLookupCooldownRef = useRef<Map<string, number>>(new Map());
@@ -771,6 +783,7 @@ export default function App() {
     secretScanPrefs,
     relayConfigState,
     rendezvousServer,
+    rendezvousCaPem,
   });
   stateRef.current = {
     identity,
@@ -783,6 +796,7 @@ export default function App() {
     secretScanPrefs,
     relayConfigState,
     rendezvousServer,
+    rendezvousCaPem,
   };
 
   // Apply theme to document root
@@ -999,8 +1013,12 @@ export default function App() {
           }
           const restoredRendezvous = reconciled.workspace.rendezvousServer
             ? validateRendezvousServerHostPort(reconciled.workspace.rendezvousServer) ?? ''
-            : '';
+            : envDefaultRendezvous;
           setRendezvousServer(restoredRendezvous);
+          const restoredCaPem = reconciled.workspace.rendezvousCaPem
+            ? validateCustomCaPem(reconciled.workspace.rendezvousCaPem) ?? ''
+            : '';
+          setRendezvousCaPem(restoredCaPem);
           setIdentity({
             ...reconciled.workspace.identity,
             listenAddr: sanitizePersistedListenAddr(reconciled.workspace.identity.listenAddr),
@@ -1103,13 +1121,13 @@ export default function App() {
     let unlistenTopNet: (() => void) | null = null;
     if (isAndroidRuntime()) {
       void subscribeNativeNetworkChanged((payload) => {
-        if (payload.directAddrs || payload.relayUrls) {
+        if (payload.directAddrs !== undefined || payload.relayUrls !== undefined) {
           setNativeRuntimeInfo((prev) =>
             prev
               ? {
                   ...prev,
-                  ...(payload.directAddrs ? { directAddrs: payload.directAddrs } : {}),
-                  ...(payload.relayUrls ? { relayUrls: payload.relayUrls } : {}),
+                  ...(payload.directAddrs !== undefined ? { directAddrs: payload.directAddrs } : {}),
+                  ...(payload.relayUrls !== undefined ? { relayUrls: payload.relayUrls } : {}),
                 }
               : prev,
           );
@@ -1172,6 +1190,7 @@ export default function App() {
         secretScanPrefs,
         relayConfig: relayConfigState,
         ...(rendezvousServer ? { rendezvousServer } : {}),
+        ...(rendezvousCaPem ? { rendezvousCaPem } : {}),
       };
       const serialized = JSON.stringify(payload);
       persistQueueRef.current = persistQueueRef.current
@@ -1204,7 +1223,7 @@ export default function App() {
       setPersistenceError(detail);
       setComposerNotice(detail);
     }
-  }, [ready, storageRecovery, theme, identity, rooms, activeRoomId, diagnostics, notificationPrefs, secretScanPrefs, relayConfigState, rendezvousServer]);
+  }, [ready, storageRecovery, theme, identity, rooms, activeRoomId, diagnostics, notificationPrefs, secretScanPrefs, relayConfigState, rendezvousServer, rendezvousCaPem]);
 
   const pulseSync = useCallback((roomId: RoomId) => {
     setSyncingRooms((prev) => ({ ...prev, [roomId]: true }));
@@ -2578,18 +2597,21 @@ export default function App() {
     const roomTags = await Promise.all(
       activeRooms.slice(0, 16).map((r) => deriveBlindedRoomTag(r.roomId)),
     );
+    const customCaPem = stateRef.current.rendezvousCaPem.trim() || null;
     const res = await announceNativeRendezvous({
       serverAddr,
       authorId: me.authorId,
       directAddrs: nativeDirectAddrsRef.current,
       roomTags,
       ttlMs: RENDEZVOUS_DEFAULT_TTL_MS,
+      customCaPem,
     });
     if (res.ok) {
       rendezvousBackoffMsRef.current = 0;
       rendezvousNextAllowedAtRef.current = 0;
+      const timeLabel = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
       setRendezvousStatus(
-        `Announced (${res.announcement.directAddrs.length} direct, ${res.announcement.relayUrl ? 'relay ready' : 'no relay'})`,
+        `TLS OK (${serverAddr}) — announced ${res.announcement.directAddrs.length} direct, ${res.announcement.relayUrl ? 'relay ready' : 'no relay'} at ${timeLabel}`,
       );
     } else {
       const nextBackoff =
@@ -2598,7 +2620,9 @@ export default function App() {
           : Math.min(120_000, rendezvousBackoffMsRef.current * 2);
       rendezvousBackoffMsRef.current = nextBackoff;
       rendezvousNextAllowedAtRef.current = Date.now() + nextBackoff;
-      setRendezvousStatus(`Announce failed: ${res.error}`);
+      setRendezvousStatus(
+        `Unavailable (${serverAddr}, LAN unaffected): ${res.error} — retry in ${Math.round(nextBackoff / 1000)}s`,
+      );
     }
   }, []);
 
@@ -2641,7 +2665,11 @@ export default function App() {
         rendezvousLookupCooldownRef.current.set(room.roomId, now);
 
         const tag = await deriveBlindedRoomTag(room.roomId);
-        const list = await lookupNativeRendezvousRoom(serverAddr, tag);
+        const list = await lookupNativeRendezvousRoom(
+          serverAddr,
+          tag,
+          stateRef.current.rendezvousCaPem.trim() || null,
+        );
         if (list.length === 0) continue;
 
         const authorizedAuthors = new Set(remoteMembers.map((m) => m.id));
@@ -2784,20 +2812,66 @@ export default function App() {
           setComposerNotice(status.error);
         }
         if (status.ready) {
+          const prevEid = nativeEndpointIdRef.current;
+          const prevAddrsKey = nativeDirectAddrsRef.current.join(',');
+          const prevRelay = nativeRelayUrlRef.current ?? '';
+
+          const nextDirect =
+            status.directAddrs !== undefined
+              ? sanitizeDirectSocketAddrs(status.directAddrs)
+              : nativeDirectAddrsRef.current;
+          const nextRelay =
+            status.relayUrls !== undefined
+              ? status.relayUrls[0] ?? null
+              : nativeRelayUrlRef.current;
+          const nextEid = status.endpointId ?? prevEid;
+
+          nativeEndpointIdRef.current = nextEid;
+          nativeDirectAddrsRef.current = nextDirect;
+          nativeRelayUrlRef.current = nextRelay;
+
           setNativeRuntimeInfo((prev) =>
             prev
               ? {
                   ...prev,
-                  endpointId: status.endpointId ?? prev.endpointId,
-                  directAddrs: status.directAddrs ?? prev.directAddrs,
+                  endpointId: nextEid,
+                  directAddrs: nextDirect,
                   relayUrls: status.relayUrls ?? prev.relayUrls,
                   p2pError: status.error ?? null,
                 }
               : prev,
           );
-          if (!stateRef.current.allPeersOffline) {
-            void runRendezvousAnnounce(true);
-            void runRendezvousRoomDiscovery(undefined, true);
+
+          const candidatesChanged =
+            nextEid !== prevEid ||
+            nextDirect.join(',') !== prevAddrsKey ||
+            (nextRelay ?? '') !== prevRelay;
+
+          if (!stateRef.current.allPeersOffline && candidatesChanged) {
+            const nowWatcher = Date.now();
+            const meNow = stateRef.current.identity;
+            if (meNow && meshRef.current) {
+              const activeRoomsNow = Object.values(stateRef.current.rooms).filter(
+                (r) => r.members[meNow.authorId]?.status === 'active',
+              );
+              if (activeRoomsNow.length > 0) {
+                sendControlEverywhere(
+                  meshRef.current,
+                  buildSelfHelloPacket(meNow, activeRoomsNow),
+                  peerP2pEndpointsRef.current,
+                );
+              }
+            }
+            if (
+              stateRef.current.rendezvousServer.trim() &&
+              nowWatcher - lastWatcherAnnounceAtRef.current >= 4_000
+            ) {
+              lastWatcherAnnounceAtRef.current = nowWatcher;
+              void runRendezvousAnnounce(true);
+            }
+            if (!prevEid && nextEid && stateRef.current.rendezvousServer.trim()) {
+              void runRendezvousRoomDiscovery(undefined, true);
+            }
           }
         }
       }).then((u) => {
@@ -2809,13 +2883,19 @@ export default function App() {
       void subscribeNativeNetworkChanged((payload) => {
         const handoffNow = Date.now();
         lastNetworkTransitionAtRef.current = handoffNow;
-        if (payload.directAddrs || payload.relayUrls) {
+        if (payload.directAddrs !== undefined || payload.relayUrls !== undefined) {
+          if (payload.directAddrs !== undefined) {
+            nativeDirectAddrsRef.current = sanitizeDirectSocketAddrs(payload.directAddrs);
+          }
+          if (payload.relayUrls !== undefined) {
+            nativeRelayUrlRef.current = payload.relayUrls[0] ?? null;
+          }
           setNativeRuntimeInfo((prev) =>
             prev
               ? {
                   ...prev,
-                  ...(payload.directAddrs ? { directAddrs: payload.directAddrs } : {}),
-                  ...(payload.relayUrls ? { relayUrls: payload.relayUrls } : {}),
+                  ...(payload.directAddrs !== undefined ? { directAddrs: payload.directAddrs } : {}),
+                  ...(payload.relayUrls !== undefined ? { relayUrls: payload.relayUrls } : {}),
                 }
               : prev,
           );
@@ -3815,7 +3895,11 @@ export default function App() {
             let relayUrl = p2pHint.relayUrl ?? null;
             const dirAddr = stateRef.current.rendezvousServer.trim();
             if (dirAddr) {
-              const ann = await lookupNativeRendezvousPeer(dirAddr, hintEndpointId);
+              const ann = await lookupNativeRendezvousPeer(
+                dirAddr,
+                hintEndpointId,
+                stateRef.current.rendezvousCaPem.trim() || null,
+              );
               if (ann && ann.expiresAtMs > Date.now()) {
                 directAddrs = sanitizeDirectSocketAddrs(ann.directAddrs);
                 if (!relayUrl && ann.relayUrl) {
@@ -5929,6 +6013,7 @@ export default function App() {
               resourceProfile={resourceProfile}
               peerSnapshots={peerTransportSnapshots}
               rendezvousServer={rendezvousServer}
+              rendezvousCaPem={rendezvousCaPem}
               rendezvousStatus={rendezvousStatus}
               onChangeResourceProfile={(nextProfile) => {
                 setResourceProfile(nextProfile);
@@ -5945,11 +6030,20 @@ export default function App() {
                 }
                 return eid;
               }}
-              onConfigureRendezvous={async (rawHostPort: string) => {
+              onConfigureRendezvous={async (rawHostPort: string, rawCaPem?: string) => {
                 const cleaned = rawHostPort.trim();
+                const cleanedCa = rawCaPem?.trim() ?? '';
+                if (cleanedCa && !validateCustomCaPem(cleanedCa)) {
+                  return {
+                    ok: false,
+                    error: 'Custom Root CA PEM must contain valid -----BEGIN CERTIFICATE----- / -----END CERTIFICATE----- blocks.',
+                  };
+                }
                 if (!cleaned) {
                   setRendezvousServer('');
+                  setRendezvousCaPem('');
                   stateRef.current.rendezvousServer = '';
+                  stateRef.current.rendezvousCaPem = '';
                   setRendezvousStatus('Directory server cleared (using LAN + Direct + N0 relay).');
                   return { ok: true };
                 }
@@ -5957,14 +6051,20 @@ export default function App() {
                 if (!valid) {
                   return {
                     ok: false,
-                    error: 'Rendezvous server must be an explicit host:port (for example, 203.0.113.10:8787 or rendezvous.example.com:8787).',
+                    error: 'Rendezvous endpoint must be https://host[:port] or host:port over TLS (for example, https://rendezvous.example.com or 203.0.113.10:8443).',
                   };
                 }
                 setRendezvousServer(valid);
+                setRendezvousCaPem(cleanedCa);
                 stateRef.current.rendezvousServer = valid;
+                stateRef.current.rendezvousCaPem = cleanedCa;
                 await runRendezvousAnnounce(true);
                 await runRendezvousRoomDiscovery(undefined, true);
                 return { ok: true };
+              }}
+              onRefreshRendezvousNow={async () => {
+                await runRendezvousAnnounce(true);
+                await runRendezvousRoomDiscovery(undefined, true);
               }}
               onBack={() => setScreen('room')}
               onRestoreIdentity={(restored) => setIdentity(restored)}

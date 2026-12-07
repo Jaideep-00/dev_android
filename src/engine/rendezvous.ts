@@ -143,35 +143,76 @@ export function sanitizeDirectSocketAddrs(
   return [...publicAddrs, ...privateAddrs].slice(0, maxCount);
 }
 
-/** Validates an explicit rendezvous `host:port` setting matching Rust SSRF/input bounds. */
+/** Validates an explicit rendezvous TLS endpoint (`https://host[:port]` or `host:port`) matching Rust SSRF/TLS bounds. */
 export function validateRendezvousServerHostPort(raw: string): string | null {
   const trimmed = raw.trim();
   if (!trimmed || trimmed.length > 255) return null;
-  if (/[\s\x00-\x1f\x7f\\/?#@]/.test(trimmed) || trimmed.includes('://')) {
+  if (/[\s\x00-\x1f\x7f\\?#@]/.test(trimmed)) {
     return null;
   }
-  const colonIdx = trimmed.lastIndexOf(':');
-  if (colonIdx <= 0 || colonIdx === trimmed.length - 1) return null;
-  let host = trimmed.slice(0, colonIdx);
-  const portStr = trimmed.slice(colonIdx + 1);
-  if (host.startsWith('[') && host.endsWith(']')) {
-    host = host.slice(1, -1);
-  } else if (host.includes(':')) {
+
+  let authority = trimmed;
+  const isHttpsUrl = trimmed.startsWith('https://');
+  if (isHttpsUrl) {
+    authority = trimmed.slice('https://'.length);
+    if (!authority || authority.includes('/') || authority.includes('://')) return null;
+  } else if (trimmed.includes('://') || trimmed.includes('/')) {
     return null;
   }
-  if (!host || !/^\d{1,5}$/.test(portStr)) return null;
+
+  if (authority.startsWith('[')) {
+    const closeIdx = authority.indexOf(']');
+    if (closeIdx <= 1) return null;
+    const host = authority.slice(1, closeIdx);
+    const rest = authority.slice(closeIdx + 1);
+    if (!host) return null;
+    if (!rest) return isHttpsUrl ? trimmed : null;
+    if (!rest.startsWith(':')) return null;
+    const portStr = rest.slice(1);
+    if (!/^\d{1,5}$/.test(portStr)) return null;
+    const port = Number(portStr);
+    if (!Number.isSafeInteger(port) || port <= 0 || port > 65_535) return null;
+    return trimmed;
+  }
+
+  const colonIdx = authority.lastIndexOf(':');
+  if (colonIdx === -1) {
+    return isHttpsUrl && authority.length > 0 ? trimmed : null;
+  }
+  if (colonIdx === 0 || colonIdx === authority.length - 1) return null;
+  const host = authority.slice(0, colonIdx);
+  const portStr = authority.slice(colonIdx + 1);
+  if (!host || host.includes(':') || !/^\d{1,5}$/.test(portStr)) return null;
   const port = Number(portStr);
   if (!Number.isSafeInteger(port) || port <= 0 || port > 65_535) return null;
   return trimmed;
 }
 
+/** Validates an optional custom Root CA X.509 PEM bundle for self-hosted TLS rendezvous servers. */
+export function validateCustomCaPem(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (trimmed.length > 32 * 1024) return null;
+  if (
+    !trimmed.includes('-----BEGIN CERTIFICATE-----') ||
+    !trimmed.includes('-----END CERTIFICATE-----')
+  ) {
+    return null;
+  }
+  return trimmed;
+}
+
+const MAX_TRACKED_NONCES = 2048;
+
 /**
  * In-memory directory merging peer P2P endpoint metadata from verified LAN `hello`,
- * signed room invites / `join_accept`, and signed rendezvous announcements without letting
- * empty address lists clobber valid direct candidates or mismatched endpoints spoof peers.
+ * signed room invites / `join_accept`, and signed rendezvous announcements while rejecting
+ * replayed nonces, stale/expired entries, and mismatched endpoint identities.
  */
 export class PeerEndpointDirectory {
   private readonly peers = new Map<string, PeerP2pCandidate>();
+  private readonly seenNonces = new Set<string>();
+  private readonly nonceQueue: string[] = [];
 
   upsertDirectPeer(input: {
     authorId: string;
@@ -267,18 +308,38 @@ export class PeerEndpointDirectory {
       return { accepted: false, reason: 'stale_announcement' };
     }
 
+    const nonceKey = `${endpointId}:${ann.nonce}`;
+    if (ann.nonce && this.seenNonces.has(nonceKey)) {
+      return { accepted: false, reason: 'replayed_nonce' };
+    }
+    if (ann.nonce) {
+      if (this.seenNonces.size >= MAX_TRACKED_NONCES) {
+        const dropCount = Math.floor(MAX_TRACKED_NONCES / 2);
+        const removed = this.nonceQueue.splice(0, dropCount);
+        for (const k of removed) {
+          this.seenNonces.delete(k);
+        }
+      }
+      this.seenNonces.add(nonceKey);
+      this.nonceQueue.push(nonceKey);
+    }
+
     const sameEndpoint = existing?.endpointId === endpointId;
+    const isNewerRendezvous =
+      existing?.source === 'rendezvous' && ann.issuedAtMs > existing.updatedAtMs;
     const mergedAddrs =
       directAddrs.length > 0
         ? directAddrs
-        : sameEndpoint && (!existing.expiresAtMs || existing.expiresAtMs > nowMs)
-          ? existing.directAddrs
-          : [];
+        : isNewerRendezvous
+          ? []
+          : sameEndpoint && (!existing.expiresAtMs || existing.expiresAtMs > nowMs)
+            ? existing.directAddrs
+            : [];
 
     const candidate: PeerP2pCandidate = {
       authorId: ann.authorId,
       endpointId,
-      relayUrl: relayUrl ?? (sameEndpoint ? existing?.relayUrl : undefined),
+      relayUrl: relayUrl ?? (!isNewerRendezvous && sameEndpoint ? existing?.relayUrl : undefined),
       directAddrs: mergedAddrs,
       roomIds: Array.from(
         new Set([...(sameEndpoint ? existing?.roomIds ?? [] : []), ...resolvedRoomIds]),
