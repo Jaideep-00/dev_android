@@ -25,6 +25,7 @@ const SIGNALING_HTTP_TIMEOUT: Duration = Duration::from_secs(5);
 fn ensure_rustls_provider() {
     static PROVIDER_INIT: OnceLock<()> = OnceLock::new();
     PROVIDER_INIT.get_or_init(|| {
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
     });
 }
@@ -803,6 +804,7 @@ where
     );
     stream.write_all(resp.as_bytes()).await?;
     stream.flush().await?;
+    let _ = stream.shutdown().await;
     Ok(())
 }
 
@@ -1038,14 +1040,22 @@ impl RendezvousClient {
         .map_err(|_| SignalingError::Protocol("rendezvous request write timeout".into()))??;
 
         let mut raw = Vec::new();
-        tokio::time::timeout(
+        let read_res = tokio::time::timeout(
             SIGNALING_HTTP_TIMEOUT,
             (&mut tls_stream)
                 .take((MAX_SIGNALING_HTTP_BYTES + 1) as u64)
                 .read_to_end(&mut raw),
         )
         .await
-        .map_err(|_| SignalingError::Protocol("rendezvous read timeout".into()))??;
+        .map_err(|_| SignalingError::Protocol("rendezvous read timeout".into()))?;
+        let mut saw_unclean_eof = false;
+        if let Err(err) = read_res {
+            if err.kind() == std::io::ErrorKind::UnexpectedEof && !raw.is_empty() {
+                saw_unclean_eof = true;
+            } else {
+                return Err(SignalingError::Io(err));
+            }
+        }
         if raw.len() > MAX_SIGNALING_HTTP_BYTES {
             return Err(SignalingError::Protocol(
                 "rendezvous response exceeded size limit".into(),
@@ -1068,15 +1078,35 @@ impl RendezvousClient {
             .and_then(|s| s.parse::<u16>().ok())
             .ok_or_else(|| SignalingError::Protocol("missing HTTP status".into()))?;
 
-        let is_chunked = head_lines.any(|line| {
-            line.split_once(':').is_some_and(|(k, v)| {
-                k.trim().eq_ignore_ascii_case("transfer-encoding")
-                    && v.to_ascii_lowercase().contains("chunked")
-            })
-        });
+        let mut is_chunked = false;
+        let mut expected_content_len: Option<usize> = None;
+        for line in head_lines {
+            if let Some((k, v)) = line.split_once(':') {
+                let key = k.trim();
+                let val = v.trim();
+                if key.eq_ignore_ascii_case("transfer-encoding")
+                    && val.to_ascii_lowercase().contains("chunked")
+                {
+                    is_chunked = true;
+                } else if key.eq_ignore_ascii_case("content-length") {
+                    expected_content_len = val.parse::<usize>().ok();
+                }
+            }
+        }
         let decoded_body = if is_chunked {
             decode_chunked_body(body_part)?
         } else {
+            if let Some(expected_len) = expected_content_len {
+                if body_part.len() < expected_len {
+                    return Err(SignalingError::Protocol(
+                        "truncated HTTP response body".into(),
+                    ));
+                }
+            } else if saw_unclean_eof {
+                return Err(SignalingError::Protocol(
+                    "unframed TLS EOF without Content-Length or close_notify".into(),
+                ));
+            }
             body_part.to_string()
         };
         Ok((status, decoded_body))
@@ -1149,31 +1179,34 @@ mod tests {
 
     fn generate_test_ca_and_leaf(
         dns_names: Vec<String>,
-        not_after_offset_secs: i64,
+        expired: bool,
     ) -> (String, String, String) {
         let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
         ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
         let ca_key = rcgen::KeyPair::generate().unwrap();
-        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        let ca_issuer = rcgen::CertifiedIssuer::self_signed(ca_params, ca_key).unwrap();
 
         let mut leaf_params = rcgen::CertificateParams::new(dns_names).unwrap();
-        let now = time::OffsetDateTime::now_utc();
-        leaf_params.not_before = now - time::Duration::hours(1);
-        leaf_params.not_after = now + time::Duration::seconds(not_after_offset_secs);
+        if expired {
+            leaf_params.not_before = rcgen::date_time_ymd(2020, 1, 1);
+            leaf_params.not_after = rcgen::date_time_ymd(2021, 1, 1);
+        } else {
+            leaf_params.not_before = rcgen::date_time_ymd(2025, 1, 1);
+            leaf_params.not_after = rcgen::date_time_ymd(2030, 1, 1);
+        }
         let leaf_key = rcgen::KeyPair::generate().unwrap();
-        let leaf_cert = leaf_params
-            .signed_by(&leaf_key, &ca_cert, &ca_key)
-            .unwrap();
+        let leaf_cert = leaf_params.signed_by(&leaf_key, &ca_issuer).unwrap();
 
-        let chain_pem = format!("{}{}", leaf_cert.pem(), ca_cert.pem());
-        (ca_cert.pem(), chain_pem, leaf_key.serialize_pem())
+        let ca_pem = ca_issuer.as_ref().pem();
+        let chain_pem = format!("{}{}", leaf_cert.pem(), ca_pem);
+        (ca_pem, chain_pem, leaf_key.serialize_pem())
     }
 
     #[tokio::test]
     async fn rendezvous_http_service_exchanges_ephemeral_candidates_over_loopback() {
         let (ca_pem, chain_pem, leaf_key_pem) = generate_test_ca_and_leaf(
             vec!["rendezvous.devchat.test".to_string(), "127.0.0.1".to_string()],
-            3600,
+            false,
         );
         let srv = RendezvousServerHandle::start_tls("127.0.0.1:0", &chain_pem, &leaf_key_pem)
             .await
@@ -1221,7 +1254,7 @@ mod tests {
     #[tokio::test]
     async fn tls_client_rejects_untrusted_self_signed_hostname_mismatch_and_expired_certs() {
         let (ca_pem, chain_pem, key_pem) =
-            generate_test_ca_and_leaf(vec!["valid.devchat.test".to_string()], 3600);
+            generate_test_ca_and_leaf(vec!["valid.devchat.test".to_string()], false);
         let srv = RendezvousServerHandle::start_tls("127.0.0.1:0", &chain_pem, &key_pem)
             .await
             .expect("TLS server binds");
@@ -1265,7 +1298,7 @@ mod tests {
 
         // 3. Expired leaf certificate rejects
         let (exp_ca, exp_chain, exp_key) =
-            generate_test_ca_and_leaf(vec!["expired.devchat.test".to_string()], -7200);
+            generate_test_ca_and_leaf(vec!["expired.devchat.test".to_string()], true);
         let exp_srv = RendezvousServerHandle::start_tls("127.0.0.1:0", &exp_chain, &exp_key)
             .await
             .unwrap();
@@ -1292,7 +1325,7 @@ mod tests {
         assert_eq!(ep.base_path, "/signaling");
 
         let (ca_pem, chain_pem, key_pem) =
-            generate_test_ca_and_leaf(vec!["badresp.devchat.test".to_string()], 3600);
+            generate_test_ca_and_leaf(vec!["badresp.devchat.test".to_string()], false);
         let tls_cfg = build_tls_server_config(&chain_pem, &key_pem).unwrap();
         let acceptor = TlsAcceptor::from(tls_cfg);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1318,6 +1351,7 @@ mod tests {
                                 let _ = tls.write_all(resp.as_bytes()).await;
                             }
                             let _ = tls.flush().await;
+                            let _ = tls.shutdown().await;
                         }
                     });
                 }

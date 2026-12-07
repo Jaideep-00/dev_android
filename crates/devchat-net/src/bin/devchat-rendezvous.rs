@@ -97,6 +97,6 @@ async fn main() {
         "DevChat rendezvous server listening on {} (ephemeral signed announcements only; zero message/key storage)",
         handle.local_addr
     );
-    let _ = tokio::signal::ctrl_c().await;
+    std::future::pending::<()>().await;
     handle.shutdown();
 }

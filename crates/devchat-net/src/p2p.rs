@@ -9,7 +9,7 @@ use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMap, RelayMode, RelayUrl, Se
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 use thiserror::Error;
 use tokio::sync::{watch, Mutex as AsyncMutex, Semaphore};
@@ -276,7 +276,6 @@ pub struct IrohMeshHandle {
     latest_snapshot: Arc<StdMutex<EndpointAddressSnapshot>>,
     shutdown_tx: watch::Sender<bool>,
     nudge_addr_tx: watch::Sender<u64>,
-    watcher_started: Arc<AtomicBool>,
 }
 
 impl IrohMeshHandle {
@@ -373,7 +372,6 @@ impl IrohMeshHandle {
         let latest_snapshot = Arc::new(StdMutex::new(initial_snap.clone()));
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let (nudge_addr_tx, mut nudge_addr_rx) = watch::channel(0u64);
-        let watcher_started = Arc::new(AtomicBool::new(false));
 
         let handle = Self {
             endpoint: endpoint.clone(),
@@ -384,12 +382,8 @@ impl IrohMeshHandle {
             latest_snapshot: Arc::clone(&latest_snapshot),
             shutdown_tx: shutdown_tx.clone(),
             nudge_addr_tx: nudge_addr_tx.clone(),
-            watcher_started: Arc::clone(&watcher_started),
         };
 
-        if watcher_started
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .is_ok()
         {
             let watch_ep = endpoint.clone();
             let snap_store = Arc::clone(&latest_snapshot);
