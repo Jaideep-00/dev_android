@@ -16,11 +16,11 @@ use devchat_core::types::NetworkInterfaceCandidate;
 use devchat_crypto::dpapi::is_dpapi_active;
 use devchat_crypto::vault::platform_default_vault;
 use devchat_net::{
-    build_endpoint_addr, enumerate_lan_interfaces, selected_lan_interface,
-    validate_bulk_tcp_frame_with_type, validate_inbound_udp_frame, BulkTcpHandle,
-    ConnectionRegistry, IrohMeshHandle, LanMeshHandle, PeerRelayService, RelayConfig,
-    RelayConfigMode, RendezvousClient, SignedPeerAnnouncement, MAX_BULK_TCP_PACKET_BYTES,
-    MAX_UDP_PACKET_BYTES,
+    build_endpoint_addr, collect_valid_direct_addrs, enumerate_lan_interfaces,
+    selected_lan_interface, validate_bulk_tcp_frame_with_type, validate_inbound_udp_frame,
+    BulkTcpHandle, ConnectionRegistry, IrohMeshHandle, LanMeshHandle, PeerRelayService,
+    RelayConfig, RelayConfigMode, RendezvousClient, SignedPeerAnnouncement,
+    MAX_BULK_TCP_PACKET_BYTES, MAX_UDP_PACKET_BYTES,
 };
 use devchat_store::{FtsSearchHit, LocalStore, MAX_FTS_SEARCH_LIMIT};
 use rand::RngCore;
@@ -245,6 +245,7 @@ struct RuntimeInfo {
     udp_port: u16,
     bulk_tcp_port: Option<u16>,
     endpoint_id: Option<String>,
+    direct_addrs: Vec<String>,
     relay_mode: RelayConfigMode,
     relay_urls: Vec<String>,
     lan_listening: bool,
@@ -257,6 +258,8 @@ struct RuntimeInfo {
 struct P2pStatusEvent {
     ready: bool,
     endpoint_id: Option<String>,
+    direct_addrs: Vec<String>,
+    relay_urls: Vec<String>,
     error: Option<String>,
 }
 
@@ -346,6 +349,9 @@ fn load_or_create_p2p_secret_key(db_path: &Path) -> Result<ZeroizedP2pSecret, St
 }
 
 fn validate_relay_config(cfg: &RelayConfig) -> Result<(), String> {
+    if cfg.mode == RelayConfigMode::Custom && cfg.custom_relay_urls.is_empty() {
+        return Err("Custom relay mode requires at least one valid HTTPS relay URL.".to_string());
+    }
     if cfg.custom_relay_urls.len() > 8 {
         return Err("Too many custom relay URLs (max 8).".to_string());
     }
@@ -413,11 +419,26 @@ async fn get_runtime_info(state: State<'_, AppState>) -> Result<RuntimeInfo, Str
         let guard = state.bulk_tcp.read().await;
         guard.as_ref().map(|h| h.local_addr.port())
     };
-    let endpoint_id = {
+    let (endpoint_id, direct_addrs, live_relay_urls) = {
         let guard = state.p2p_mesh.read().await;
-        guard.as_ref().map(|h| h.endpoint_id_string())
+        if let Some(h) = guard.as_ref() {
+            (
+                Some(h.endpoint_id_string()),
+                h.local_direct_addrs(),
+                h.local_relay_urls(),
+            )
+        } else {
+            (None, Vec::new(), Vec::new())
+        }
     };
     let relay_cfg = state.p2p_relay_config.read().await.clone();
+    let relay_urls = if relay_cfg.mode == RelayConfigMode::Custom {
+        relay_cfg.custom_relay_urls
+    } else if !live_relay_urls.is_empty() {
+        live_relay_urls
+    } else {
+        relay_cfg.custom_relay_urls
+    };
     let vault = platform_default_vault();
     let vault_error = state
         .vault_error
@@ -449,8 +470,9 @@ async fn get_runtime_info(state: State<'_, AppState>) -> Result<RuntimeInfo, Str
         udp_port: port,
         bulk_tcp_port,
         endpoint_id,
+        direct_addrs,
         relay_mode: relay_cfg.mode,
-        relay_urls: relay_cfg.custom_relay_urls,
+        relay_urls,
         lan_listening,
         lan_error,
         p2p_error: state.p2p_mesh_error.read().await.clone(),
@@ -506,6 +528,8 @@ async fn start_p2p_mesh_with_key(
     match res {
         Ok(handle) => {
             let eid = handle.endpoint_id_string();
+            let direct_addrs = handle.local_direct_addrs();
+            let relay_urls = handle.local_relay_urls();
             *p2p_mesh.write().await = Some(handle);
             *p2p_mesh_error.write().await = None;
             let _ = app_handle.emit(
@@ -513,6 +537,8 @@ async fn start_p2p_mesh_with_key(
                 P2pStatusEvent {
                     ready: true,
                     endpoint_id: Some(eid.clone()),
+                    direct_addrs,
+                    relay_urls,
                     error: None,
                 },
             );
@@ -527,6 +553,8 @@ async fn start_p2p_mesh_with_key(
                 P2pStatusEvent {
                     ready: false,
                     endpoint_id: None,
+                    direct_addrs: Vec::new(),
+                    relay_urls: Vec::new(),
                     error: Some(msg.clone()),
                 },
             );
@@ -820,14 +848,12 @@ async fn connect_and_send_p2p_packet(
         TrafficLane::Control => validate_outbound_lan_json(&packet_json)?,
         TrafficLane::Bulk => validate_outbound_bulk_tcp_json(&packet_json)?,
     };
-    let mut parsed_addrs = Vec::new();
-    for raw in direct_addrs.iter().take(8) {
-        if let Ok(sa) = raw.trim().parse::<SocketAddr>() {
-            if sa.port() > 0 && !sa.ip().is_unspecified() && !sa.ip().is_multicast() {
-                parsed_addrs.push(sa);
-            }
-        }
-    }
+    let parsed_raw: Vec<SocketAddr> = direct_addrs
+        .iter()
+        .take(16)
+        .filter_map(|raw| raw.trim().parse::<SocketAddr>().ok())
+        .collect();
+    let parsed_addrs = collect_valid_direct_addrs(parsed_raw);
     let addr = build_endpoint_addr(&endpoint_id, &parsed_addrs, relay_url.as_deref())
         .map_err(|e| e.to_string())?;
     let guard = state.p2p_mesh.read().await;
@@ -1010,11 +1036,36 @@ async fn announce_rendezvous(
 ) -> Result<SignedPeerAnnouncement, String> {
     validate_identifier(&author_id, "Author ID")?;
     let resolved = resolve_rendezvous_addr(&server_addr).await?;
+    let (live_addrs, live_relays) = {
+        let guard = state.p2p_mesh.read().await;
+        if let Some(handle) = guard.as_ref() {
+            (
+                handle.local_direct_addrs(),
+                handle.local_relay_urls(),
+            )
+        } else {
+            (Vec::new(), Vec::new())
+        }
+    };
+    let combined_raw: Vec<SocketAddr> = direct_addrs
+        .iter()
+        .chain(live_addrs.iter())
+        .filter_map(|raw| raw.trim().parse::<SocketAddr>().ok())
+        .collect();
+    let sanitized_addrs: Vec<String> = collect_valid_direct_addrs(combined_raw)
+        .into_iter()
+        .map(|sa| sa.to_string())
+        .collect();
     let relay_url = {
         let cfg = state.p2p_relay_config.read().await;
         match cfg.mode {
-            RelayConfigMode::Custom => cfg.custom_relay_urls.first().cloned(),
-            _ => None,
+            RelayConfigMode::Disabled => None,
+            RelayConfigMode::Custom => cfg
+                .custom_relay_urls
+                .first()
+                .cloned()
+                .or_else(|| live_relays.into_iter().next()),
+            RelayConfigMode::DefaultPublic => live_relays.into_iter().next(),
         }
     };
     let mut p2p_seed = copy_unlocked_p2p_secret(&state)?;
@@ -1026,7 +1077,7 @@ async fn announce_rendezvous(
         &p2p_seed,
         author_id,
         relay_url,
-        direct_addrs.into_iter().take(8).collect(),
+        sanitized_addrs,
         room_tags.into_iter().take(16).collect(),
         issued_at,
         ttl_ms.unwrap_or(180_000),
@@ -1070,10 +1121,23 @@ async fn notify_network_changed(
     state: State<'_, AppState>,
     app: tauri::AppHandle,
 ) -> Result<(), String> {
-    if let Some(handle) = state.p2p_mesh.read().await.as_ref() {
+    let (direct_addrs, relay_urls) = if let Some(handle) = state.p2p_mesh.read().await.as_ref() {
         handle.reset_paths_on_network_change().await;
-    }
-    let _ = app.emit("devchat://network-changed", serde_json::json!({ "interfaces": enumerate_lan_interfaces() }));
+        (
+            handle.local_direct_addrs(),
+            handle.local_relay_urls(),
+        )
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    let _ = app.emit(
+        "devchat://network-changed",
+        serde_json::json!({
+            "interfaces": enumerate_lan_interfaces(),
+            "directAddrs": direct_addrs,
+            "relayUrls": relay_urls,
+        }),
+    );
     Ok(())
 }
 
@@ -1555,5 +1619,34 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validates_relay_config_rejects_empty_custom_and_accepts_default_public() {
+        assert!(validate_relay_config(&RelayConfig::default()).is_ok());
+        assert!(validate_relay_config(&RelayConfig {
+            mode: RelayConfigMode::Disabled,
+            custom_relay_urls: vec![],
+            insecure_skip_relay_cert_verify: false,
+        })
+        .is_ok());
+        assert!(validate_relay_config(&RelayConfig {
+            mode: RelayConfigMode::Custom,
+            custom_relay_urls: vec![],
+            insecure_skip_relay_cert_verify: false,
+        })
+        .is_err());
+        assert!(validate_relay_config(&RelayConfig {
+            mode: RelayConfigMode::Custom,
+            custom_relay_urls: vec!["http://insecure.example".to_string()],
+            insecure_skip_relay_cert_verify: false,
+        })
+        .is_err());
+        assert!(validate_relay_config(&RelayConfig {
+            mode: RelayConfigMode::Custom,
+            custom_relay_urls: vec!["https://relay.example.com".to_string()],
+            insecure_skip_relay_cert_verify: false,
+        })
+        .is_ok());
     }
 }

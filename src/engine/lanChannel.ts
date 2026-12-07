@@ -290,6 +290,7 @@ export type LanWirePacket =
       bulkTcpPort?: number;
       endpointId?: string;
       relayUrl?: string;
+      directAddrs?: string[];
     }
   | {
       type: 'join_request';
@@ -959,7 +960,13 @@ export function validateLanWirePacket(
             pkt.bulkTcpPort > 0 &&
             pkt.bulkTcpPort <= 65_535)) &&
         (pkt.endpointId === undefined || validateSafeEndpointId(pkt.endpointId) !== undefined) &&
-        (pkt.relayUrl === undefined || validateSafeRelayUrl(pkt.relayUrl) !== undefined)
+        (pkt.relayUrl === undefined || validateSafeRelayUrl(pkt.relayUrl) !== undefined) &&
+        (pkt.directAddrs === undefined ||
+          (Array.isArray(pkt.directAddrs) &&
+            pkt.directAddrs.length <= 8 &&
+            pkt.directAddrs.every(
+              (a) => typeof a === 'string' && a.length >= 3 && a.length <= 128 && !/[\x00-\x1f\x7f]/.test(a),
+            )))
       );
     case 'join_request':
       return (

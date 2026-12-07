@@ -8,7 +8,10 @@ use devchat_core::safety::select_lan_interface;
 pub use devchat_core::types::MAX_UDP_PACKET_BYTES;
 use devchat_core::types::NetworkInterfaceCandidate;
 pub use interface::{cached_android_interfaces, enumerate_lan_interfaces, update_android_interfaces};
-pub use p2p::{build_endpoint_addr, IncomingP2pPacket, IrohMeshHandle, P2pError, RelayConfig, RelayConfigMode};
+pub use p2p::{
+    build_endpoint_addr, collect_valid_direct_addrs, validate_external_direct_addr,
+    IncomingP2pPacket, IrohMeshHandle, P2pError, RelayConfig, RelayConfigMode,
+};
 pub use peer_relay::{PeerRelayEnvelope, PeerRelayService, RelayDecision};
 pub use signaling::{
     RendezvousClient, RendezvousDirectory, RendezvousServerHandle, SignalingError,

@@ -29,6 +29,7 @@ export interface NativeRuntimeInfo {
   udpPort: number;
   bulkTcpPort?: number | null;
   endpointId?: string | null;
+  directAddrs?: string[];
   relayMode?: RelayConfigMode;
   relayUrls?: string[];
   lanListening?: boolean;
@@ -649,16 +650,25 @@ export async function setTransferForegroundService(params: {
 }
 
 export async function subscribeNativeNetworkChanged(
-  onChanged: (interfaces: NetworkInterfaceCandidate[]) => void,
+  onChanged: (payload: {
+    interfaces: NetworkInterfaceCandidate[];
+    directAddrs?: string[];
+    relayUrls?: string[];
+  }) => void,
 ): Promise<UnlistenFn | null> {
   if (!isTauriRuntime()) return null;
   try {
-    return await listen<{ interfaces?: NetworkInterfaceCandidate[] }>(
-      'devchat://network-changed',
-      (event) => {
-        onChanged(event.payload?.interfaces ?? []);
-      },
-    );
+    return await listen<{
+      interfaces?: NetworkInterfaceCandidate[];
+      directAddrs?: string[];
+      relayUrls?: string[];
+    }>('devchat://network-changed', (event) => {
+      onChanged({
+        interfaces: event.payload?.interfaces ?? [],
+        directAddrs: event.payload?.directAddrs,
+        relayUrls: event.payload?.relayUrls,
+      });
+    });
   } catch {
     return null;
   }
@@ -681,20 +691,31 @@ export async function subscribeNativeLifecycle(
 }
 
 export async function subscribeNativeP2pStatus(
-  onStatus: (status: { ready: boolean; endpointId?: string | null; error?: string | null }) => void,
+  onStatus: (status: {
+    ready: boolean;
+    endpointId?: string | null;
+    directAddrs?: string[];
+    relayUrls?: string[];
+    error?: string | null;
+  }) => void,
 ): Promise<UnlistenFn | null> {
   if (!isTauriRuntime()) return null;
   try {
-    return await listen<{ ready?: boolean; endpointId?: string | null; error?: string | null }>(
-      'devchat://p2p-status',
-      (event) => {
-        onStatus({
-          ready: Boolean(event.payload?.ready),
-          endpointId: event.payload?.endpointId ?? null,
-          error: event.payload?.error ?? null,
-        });
-      },
-    );
+    return await listen<{
+      ready?: boolean;
+      endpointId?: string | null;
+      directAddrs?: string[];
+      relayUrls?: string[];
+      error?: string | null;
+    }>('devchat://p2p-status', (event) => {
+      onStatus({
+        ready: Boolean(event.payload?.ready),
+        endpointId: event.payload?.endpointId ?? null,
+        directAddrs: event.payload?.directAddrs,
+        relayUrls: event.payload?.relayUrls,
+        error: event.payload?.error ?? null,
+      });
+    });
   } catch {
     return null;
   }

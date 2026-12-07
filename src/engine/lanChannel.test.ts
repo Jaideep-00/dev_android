@@ -763,3 +763,38 @@ describe('lanChannel - Bug 2 BrowserLanMesh transport accuracy', () => {
     }
   });
 });
+
+describe('lanChannel - hello directAddrs propagation', () => {
+  it('accepts valid directAddrs on hello while rejecting oversized or control-char lists', () => {
+    const baseHello = {
+      type: 'hello' as const,
+      senderId: 'alice-1',
+      displayName: 'Alice',
+      roomIds: ['room-1'],
+      publicKeyJwk: TEST_PUBLIC_KEY,
+      endpointId: 'a'.repeat(64),
+      relayUrl: 'https://relay.devchat.example',
+    };
+
+    expect(
+      validateLanWirePacket({
+        ...baseHello,
+        directAddrs: ['198.51.100.4:41739', '[2001:db8::5]:41739'],
+      }),
+    ).toBe(true);
+
+    expect(
+      validateLanWirePacket({
+        ...baseHello,
+        directAddrs: Array.from({ length: 9 }, () => '198.51.100.4:41739'),
+      }),
+    ).toBe(false);
+
+    expect(
+      validateLanWirePacket({
+        ...baseHello,
+        directAddrs: ['198.51.100.4:41739\n'],
+      }),
+    ).toBe(false);
+  });
+});

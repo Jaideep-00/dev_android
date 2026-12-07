@@ -26,11 +26,20 @@ export interface AdaptiveNetworkBudget {
   maxConcurrentTransfers: number;
   fileChunkWindow: number;
   heartbeatIntervalMs: number;
+  reconnectingTimeoutMs: number;
   offlineTimeoutMs: number;
   retryBaseMs: number;
   peerRelayEligible: boolean;
   allowBackgroundLanMulticast: boolean;
 }
+
+export interface PresenceTransitionContext {
+  nowMs: number;
+  lastNetworkTransitionAtMs?: number | null;
+  lastResumeAtMs?: number | null;
+}
+
+export const NETWORK_HANDOFF_GRACE_MS = 15_000;
 
 export interface PeerTransportSnapshot {
   authorId: AuthorId;
@@ -56,6 +65,7 @@ export function budgetForResourceProfile(
         maxConcurrentTransfers: 1,
         fileChunkWindow: 8,
         heartbeatIntervalMs: 20_000,
+        reconnectingTimeoutMs: 42_000,
         offlineTimeoutMs: 65_000,
         retryBaseMs: 3_500,
         peerRelayEligible: false,
@@ -67,6 +77,7 @@ export function budgetForResourceProfile(
         maxConcurrentTransfers: 1,
         fileChunkWindow: 12,
         heartbeatIntervalMs: 35_000,
+        reconnectingTimeoutMs: 60_000,
         offlineTimeoutMs: 90_000,
         retryBaseMs: 4_000,
         peerRelayEligible: false,
@@ -79,12 +90,40 @@ export function budgetForResourceProfile(
         maxConcurrentTransfers: 4,
         fileChunkWindow: 32,
         heartbeatIntervalMs: 12_000,
+        reconnectingTimeoutMs: 26_000,
         offlineTimeoutMs: 40_000,
         retryBaseMs: 1_500,
         peerRelayEligible,
         allowBackgroundLanMulticast: !isMobilePlatform,
       };
   }
+}
+
+/**
+ * Computes effective reconnecting/offline thresholds aligned with the active adaptive heartbeat
+ * interval plus a bounded grace extension during recent network switches or Android resume.
+ */
+export function computeEffectivePresenceTimeouts(
+  budget: AdaptiveNetworkBudget,
+  ctx: PresenceTransitionContext,
+): { reconnectingTimeoutMs: number; offlineTimeoutMs: number; inGraceWindow: boolean } {
+  const netRecent =
+    typeof ctx.lastNetworkTransitionAtMs === 'number' &&
+    ctx.nowMs >= ctx.lastNetworkTransitionAtMs &&
+    ctx.nowMs - ctx.lastNetworkTransitionAtMs <= NETWORK_HANDOFF_GRACE_MS;
+  const resumeRecent =
+    typeof ctx.lastResumeAtMs === 'number' &&
+    ctx.nowMs >= ctx.lastResumeAtMs &&
+    ctx.nowMs - ctx.lastResumeAtMs <= NETWORK_HANDOFF_GRACE_MS;
+  const inGraceWindow = netRecent || resumeRecent;
+  const reconnectingTimeoutMs = Math.max(
+    budget.reconnectingTimeoutMs,
+    Math.round(budget.heartbeatIntervalMs * 1.7),
+  );
+  const offlineTimeoutMs =
+    Math.max(budget.offlineTimeoutMs, reconnectingTimeoutMs + budget.heartbeatIntervalMs) +
+    (inGraceWindow ? NETWORK_HANDOFF_GRACE_MS : 0);
+  return { reconnectingTimeoutMs, offlineTimeoutMs, inGraceWindow };
 }
 
 export function computeRetryDelayWithJitter(

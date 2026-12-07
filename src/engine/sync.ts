@@ -493,6 +493,27 @@ export class PeerSyncCoordinator {
   }
 
   /**
+   * On network change or mobile foreground resume, shifts active connected/nearby peers
+   * into `reconnecting` and refreshes their grace clock so sleeping devices get one
+   * reconnect cycle instead of flashing straight to `offline`.
+   */
+  markConnectedPeersForHandoff(
+    room: RoomData,
+    selfId: AuthorId,
+    nowMs: number = Date.now(),
+  ): RoomData {
+    const toReconnect: AuthorId[] = [];
+    for (const member of Object.values(room.members)) {
+      if (member.id === selfId || member.status !== 'active') continue;
+      if (member.presence === 'connected' || member.presence === 'nearby') {
+        toReconnect.push(member.id);
+        this.setBounded(this.lastSeen, `${room.roomId}:${member.id}`, nowMs);
+      }
+    }
+    return this.applyPeersPresence(room, toReconnect, 'reconnecting');
+  }
+
+  /**
    * Enforces a bounded cooldown per sync operation key to collapse overlapping
    * synchronization bursts and avoid infinite have/want/sync_request loops.
    */
