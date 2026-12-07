@@ -120,21 +120,25 @@ object DevChatAndroidBridge {
         val ctx = appContext.applicationContext ?: appContext
         startNetworkMonitor(ctx)
         if (!processObserverRegistered.compareAndSet(false, true)) return
-        val lifecycle = ProcessLifecycleOwner.get().lifecycle
-        val startedNow = lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
-        synchronized(lock) {
-            isForeground = startedNow
-        }
-        val observer = object : DefaultLifecycleObserver {
-            override fun onStart(owner: LifecycleOwner) {
-                onHostLifecycle(ctx, true)
+        try {
+            val lifecycle = ProcessLifecycleOwner.get().lifecycle
+            val startedNow = lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+            synchronized(lock) {
+                isForeground = startedNow
             }
+            val observer = object : DefaultLifecycleObserver {
+                override fun onStart(owner: LifecycleOwner) {
+                    onHostLifecycle(ctx, true)
+                }
 
-            override fun onStop(owner: LifecycleOwner) {
-                onHostLifecycle(ctx, false)
+                override fun onStop(owner: LifecycleOwner) {
+                    onHostLifecycle(ctx, false)
+                }
             }
+            lifecycle.addObserver(observer)
+        } catch (_: Throwable) {
+            processObserverRegistered.set(false)
         }
-        lifecycle.addObserver(observer)
     }
 
     fun attachActivity(activity: MainActivity) {
@@ -336,7 +340,11 @@ object DevChatAndroidBridge {
     fun pushNetworkSnapshot(context: Context, excludedNetwork: Network? = null) {
         val appCtx = context.applicationContext ?: context
         snapshotExecutor.execute {
-            val payload = buildNetworkSnapshotJson(appCtx, excludedNetwork) ?: return@execute
+            val payload = try {
+                buildNetworkSnapshotJson(appCtx, excludedNetwork)
+            } catch (_: Throwable) {
+                null
+            } ?: return@execute
             try {
                 nativeUpdateNetworkInterfaces(payload)
             } catch (_: UnsatisfiedLinkError) {

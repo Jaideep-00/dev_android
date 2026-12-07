@@ -9,6 +9,13 @@ description = "DevChat native Android application (Tauri 2 + Rust)"
 name = "devchat_desktop_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
+[features]
+# Standard Tauri v2 feature toggle: release/standalone builds enable `custom-protocol`
+# so frontend assets from `frontendDist` (`../dist`) are embedded in the binary instead of
+# pointing WebView at `build.devUrl` (`http://localhost:3000`).
+default = []
+custom-protocol = ["tauri/custom-protocol"]
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 

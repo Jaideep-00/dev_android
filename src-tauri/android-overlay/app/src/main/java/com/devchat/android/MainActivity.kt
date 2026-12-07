@@ -27,7 +27,13 @@ class MainActivity : TauriActivity() {
         super.onCreate(savedInstanceState)
         DevChatAndroidBridge.attachActivity(this)
         DevChatAndroidBridge.ensureProcessLifecycleObserver(applicationContext)
-        requestNotificationsOnceIfNeeded()
+        // Defer notification runtime permission prompt until after the first window attach pass
+        // so MainActivity and Wry/Tauri initialization settle before an overlay dialog pauses the activity.
+        window?.decorView?.post {
+            if (!isFinishing && !isDestroyed) {
+                requestNotificationsOnceIfNeeded()
+            }
+        }
     }
 
     override fun onResume() {

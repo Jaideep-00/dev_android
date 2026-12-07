@@ -1198,8 +1198,23 @@ fn set_transfer_foreground_service(
     }
 }
 
+#[cfg(target_os = "android")]
+fn install_android_panic_hook() {
+    static HOOK_ONCE: std::sync::Once = std::sync::Once::new();
+    HOOK_ONCE.call_once(|| {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            eprintln!("[devchat-android] Rust panic: {info}");
+            prev(info);
+        }));
+    });
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(target_os = "android")]
+    install_android_panic_hook();
+
     let lan_mesh = Arc::new(RwLock::new(None));
     let lan_mesh_setup = Arc::clone(&lan_mesh);
     let lan_mesh_error = Arc::new(RwLock::new(None));

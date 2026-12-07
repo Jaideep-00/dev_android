@@ -138,7 +138,12 @@ try {
   & npm run build
   if ($LASTEXITCODE -ne 0) { throw "npm run build failed" }
 
-  $cargoArgs = @("build", "--manifest-path", "src-tauri\Cargo.toml")
+  $distIndex = Join-Path $repoRoot "dist\index.html"
+  if (-not (Test-Path -LiteralPath $distIndex)) {
+    throw "Frontend build output missing at '$distIndex'."
+  }
+
+  $cargoArgs = @("build", "--manifest-path", "src-tauri\Cargo.toml", "--features", "custom-protocol")
   if ($Profile -eq "release") { $cargoArgs += "--release" }
 
   foreach ($abi in $abiList) {
@@ -149,8 +154,9 @@ try {
     Set-Item -Path "Env:CC_$envKey" -Value (Join-Path $llvmBin $spec.clang)
     Set-Item -Path "Env:AR_$envKey" -Value $arExe
     Set-Item -Path "Env:$envLinkerKey" -Value (Join-Path $llvmBin $spec.clang)
+    Set-Item -Path "Env:TAURI_ENV_TARGET_TRIPLE" -Value $target
 
-    Write-Host "[2/4] Compiling Rust library for $target ($Profile)..."
+    Write-Host "[2/4] Compiling Rust library for $target ($Profile, custom-protocol)..."
     & cargo @cargoArgs --target $target
     if ($LASTEXITCODE -ne 0) { throw "cargo build failed for $target" }
 

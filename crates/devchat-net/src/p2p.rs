@@ -212,6 +212,15 @@ impl IrohMeshHandle {
         #[cfg(test)]
         if relay_config.insecure_skip_relay_cert_verify {
             builder = builder.ca_tls_config(iroh::tls::CaTlsConfig::insecure_skip_verify());
+        } else if cfg!(target_os = "android") {
+            builder = builder.ca_tls_config(iroh::tls::CaTlsConfig::embedded());
+        }
+
+        #[cfg(all(target_os = "android", not(test)))]
+        {
+            // Android builds do not ship rustls-platform-verifier's JVM initializer;
+            // verify relay/discovery TLS certificates against bundled Mozilla webpki-roots.
+            builder = builder.ca_tls_config(iroh::tls::CaTlsConfig::embedded());
         }
 
         let endpoint = builder
@@ -750,5 +759,15 @@ mod tests {
 
         peer_a.close().await;
         peer_b.close().await;
+    }
+
+    #[tokio::test]
+    async fn embedded_ca_tls_config_endpoint_binds_without_platform_verifier() {
+        let endpoint = Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .ca_tls_config(iroh::tls::CaTlsConfig::embedded())
+            .bind()
+            .await
+            .expect("endpoint with embedded webpki roots should bind without platform verifier");
+        endpoint.close().await;
     }
 }
