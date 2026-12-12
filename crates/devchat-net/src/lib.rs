@@ -12,8 +12,7 @@ pub use interface::{
 };
 pub use p2p::{
     build_endpoint_addr, collect_valid_direct_addrs, validate_external_direct_addr,
-    EndpointAddressSnapshot, IncomingP2pPacket, IrohMeshHandle, P2pError, RelayConfig,
-    RelayConfigMode,
+    IncomingP2pPacket, P2pError, RelayConfig, RelayConfigMode,
 };
 pub use peer_relay::{PeerRelayEnvelope, PeerRelayService, RelayDecision};
 pub use signaling::{

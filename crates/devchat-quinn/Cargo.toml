@@ -1,0 +1,27 @@
+[package]
+name = "devchat-quinn"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+devchat-core = { path = "../devchat-core" }
+quinn = { version = "0.11", default-features = false, features = ["rustls", "runtime-tokio"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
+rustls-pki-types = "1"
+tokio = { version = "1.43", features = ["rt-multi-thread", "macros", "net", "sync", "time", "io-util", "signal"] }
+thiserror = "2.0"
+tracing = "0.1"
+rcgen = "0.14"
+ed25519-dalek = "2"
+x509-parser = { version = "0.16", features = ["verify"] }
+if-addrs.workspace = true
+hex.workspace = true
+bytes = "1"
+rand = "0.8"
+hmac = "0.12"
+sha1 = "0.10"
+crc32fast = "1.4"
+md5 = "0.7"
+
+[dev-dependencies]

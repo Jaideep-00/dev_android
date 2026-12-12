@@ -5,6 +5,7 @@ members = [
   "crates/devchat-crypto",
   "crates/devchat-store",
   "crates/devchat-net",
+  "crates/devchat-quinn",
   "src-tauri",
 ]
 

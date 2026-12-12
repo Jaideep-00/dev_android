@@ -1,6 +1,6 @@
 # DevChat
 
-Local-first, end-to-end encrypted LAN developer collaboration desktop app for Windows.
+Local-first, end-to-end encrypted peer-to-peer developer collaboration app for Android (Tauri 2 + Rust).
 
 ## Overview
 
@@ -30,11 +30,26 @@ DevChat enables engineering teams and classroom labs to message, share files, an
 
 ## Installation
 
-Download the latest Windows installer (`DevChat_*_x64-setup.exe` or `DevChat_*_x64_en-US.msi`) from [GitHub Releases](https://github.com/Jaideep-00/dev/releases).
+Install the signed release APK (`DevChat-Android-Signed.apk`, arm64-v8a):
 
-1. Run the installer on Windows 10 or Windows 11 (x64); the Edge WebView2 bootstrapper installs WebView2 automatically if missing.
-2. Launch **DevChat** and allow **UDP port `41739`** on **Private** networks when prompted by Windows Defender Firewall.
-3. For upgrade steps and firewall troubleshooting, see the [Installation & Upgrade Guide](docs/INSTALLATION_AND_UPGRADE.md).
+1. Copy the APK to the device and enable *Install unknown apps* for your file manager.
+2. Install the APK (minimum Android 7.0 / API 24), then grant camera permission for QR invitations.
+3. Allow LAN discovery when prompted; DevChat uses UDP port `41739` on the local network.
+
+### Building the APK from source
+
+Prerequisites: Java 21, Android SDK (platform 36, build-tools), Android NDK r27+, and the
+`aarch64-linux-android` Rust target (`rustup target add aarch64-linux-android`).
+
+```powershell
+npm ci
+npx tauri android build --target aarch64 --apk
+```
+
+Release signing reads `keystore.properties` at the repository root (gitignored; contains
+`storeFile`, `storePassword`, `keyAlias`, `keyPassword`). Create the keystore once with
+`keytool -genkeypair -keystore devchat-release-2026.jks -alias devchat -keyalg RSA -keysize 4096
+-validity 10000` and keep both files private - the same identity must sign every future update.
 
 ## Build from Source
 

@@ -62,16 +62,13 @@ Separate ALPN lanes (`devchat/ctrl/1` for chat/acks/sync/join vs. `devchat/bulk/
 
 ### Verified Crate Compilation Results (`aarch64-linux-android`)
 - `rustup target add aarch64-linux-android`: Installed cleanly.
-- `cargo check -p devchat-core -p devchat-crypto --target aarch64-linux-android`: **Passed** (`devchat-core` and `devchat-crypto` including `SecretVault` compile with zero errors and no Android NDK required).
-- `cargo check -p devchat-net --target aarch64-linux-android`: Resolved all Android dependencies (`jni`, `ndk-context`, `rustls-platform-verifier-android`, `netlink-sys`) and stopped strictly on `ring v0.17.14` missing Android NDK C compiler (`ToolNotFound: aarch64-linux-android-clang`), confirming no Windows-only API leakage in `devchat-net`.
+- **Transport unification (2026-12):** the Android app now uses the same `devchat-quinn` crate as Windows. The legacy `IrohMeshHandle` (Iroh-transport mesh) was removed from `crates/devchat-net` together with the `iroh` dependency; `src-tauri` wires `QuinnTransport::start` behind the identical Tauri commands (`connect_and_send_p2p_packet`, `disconnect_p2p_peer`, `configure_p2p_relay`, `devchat://p2p-packet` / `devchat://p2p-status` events), so both platforms speak the same QUIC protocol with mutual-TLS endpoint-ID pinning. `cargo check -p devchat-desktop --target aarch64-linux-android` passes with the NDK (`ring` builds against `aarch64-linux-android24-clang`).
+- Android-specific runtime stays in place: multicast lock, QR scanner, SAF file saves, notifications, foreground transfer service, and `notify_network_changed` (which now benefits from the transport's TURN re-allocation on network change).
 
 ### Remaining Platform-Specific Work for Android Phase
 1. **Android Keystore `SecretVault` (`crates/devchat-crypto`)**: Implement an Android `SecretVault` adapter calling Android Keystore AES-256-GCM key wrapping via Tauri 2 Kotlin plugin / JNI (replacing `UnsupportedPlatformVault` cleanly for `LocalStore` and `devchat_p2p.key`).
-2. **Network Permissions & Multicast Lock (`AndroidManifest.xml` + Kotlin bridge)**:
-   - Manifest permissions: `INTERNET`, `ACCESS_NETWORK_STATE`, `ACCESS_WIFI_STATE`, conditional `CHANGE_WIFI_MULTICAST_STATE`, conditional `FOREGROUND_SERVICE` + `FOREGROUND_SERVICE_DATA_SYNC`.
-   - Acquire `WifiManager.MulticastLock` only while active LAN discovery/invite UI is open; release immediately once connected or backgrounded.
-3. **Lifecycle & Wi-Fi <-> Cellular Handoff**: Register `ConnectivityManager.NetworkCallback` to notify `QuinnTransport` on network switches for QUIC path migration without continuous background polling, and pause background LAN sockets during Doze unless an active foreground transfer is running.
-4. **QR Camera Scanner**: Add `tauri-plugin-barcode-scanner` (or CameraX Kotlin helper) feeding `parseRoomInviteInput()` in `JoinRoomModal.tsx`.
+2. **Lifecycle tuning on real devices**: validate Doze behavior for background LAN sockets and the foreground transfer service on physical hardware; `ConnectivityManager.NetworkCallback` already feeds `notify_network_changed`.
+3. **QR Camera Scanner on-device validation**: the scanner bridge (`scan_qr_code` -> `start_qr_scanner`) requires a real camera to verify decode reliability.
 
 ---
 

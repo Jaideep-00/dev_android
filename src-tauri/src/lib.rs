@@ -18,10 +18,11 @@ use devchat_crypto::vault::platform_default_vault;
 use devchat_net::{
     build_endpoint_addr, collect_valid_direct_addrs, enumerate_lan_interfaces,
     selected_lan_interface, validate_bulk_tcp_frame_with_type, validate_inbound_udp_frame,
-    BulkTcpHandle, ConnectionRegistry, IrohMeshHandle, LanMeshHandle, PeerRelayService,
-    RelayConfig, RelayConfigMode, RendezvousClient, SignedPeerAnnouncement,
-    MAX_BULK_TCP_PACKET_BYTES, MAX_UDP_PACKET_BYTES,
+    BulkTcpHandle, ConnectionRegistry, LanMeshHandle, PeerRelayService, RelayConfig,
+    RelayConfigMode, RendezvousClient, SignedPeerAnnouncement, MAX_BULK_TCP_PACKET_BYTES,
+    MAX_UDP_PACKET_BYTES,
 };
+use devchat_quinn::QuinnTransport;
 use devchat_store::{FtsSearchHit, LocalStore, MAX_FTS_SEARCH_LIMIT};
 use rand::RngCore;
 use serde::Serialize;
@@ -62,7 +63,7 @@ struct AppState {
     lan_mesh: Arc<RwLock<Option<LanMeshHandle>>>,
     lan_mesh_error: Arc<RwLock<Option<String>>>,
     bulk_tcp: Arc<RwLock<Option<BulkTcpHandle>>>,
-    p2p_mesh: Arc<RwLock<Option<IrohMeshHandle>>>,
+    p2p_mesh: Arc<RwLock<Option<QuinnTransport>>>,
     p2p_mesh_error: Arc<RwLock<Option<String>>>,
     p2p_secret_key: Mutex<Option<ZeroizedP2pSecret>>,
     p2p_relay_config: Arc<RwLock<RelayConfig>>,
@@ -492,43 +493,25 @@ fn save_workspace(state: State<'_, AppState>, workspace_json: String) -> Result<
 
 async fn start_p2p_mesh_with_key(
     app_handle: tauri::AppHandle,
-    p2p_mesh: Arc<RwLock<Option<IrohMeshHandle>>>,
+    p2p_mesh: Arc<RwLock<Option<QuinnTransport>>>,
     p2p_mesh_error: Arc<RwLock<Option<String>>>,
     reg: Arc<ConnectionRegistry>,
     relay_config: RelayConfig,
     mut key_bytes: [u8; 32],
 ) -> Result<String, String> {
-    let emitter_pkt = app_handle.clone();
-    let emitter_addr = app_handle.clone();
-    let res = IrohMeshHandle::start_with_addr_watcher(
-        Some(key_bytes),
-        relay_config,
-        reg,
-        move |pkt| {
-            let _ = emitter_pkt.emit(
-                "devchat://p2p-packet",
-                IncomingP2pEvent {
-                    packet_json: pkt.packet_json,
-                    sender_endpoint_id: pkt.sender_endpoint_id,
-                    lane: pkt.lane,
-                    path_kind: pkt.path_kind,
-                    source_addr: pkt.source_addr,
-                },
-            );
-        },
-        move |snap| {
-            let _ = emitter_addr.emit(
-                "devchat://p2p-status",
-                P2pStatusEvent {
-                    ready: true,
-                    endpoint_id: Some(snap.endpoint_id),
-                    direct_addrs: snap.direct_addrs,
-                    relay_urls: snap.relay_urls,
-                    error: None,
-                },
-            );
-        },
-    )
+    let emitter = app_handle.clone();
+    let res = QuinnTransport::start(&key_bytes, relay_config, reg, move |pkt| {
+        let _ = emitter.emit(
+            "devchat://p2p-packet",
+            IncomingP2pEvent {
+                packet_json: pkt.packet_json,
+                sender_endpoint_id: pkt.sender_endpoint_id,
+                lane: pkt.lane,
+                path_kind: pkt.path_kind,
+                source_addr: pkt.source_addr,
+            },
+        );
+    })
     .await;
     key_bytes.zeroize();
     match res {
@@ -536,6 +519,20 @@ async fn start_p2p_mesh_with_key(
             let eid = handle.endpoint_id_string();
             let direct_addrs = handle.local_direct_addrs();
             let relay_urls = handle.local_relay_urls();
+            let watch_app = app_handle.clone();
+            let watch_eid = eid.clone();
+            handle.spawn_addr_watcher(move |next_direct, next_relays| {
+                let _ = watch_app.emit(
+                    "devchat://p2p-status",
+                    P2pStatusEvent {
+                        ready: true,
+                        endpoint_id: Some(watch_eid.clone()),
+                        direct_addrs: next_direct,
+                        relay_urls: next_relays,
+                        error: None,
+                    },
+                );
+            });
             *p2p_mesh.write().await = Some(handle);
             *p2p_mesh_error.write().await = None;
             let _ = app_handle.emit(

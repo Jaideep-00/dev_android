@@ -1,7 +1,8 @@
 use std::sync::{Arc, OnceLock};
 
 use devchat_core::types::NetworkInterfaceCandidate;
-use devchat_net::{update_android_interfaces, IrohMeshHandle};
+use devchat_net::update_android_interfaces;
+use devchat_quinn::QuinnTransport;
 use jni::objects::{JByteArray, JClass, JObject, JString, JValue};
 use jni::sys::{jboolean, jint, jstring, JNI_TRUE};
 use jni::{JNIEnv, JavaVM};
@@ -12,7 +13,7 @@ use tokio::sync::{oneshot, RwLock};
 use crate::android_request_registry::{qr_registry, saf_registry};
 
 static ANDROID_APP_HANDLE: OnceLock<tauri::AppHandle> = OnceLock::new();
-static ANDROID_P2P_MESH: OnceLock<Arc<RwLock<Option<IrohMeshHandle>>>> = OnceLock::new();
+static ANDROID_P2P_MESH: OnceLock<Arc<RwLock<Option<QuinnTransport>>>> = OnceLock::new();
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -37,7 +38,7 @@ struct AndroidTransferServiceEvent {
 
 pub fn register_android_runtime(
     app: tauri::AppHandle,
-    p2p_mesh: Arc<RwLock<Option<IrohMeshHandle>>>,
+    p2p_mesh: Arc<RwLock<Option<QuinnTransport>>>,
 ) {
     let _ = ANDROID_APP_HANDLE.set(app);
     let _ = ANDROID_P2P_MESH.set(p2p_mesh);

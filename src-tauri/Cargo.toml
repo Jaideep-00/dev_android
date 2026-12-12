@@ -24,6 +24,7 @@ base64.workspace = true
 devchat-core = { path = "../crates/devchat-core" }
 devchat-crypto = { path = "../crates/devchat-crypto" }
 devchat-net = { path = "../crates/devchat-net" }
+devchat-quinn = { path = "../crates/devchat-quinn" }
 devchat-store = { path = "../crates/devchat-store" }
 hex.workspace = true
 rand.workspace = true

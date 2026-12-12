@@ -194,6 +194,316 @@ pub fn select_best_path(
     Some(curr_kind)
 }
 
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::{Arc, RwLock};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RelayConfig {
+    pub mode: RelayConfigMode,
+    #[serde(default)]
+    pub custom_relay_urls: Vec<String>,
+    #[serde(default)]
+    pub insecure_skip_relay_cert_verify: bool,
+}
+
+impl Default for RelayConfig {
+    fn default() -> Self {
+        Self {
+            mode: RelayConfigMode::DefaultPublic,
+            custom_relay_urls: Vec::new(),
+            insecure_skip_relay_cert_verify: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RelayConfigMode {
+    Disabled,
+    Custom,
+    DefaultPublic,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EndpointAddr {
+    pub endpoint_id: String,
+    pub direct_addrs: Vec<SocketAddr>,
+    #[serde(default)]
+    pub relay_url: Option<String>,
+    #[serde(default)]
+    pub relayed_addr: Option<SocketAddr>,
+}
+
+impl EndpointAddr {
+    pub fn new(endpoint_id: String) -> Self {
+        Self {
+            endpoint_id,
+            direct_addrs: Vec::new(),
+            relay_url: None,
+            relayed_addr: None,
+        }
+    }
+
+    pub fn with_direct_addrs(mut self, addrs: Vec<SocketAddr>) -> Self {
+        self.direct_addrs = addrs;
+        self
+    }
+
+    pub fn with_relay_url(mut self, url: String) -> Self {
+        self.relay_url = Some(url);
+        self
+    }
+
+    pub fn with_relayed_addr(mut self, addr: SocketAddr) -> Self {
+        self.relayed_addr = Some(addr);
+        self
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransportHandle {
+    pub endpoint_id: String,
+    pub direct_addrs: Vec<String>,
+    pub relay_urls: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct IncomingP2pPacket {
+    pub packet_json: String,
+    pub sender_endpoint_id: String,
+    pub lane: TrafficLane,
+    pub path_kind: TransportPathKind,
+    pub source_addr: String,
+}
+
+pub const MAX_TRACKED_PEERS: usize = 256;
+
+#[derive(Debug, Clone)]
+struct PeerEntry {
+    author_id: AuthorId,
+    endpoint_id: Option<String>,
+    state: PeerConnectionState,
+    active_path: Option<(TransportPathKind, u64)>,
+    relay_url: Option<String>,
+    rtt_ms: Option<u32>,
+    last_error: Option<String>,
+    updated_at_ms: u64,
+    reconnect_attempts: u32,
+}
+
+/// Thread-safe, bounded registry tracking logical peer connection states and active
+/// path selection independent of ephemeral IP addresses.
+pub struct ConnectionRegistry {
+    profile: RwLock<ResourceProfile>,
+    peers: RwLock<HashMap<AuthorId, PeerEntry>>,
+    is_mobile_platform: bool,
+}
+
+impl Default for ConnectionRegistry {
+    fn default() -> Self {
+        Self::new(cfg!(target_os = "android"))
+    }
+}
+
+impl std::fmt::Debug for ConnectionRegistry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConnectionRegistry")
+            .field("is_mobile_platform", &self.is_mobile_platform)
+            .finish()
+    }
+}
+
+impl ConnectionRegistry {
+    pub fn new(is_mobile_platform: bool) -> Self {
+        let initial_profile = if is_mobile_platform {
+            ResourceProfile::MobileBattery
+        } else {
+            ResourceProfile::GoodNetwork
+        };
+        Self {
+            profile: RwLock::new(initial_profile),
+            peers: RwLock::new(HashMap::new()),
+            is_mobile_platform,
+        }
+    }
+
+    pub fn set_resource_profile(&self, next: ResourceProfile) -> AdaptiveNetworkBudget {
+        if let Ok(mut guard) = self.profile.write() {
+            *guard = next;
+        }
+        self.budget()
+    }
+
+    pub fn budget(&self) -> AdaptiveNetworkBudget {
+        let profile = self
+            .profile
+            .read()
+            .map(|g| *g)
+            .unwrap_or(ResourceProfile::GoodNetwork);
+        AdaptiveNetworkBudget::for_profile(profile, self.is_mobile_platform)
+    }
+
+    pub fn update_peer_state(
+        &self,
+        author_id: &str,
+        endpoint_id: Option<String>,
+        state: PeerConnectionState,
+        candidates: &[PathCandidate],
+        relay_url: Option<String>,
+        last_error: Option<String>,
+        now_ms: u64,
+    ) {
+        let Ok(mut map) = self.peers.write() else {
+            return;
+        };
+
+        if map.len() >= MAX_TRACKED_PEERS && !map.contains_key(author_id) {
+            if let Some(oldest_key) = map
+                .iter()
+                .min_by_key(|(_, entry)| entry.updated_at_ms)
+                .map(|(k, _)| k.clone())
+            {
+                map.remove(&oldest_key);
+            }
+        }
+
+        let prev_active = map.get(author_id).and_then(|e| e.active_path);
+        let prev_attempts = map
+            .get(author_id)
+            .map(|e| e.reconnect_attempts)
+            .unwrap_or(0);
+        let chosen = select_best_path(prev_active, candidates, now_ms);
+        let next_active = chosen.map(|kind| {
+            let switched_at = match prev_active {
+                Some((prev_kind, ts)) if prev_kind == kind => ts,
+                _ => now_ms,
+            };
+            (kind, switched_at)
+        });
+        let rtt_ms = chosen.and_then(|kind| {
+            candidates
+                .iter()
+                .find(|c| c.kind == kind && c.healthy)
+                .map(|c| c.rtt_ms)
+        });
+        let next_state = match (state, chosen) {
+            (
+                PeerConnectionState::DirectConnection
+                | PeerConnectionState::PeerRelay
+                | PeerConnectionState::ExternalRelay,
+                Some(path),
+            ) => PeerConnectionState::from_path(path),
+            _ => state,
+        };
+        let reconnect_attempts = match next_state {
+            PeerConnectionState::Reconnecting => prev_attempts.saturating_add(1),
+            PeerConnectionState::DirectConnection
+            | PeerConnectionState::PeerRelay
+            | PeerConnectionState::ExternalRelay => 0,
+            _ => prev_attempts,
+        };
+
+        map.insert(
+            author_id.to_string(),
+            PeerEntry {
+                author_id: author_id.to_string(),
+                endpoint_id,
+                state: next_state,
+                active_path: next_active,
+                relay_url,
+                rtt_ms,
+                last_error,
+                updated_at_ms: now_ms,
+                reconnect_attempts,
+            },
+        );
+    }
+
+    pub fn remove_peer(&self, author_id: &str) {
+        if let Ok(mut map) = self.peers.write() {
+            map.remove(author_id);
+        }
+    }
+
+    pub fn get(&self, author_id: &str) -> Option<PeerTransportSnapshot> {
+        let map = self.peers.read().ok()?;
+        map.get(author_id).map(|e| PeerTransportSnapshot {
+            author_id: e.author_id.clone(),
+            endpoint_id: e.endpoint_id.clone(),
+            state: e.state,
+            active_path: e.active_path.map(|(k, _)| k),
+            relay_url: e.relay_url.clone(),
+            rtt_ms: e.rtt_ms,
+            last_error: e.last_error.clone(),
+            updated_at_ms: e.updated_at_ms,
+            reconnect_attempts: e.reconnect_attempts,
+        })
+    }
+
+    pub fn snapshots(&self) -> Vec<PeerTransportSnapshot> {
+        let Ok(map) = self.peers.read() else {
+            return Vec::new();
+        };
+        map.values()
+            .map(|e| PeerTransportSnapshot {
+                author_id: e.author_id.clone(),
+                endpoint_id: e.endpoint_id.clone(),
+                state: e.state,
+                active_path: e.active_path.map(|(k, _)| k),
+                relay_url: e.relay_url.clone(),
+                rtt_ms: e.rtt_ms,
+                last_error: e.last_error.clone(),
+                updated_at_ms: e.updated_at_ms,
+                reconnect_attempts: e.reconnect_attempts,
+            })
+            .collect()
+    }
+}
+
+/// Abstract transport trait for cross-network P2P.
+/// Implementations: Quinn, libdatachannel, etc.
+#[allow(async_fn_in_trait)]
+pub trait Transport: Send + Sync + 'static {
+    type Error: std::error::Error + Send + Sync + 'static;
+
+    /// Start the transport.
+    async fn start(
+        secret_key: &[u8; 32],
+        relay_config: RelayConfig,
+        registry: Arc<ConnectionRegistry>,
+        on_packet: impl Fn(IncomingP2pPacket) + Send + Sync + 'static,
+    ) -> Result<Self, Self::Error>
+    where
+        Self: Sized;
+
+    /// Local endpoint ID (stable identity).
+    fn endpoint_id(&self) -> &str;
+
+    /// Current local direct addresses (reflexive candidates).
+    fn local_direct_addrs(&self) -> Vec<String>;
+
+    /// Current relay URLs.
+    fn local_relay_urls(&self) -> Vec<String>;
+
+    /// Connect to a remote endpoint and send a packet.
+    async fn connect_and_send(
+        &self,
+        author_id: &str,
+        endpoint_addr: EndpointAddr,
+        lane: TrafficLane,
+        packet: &str,
+    ) -> Result<TransportPathKind, Self::Error>;
+
+    /// Disconnect a peer.
+    async fn disconnect_peer(&self, endpoint_id: &str, author_id: &str);
+
+    /// Close the transport.
+    async fn close(&self);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -13,3 +13,7 @@ src-tauri/gen/
 # ChatGPT webpage exports
 /ChatGPT.html
 /ChatGPT_files/
+
+*.jks
+keystore.properties
+*.idsig
