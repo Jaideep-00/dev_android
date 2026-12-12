@@ -7,8 +7,8 @@ import {
   formatConnectionStateLabel,
 } from './transport';
 import { NetworkPacketGuard } from './packetSecurity';
-import { PeerSyncCoordinator } from './sync';
 import { MAX_BULK_TCP_PACKET_BYTES } from './lanChannel';
+import { PeerSyncCoordinator } from './sync';
 import type { RoomData } from './types';
 
 describe('transport - adaptive resource budgets, retry backoff, and P2P guard compatibility', () => {
@@ -110,45 +110,44 @@ describe('transport - adaptive resource budgets, retry backoff, and P2P guard co
     expect(p2pTooBig.accepted).toBe(false);
   });
 
-  it('keeps presence timeouts strictly above adaptive heartbeat intervals without flicker and honors resume/network grace', () => {
+  it('aligns adaptive presence timeouts with heartbeat budgets and sleep/network handoff grace', () => {
+    const t0 = 1_700_000_000_000;
     for (const profile of ['good_network', 'weak_or_metered', 'mobile_battery'] as const) {
-      const budget = budgetForResourceProfile(profile, true);
-      const steady = computeEffectivePresenceTimeouts(budget, { nowMs: 100_000 });
+      const budget = budgetForResourceProfile(profile, false);
+      const steady = computeEffectivePresenceTimeouts(budget, { nowMs: t0 });
+      // Must allow at least 2 full adaptive heartbeats before offline to eliminate flickering
       expect(steady.inGraceWindow).toBe(false);
-      expect(steady.reconnectingTimeoutMs).toBeGreaterThan(budget.heartbeatIntervalMs * 1.5);
-      expect(steady.offlineTimeoutMs).toBeGreaterThan(steady.reconnectingTimeoutMs);
-
-      const duringHandoff = computeEffectivePresenceTimeouts(budget, {
-        nowMs: 105_000,
-        lastNetworkTransitionAtMs: 100_000,
-      });
-      expect(duringHandoff.inGraceWindow).toBe(true);
-      expect(duringHandoff.offlineTimeoutMs).toBe(
-        steady.offlineTimeoutMs + NETWORK_HANDOFF_GRACE_MS,
+      expect(steady.reconnectingTimeoutMs).toBeGreaterThanOrEqual(
+        Math.round(budget.heartbeatIntervalMs * 1.7),
       );
+      expect(steady.offlineTimeoutMs).toBeGreaterThanOrEqual(
+        steady.reconnectingTimeoutMs + budget.heartbeatIntervalMs,
+      );
+
+      const handoff = computeEffectivePresenceTimeouts(budget, {
+        nowMs: t0 + 5_000,
+        lastNetworkTransitionAtMs: t0,
+      });
+      expect(handoff.inGraceWindow).toBe(true);
+      expect(handoff.offlineTimeoutMs).toBe(steady.offlineTimeoutMs + NETWORK_HANDOFF_GRACE_MS);
     }
 
-    const batteryBudget = budgetForResourceProfile('mobile_battery', true);
-    const baseTimeouts = computeEffectivePresenceTimeouts(batteryBudget, { nowMs: 100_000 });
+    // Weak network peer stays online between 20s heartbeats and only flips offline after full budget
     const coord = new PeerSyncCoordinator();
     let room: RoomData = {
-      roomId: 'room-1',
+      roomId: 'r1',
       name: 'Room',
       ownerId: 'me',
       currentEpoch: 1,
-      createdAtMs: 1_000,
-      joinedAtMs: 1_000,
-      inviteActive: false,
-      inviteExpiresAtMs: null,
+      joinCode: 'AAAA-BBBB-CCCC',
+      inviteActive: true,
+      inviteExpiresAtMs: t0 + 300_000,
       muted: false,
-      joinCode: 'DEV-1234',
-      localNextSeq: 1,
-      keys: { 1: { epoch: 1, keyBase64: 'AAAA', createdAtMs: 1_000 } },
-      logs: {},
-      clock: { physicalMs: 1_000, logical: 0 },
-      messages: {},
+      createdAtMs: t0,
+      joinedAtMs: t0,
+      lastReadHlc: { physicalMs: t0, logical: 0 },
       unreadCount: 0,
-      lastReadHlc: { physicalMs: 1_000, logical: 0 },
+      keys: { 1: { epoch: 1, keyBase64: 'k', createdAtMs: t0 } },
       members: {
         me: {
           id: 'me',
@@ -157,7 +156,6 @@ describe('transport - adaptive resource budgets, retry backoff, and P2P guard co
           status: 'active',
           joinedEpoch: 1,
           presence: 'connected',
-          publicKeyJwk: { kty: 'EC', crv: 'P-256', x: 'a', y: 'b' },
         },
         peer: {
           id: 'peer',
@@ -166,44 +164,51 @@ describe('transport - adaptive resource budgets, retry backoff, and P2P guard co
           status: 'active',
           joinedEpoch: 1,
           presence: 'connected',
-          publicKeyJwk: { kty: 'EC', crv: 'P-256', x: 'c', y: 'd' },
         },
       },
+      logs: {},
+      messages: {},
+      clock: { physicalMs: t0, logical: 0 },
+      localNextSeq: 1,
     };
 
-    room = coord.recordPeerActivity(room, 'peer', 10_000).room;
-
-    // 35s adaptive mobile_battery heartbeat interval must NOT flicker into reconnecting/offline at 15s or 34s
+    coord.recordPeerActivity(room, 'peer', t0);
+    const weakBudget = budgetForResourceProfile('weak_or_metered', false);
+    const weakTimeouts = computeEffectivePresenceTimeouts(weakBudget, { nowMs: t0 + 25_000 });
     expect(
       coord.findReconnectingPeers(
         room,
         'me',
-        44_000,
-        baseTimeouts.reconnectingTimeoutMs,
-        baseTimeouts.offlineTimeoutMs,
+        t0 + 25_000,
+        weakTimeouts.reconnectingTimeoutMs,
+        weakTimeouts.offlineTimeoutMs,
       ),
     ).toEqual([]);
+    expect(coord.findTimedOutPeers(room, 'me', t0 + 25_000, weakTimeouts.offlineTimeoutMs)).toEqual([]);
+
+    // Sleep/resume or network switch marks connected peer as reconnecting with refreshed grace
+    room = coord.markConnectedPeersForHandoff(room, 'me', t0 + 30_000);
+    expect(room.members.peer.presence).toBe('reconnecting');
+    const resumeTimeouts = computeEffectivePresenceTimeouts(weakBudget, {
+      nowMs: t0 + 35_000,
+      lastResumeAtMs: t0 + 30_000,
+    });
     expect(
-      coord.findTimedOutPeers(room, 'me', 44_000, baseTimeouts.offlineTimeoutMs),
+      coord.findTimedOutPeers(room, 'me', t0 + 35_000, resumeTimeouts.offlineTimeoutMs),
     ).toEqual([]);
 
-    // On mobile wake/network switch after long sleep, handoff shifts peer to reconnecting and gives full reconnect grace
-    const wakeAt = 300_000;
-    room = coord.markConnectedPeersForHandoff(room, 'me', wakeAt);
-    expect(room.members.peer.presence).toBe('reconnecting');
-    const wakeGrace = computeEffectivePresenceTimeouts(batteryBudget, {
-      nowMs: wakeAt + 5_000,
-      lastResumeAtMs: wakeAt,
+    // Genuinely disconnected peer eventually becomes offline once active profile timeout elapses
+    const expiredTimeouts = computeEffectivePresenceTimeouts(weakBudget, {
+      nowMs: t0 + 30_000 + weakTimeouts.offlineTimeoutMs + 1_000,
+      lastResumeAtMs: t0 + 30_000,
     });
-    expect(coord.findTimedOutPeers(room, 'me', wakeAt + 5_000, wakeGrace.offlineTimeoutMs)).toEqual([]);
-
-    // If peer stays silent beyond full offline timeout after grace expires, mark offline reliably
-    const lateAt = wakeAt + batteryBudget.offlineTimeoutMs + NETWORK_HANDOFF_GRACE_MS + 10_000;
-    const expiredGrace = computeEffectivePresenceTimeouts(batteryBudget, {
-      nowMs: lateAt,
-      lastResumeAtMs: wakeAt,
-    });
-    expect(expiredGrace.inGraceWindow).toBe(false);
-    expect(coord.findTimedOutPeers(room, 'me', lateAt, expiredGrace.offlineTimeoutMs)).toEqual(['peer']);
+    expect(
+      coord.findTimedOutPeers(
+        room,
+        'me',
+        t0 + 30_000 + weakTimeouts.offlineTimeoutMs + 1_000,
+        expiredTimeouts.offlineTimeoutMs,
+      ),
+    ).toEqual(['peer']);
   });
 });

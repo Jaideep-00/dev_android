@@ -327,6 +327,16 @@ export class NetworkPacketGuard {
           this.opts.joinWindowMs,
           this.opts.joinMaxPerWindow,
         );
+      case 'join_challenge':
+      case 'join_auth':
+        // Pre-membership handshake traffic: bounded by the join budget so a
+        // flood of challenges/auths cannot exhaust control bandwidth.
+        return bumpWindow(
+          state.join,
+          nowMs,
+          this.opts.joinWindowMs,
+          this.opts.joinMaxPerWindow,
+        );
       case 'have':
       case 'want':
       case 'sync_request':
@@ -346,6 +356,8 @@ export class NetworkPacketGuard {
       case 'localhost_share_response':
       case 'localhost_share_revoke':
       case 'lab_control':
+      case 'peer_relay':
+      case 'relay_receipt':
         return bumpWindow(
           state.control,
           nowMs,
@@ -373,8 +385,20 @@ export class NetworkPacketGuard {
     switch (pkt.type) {
       case 'join_request':
         return {
-          key: `jr:${pkt.senderId}:${pkt.requestId}:${pkt.proofHex.slice(0, 16)}`,
+          key: pkt.proofHex
+            ? `jr:${pkt.senderId}:${pkt.requestId}:${pkt.proofHex.slice(0, 16)}`
+            : `jrv2:${pkt.senderId}:${pkt.requestId}`,
           ttlMs: 5 * 60_000,
+        };
+      case 'join_challenge':
+        return {
+          key: `jc:${pkt.senderId}:${pkt.requestId}:${pkt.roomId}:${pkt.hostNonceHex.slice(0, 16)}`,
+          ttlMs: 90_000,
+        };
+      case 'join_auth':
+        return {
+          key: `jauth:${pkt.senderId}:${pkt.requestId}:${pkt.roomId}`,
+          ttlMs: 90_000,
         };
       case 'data':
         return {
@@ -431,6 +455,19 @@ export class NetworkPacketGuard {
         return {
           key: `jrj:${pkt.senderId}:${pkt.targetId}:${pkt.requestId}:${pkt.codeProofHex.slice(0, 16)}`,
           ttlMs: 60_000,
+        };
+      case 'peer_relay':
+        // Use frameId to deduplicate relayed frames
+        return {
+          key: `pr:${pkt.roomId}:${pkt.senderId}:${pkt.targetId}:${pkt.frameId}`,
+          ttlMs: 2_000,
+        };
+      case 'relay_receipt':
+        // Receipts are idempotent status reports; a short dedup window stops
+        // floods while still allowing distinct dispositions for one frame.
+        return {
+          key: `rr:${pkt.senderId}:${pkt.frameId}:${pkt.disposition}`,
+          ttlMs: 2_000,
         };
       case 'hello':
         return { key: null, ttlMs: 0 };

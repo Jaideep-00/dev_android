@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   JOIN_CODE_ALPHABET,
+  deriveBlindedJoinCodeTag,
   formatGroupedCode,
   generateJoinCode,
   parseJoinCode,
@@ -62,5 +63,19 @@ describe('joinCode - Task E canonical alphabet and cross-language vectors', () =
       const res = parseJoinCode(input);
       expect(res.ok).toBe(false);
     }
+  });
+
+  it('derives a deterministic blinded 32-hex tag from grouped or canonical codes', async () => {
+    const grouped = '7K2P-9QXM-4TDA';
+    const canonical = '7K2P9QXM4TDA';
+    const tag1 = await deriveBlindedJoinCodeTag(grouped);
+    const tag2 = await deriveBlindedJoinCodeTag(canonical);
+    const tagOther = await deriveBlindedJoinCodeTag('ABCD-EFGH-JKLM');
+
+    expect(tag1).toMatch(/^[0-9a-f]{32}$/);
+    expect(tag1).toBe(tag2);
+    expect(tag1).not.toBe(tagOther);
+    expect(tag1).not.toContain('7K2P');
+    expect(tag1).not.toContain('9QXM');
   });
 });

@@ -95,7 +95,12 @@ fn is_rfc1918(ip: &str) -> bool {
 
 pub fn is_usable_lan_ipv4(ip: &str) -> bool {
     let parts: Vec<u8> = ip.split('.').filter_map(|p| p.parse::<u8>().ok()).collect();
-    if parts.len() != 4 || parts.iter().zip(ip.split('.')).any(|(&n, s)| n.to_string() != s) {
+    if parts.len() != 4
+        || parts
+            .iter()
+            .zip(ip.split('.'))
+            .any(|(&n, s)| n.to_string() != s)
+    {
         return false;
     }
     let [a, b, _, d] = [parts[0], parts[1], parts[2], parts[3]];

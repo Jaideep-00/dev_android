@@ -29,6 +29,22 @@ export function formatGroupedCode(canonical12: string): string {
   return `${canonical12.slice(0, 4)}-${canonical12.slice(4, 8)}-${canonical12.slice(8, 12)}`;
 }
 
+/**
+ * Derives a blinded 32-hex-char rendezvous tag from a canonical join code using
+ * SHA-256. Hosts announce this tag while an invite is open; a joiner who knows
+ * the 12-character code can derive the same tag to locate the host's endpoint
+ * without ever transmitting the code itself.
+ */
+export async function deriveBlindedJoinCodeTag(canonicalCode: string): Promise<string> {
+  const normalized = canonicalCode.replace(/[-\s]/g, '').toUpperCase();
+  const bytes = new TextEncoder().encode(`devchat-join-tag:v1:${normalized}`);
+  const digest = await crypto.subtle.digest('SHA-256', bytes);
+  return Array.from(new Uint8Array(digest))
+    .slice(0, 16)
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+}
+
 export function parseJoinCode(input: string): JoinCodeParseResult | JoinCodeParseError {
   let canonical = '';
   for (const ch of input) {

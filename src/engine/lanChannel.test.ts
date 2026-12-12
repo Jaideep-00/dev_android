@@ -409,6 +409,43 @@ describe('lanChannel - key exchange packets carry no plaintext secrets', () => {
     expect(JSON.stringify(pkt)).not.toContain(joinCode);
   });
 
+  it('accepts join_request carrying valid P2P routing hints', () => {
+    const pkt = {
+      type: 'join_request' as const,
+      senderId: 'bob',
+      displayName: 'Bob',
+      publicKeyJwk: TEST_PUBLIC_KEY,
+      requestId: 'req-1',
+      timestampMs: 1000,
+      proofHex: VALID_PROOF,
+      endpointId: 'a'.repeat(64),
+      relayUrl: 'https://relay.example.com',
+      directAddrs: ['203.0.113.10:41739', '[2001:db8::2]:41739'],
+    };
+    expect(validateLanWirePacket(pkt)).toBe(true);
+  });
+
+  it('rejects join_request with malformed P2P routing hints', () => {
+    const base = {
+      type: 'join_request' as const,
+      senderId: 'bob',
+      displayName: 'Bob',
+      publicKeyJwk: TEST_PUBLIC_KEY,
+      requestId: 'req-1',
+      timestampMs: 1000,
+      proofHex: VALID_PROOF,
+    };
+    expect(validateLanWirePacket({ ...base, endpointId: 'not-hex' })).toBe(false);
+    expect(validateLanWirePacket({ ...base, relayUrl: 'http://relay.example.com' })).toBe(false);
+    expect(validateLanWirePacket({ ...base, directAddrs: ['x'.repeat(129)] })).toBe(false);
+    expect(
+      validateLanWirePacket({
+        ...base,
+        directAddrs: Array.from({ length: 9 }, (_, i) => `203.0.113.${i}:41739`),
+      }),
+    ).toBe(false);
+  });
+
   it('rejects legacy join_request that carries a plaintext join code', () => {
     const legacy = {
       type: 'join_request',
@@ -762,39 +799,60 @@ describe('lanChannel - Bug 2 BrowserLanMesh transport accuracy', () => {
       expect(afterClose.transports).toEqual({ broadcastChannel: false });
     }
   });
-});
 
-describe('lanChannel - hello directAddrs propagation', () => {
-  it('accepts valid directAddrs on hello while rejecting oversized or control-char lists', () => {
+  it('validates hello directAddrs bounds and propagates directAddrs through sendP2p', async () => {
     const baseHello = {
       type: 'hello' as const,
-      senderId: 'alice-1',
+      senderId: 'author1',
       displayName: 'Alice',
-      roomIds: ['room-1'],
+      roomIds: ['room1'],
       publicKeyJwk: TEST_PUBLIC_KEY,
       endpointId: 'a'.repeat(64),
       relayUrl: 'https://relay.devchat.example',
     };
-
     expect(
       validateLanWirePacket({
         ...baseHello,
-        directAddrs: ['198.51.100.4:41739', '[2001:db8::5]:41739'],
+        directAddrs: ['203.0.113.10:41739', '192.168.1.42:41739'],
       }),
     ).toBe(true);
-
     expect(
       validateLanWirePacket({
         ...baseHello,
-        directAddrs: Array.from({ length: 9 }, () => '198.51.100.4:41739'),
+        directAddrs: Array.from({ length: 9 }, (_, i) => `192.168.1.${i + 1}:41739`),
       }),
     ).toBe(false);
-
     expect(
       validateLanWirePacket({
         ...baseHello,
-        directAddrs: ['198.51.100.4:41739\n'],
+        directAddrs: ['192.168.1.42:41739\nbad'],
       }),
     ).toBe(false);
+
+    vi.spyOn(tauriBridge, 'isTauriRuntime').mockReturnValue(true);
+    vi.spyOn(tauriBridge, 'subscribeNativeLanPackets').mockResolvedValue(null);
+    const sendNativeSpy = vi
+      .spyOn(tauriBridge, 'sendNativeP2pPacket')
+      .mockResolvedValue({ ok: true, pathKind: 'direct_ipv4' });
+
+    const mesh = new BrowserLanMesh(() => {});
+    const res = await mesh.sendP2p({
+      authorId: 'peer1',
+      endpointId: 'b'.repeat(64),
+      directAddrs: ['203.0.113.15:41739', '192.168.1.55:41739'],
+      relayUrl: 'https://relay.devchat.example',
+      lane: 'control',
+      packet: validPacket,
+    });
+    mesh.close();
+
+    expect(res.ok).toBe(true);
+    expect(sendNativeSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        endpointId: 'b'.repeat(64),
+        directAddrs: ['203.0.113.15:41739', '192.168.1.55:41739'],
+        relayUrl: 'https://relay.devchat.example',
+      }),
+    );
   });
 });

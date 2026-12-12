@@ -174,7 +174,10 @@ pub fn set_lan_multicast_lock(acquire: bool) -> Result<bool, String> {
                 cls,
                 "setLanMulticastLock",
                 "(Landroid/content/Context;Z)Z",
-                &[JValue::Object(ctx), JValue::Bool(if acquire { 1 } else { 0 })],
+                &[
+                    JValue::Object(ctx),
+                    JValue::Bool(if acquire { 1 } else { 0 }),
+                ],
             )
             .and_then(|v| v.z())
             .map_err(|e| format!("setLanMulticastLock failed: {e}"))?;
@@ -418,7 +421,10 @@ pub extern "system" fn Java_com_devchat_android_DevChatAndroidBridge_nativeOnTra
         "active" | "stopped" | "blocked" | "timed_out" => raw_state,
         _ => return,
     };
-    let detail_str = env.get_string(&detail).map(String::from).unwrap_or_default();
+    let detail_str = env
+        .get_string(&detail)
+        .map(String::from)
+        .unwrap_or_default();
     if let Some(app) = ANDROID_APP_HANDLE.get() {
         let _ = app.emit(
             "devchat://transfer-service-status",
@@ -463,7 +469,9 @@ pub extern "system" fn Java_com_devchat_android_DevChatAndroidBridge_nativeOnQrS
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_devchat_android_DevChatAndroidBridge_nativeTakeSafPayload<'local>(
+pub extern "system" fn Java_com_devchat_android_DevChatAndroidBridge_nativeTakeSafPayload<
+    'local,
+>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
     request_id: JString<'local>,

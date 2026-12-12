@@ -54,7 +54,7 @@ export function FirstRunScreen({ initialName = '', onComplete, onCancel }: First
           <div className="space-y-1">
             <h1 className="text-[18px] font-semibold m-0">Welcome to DevChat</h1>
             <p className="text-xs m-0 leading-relaxed" style={{ color: 'var(--muted)' }}>
-              Your identity is an ECDSA P-256 cryptographic keypair stored locally on this device. There is no central server, no account signup, and no cloud sync.
+              Your identity is an ECDSA P-256 cryptographic keypair stored locally on this PC. There is no central server, no account signup, and no cloud sync.
             </p>
           </div>
         </div>
@@ -88,10 +88,10 @@ export function FirstRunScreen({ initialName = '', onComplete, onCancel }: First
           >
             <h2 className="text-xs font-semibold m-0 inline-flex items-center gap-1.5">
               <Wifi className="w-3.5 h-3.5" style={{ color: 'var(--accent-text)' }} />
-              <span>Local Network &amp; LAN discovery</span>
+              <span>Windows Firewall &amp; LAN discovery</span>
             </h2>
             <p className="text-xs m-0 leading-relaxed" style={{ color: 'var(--muted)' }}>
-              If your firewall or system prompts for network permission, allow DevChat access on UDP port <code className="font-mono">41739</code> so peers on your network can discover and sync with you.
+              When Windows prompts for network permission, allow DevChat access on UDP port <code className="font-mono">41739</code> so peers on your subnet can discover and sync with you.
             </p>
             <div className="flex flex-wrap items-center gap-3 pt-0.5">
               <button

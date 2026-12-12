@@ -80,13 +80,13 @@ mod tests {
         // Invalid vectors shared verbatim with TypeScript
         let invalid_vectors = [
             "",
-            "7K2P-9QXM-4TD",       // too short (11)
-            "7K2P-9QXM-4TDAA",     // too long (13)
-            "0BCD-EFGH-JKLM",      // '0' excluded
-            "1BCD-EFGH-JKLM",      // '1' excluded
-            "IBCD-EFGH-JKLM",      // 'I' excluded
-            "OBCD-EFGH-JKLM",      // 'O' excluded
-            "7K2P-9QXM-4TD!",      // symbol
+            "7K2P-9QXM-4TD",   // too short (11)
+            "7K2P-9QXM-4TDAA", // too long (13)
+            "0BCD-EFGH-JKLM",  // '0' excluded
+            "1BCD-EFGH-JKLM",  // '1' excluded
+            "IBCD-EFGH-JKLM",  // 'I' excluded
+            "OBCD-EFGH-JKLM",  // 'O' excluded
+            "7K2P-9QXM-4TD!",  // symbol
         ];
         for input in invalid_vectors {
             assert!(!is_valid_join_code(input), "expected invalid: {input}");

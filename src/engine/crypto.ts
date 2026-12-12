@@ -600,6 +600,78 @@ export async function sha256Hex(buffer: ArrayBuffer): Promise<string> {
   return bytesToHex(new Uint8Array(digest));
 }
 
+/**
+ * Creates a canonical string representation of a PeerRelayEnvelope for signing.
+ * Excludes the signatureHex field itself.
+ */
+export function canonicalPeerRelayEnvelopePayload(envelope: {
+  version: number;
+  roomId: string;
+  senderId: string;
+  targetId: string;
+  relayPeerId: string;
+  hopCount: number;
+  frameId: string;
+  opaquePayloadJson: string;
+  epoch: number;
+}): string {
+  return `devchat:peer-relay:v${envelope.version}:${envelope.roomId}:${envelope.senderId}:${envelope.targetId}:${envelope.relayPeerId}:${envelope.hopCount}:${envelope.frameId}:${envelope.opaquePayloadJson}:${envelope.epoch}`;
+}
+
+/**
+ * Signs a PeerRelayEnvelope payload using the sender's identity key.
+ * Returns the signature as a hex string.
+ */
+export async function signPeerRelayEnvelope(
+  privateKeyJwk: JsonWebKey,
+  envelope: {
+    version: number;
+    roomId: string;
+    senderId: string;
+    targetId: string;
+    relayPeerId: string;
+    hopCount: number;
+    frameId: string;
+    opaquePayloadJson: string;
+    epoch: number;
+  }
+): Promise<string> {
+  const payload = canonicalPeerRelayEnvelopePayload(envelope);
+  return signPayload(privateKeyJwk, payload);
+}
+
+/**
+ * Verifies a PeerRelayEnvelope signature.
+ */
+export async function verifyPeerRelayEnvelope(
+  publicKeyJwk: JsonWebKey,
+  envelope: {
+    version: number;
+    roomId: string;
+    senderId: string;
+    targetId: string;
+    relayPeerId: string;
+    hopCount: number;
+    frameId: string;
+    opaquePayloadJson: string;
+    epoch: number;
+    signatureHex: string;
+  }
+): Promise<boolean> {
+  const payload = canonicalPeerRelayEnvelopePayload({
+    version: envelope.version,
+    roomId: envelope.roomId,
+    senderId: envelope.senderId,
+    targetId: envelope.targetId,
+    relayPeerId: envelope.relayPeerId,
+    hopCount: envelope.hopCount,
+    frameId: envelope.frameId,
+    opaquePayloadJson: envelope.opaquePayloadJson,
+    epoch: envelope.epoch,
+  });
+  return verifyPayload(publicKeyJwk, payload, envelope.signatureHex);
+}
+
 /** Real AES-256-GCM room message decryption with AAD verification. */
 export async function decryptRoomPayload(
   roomKeyBase64: string,

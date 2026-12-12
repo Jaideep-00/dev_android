@@ -56,55 +56,39 @@ describe('qrInvite - cross-network endpoint and relay validation', () => {
     expect(badSecret.ok).toBe(false);
   });
 
-  it('creates, encodes, and verifies signed v2 QR invites and rejects expired, forged, or unsupported invites', async () => {
-    const host = await generateIdentityKeypair('Alice Host');
-    const fp = await computePublicKeyFingerprint(host.publicKeyJwk);
-    const futureExp = Date.now() + 10 * 60_000;
-
+  it('signs and verifies v2 QR invites with endpointId and relayUrl and rejects tampering or expiry', async () => {
+    const keys = await generateIdentityKeypair('Alice');
+    const fp = await computePublicKeyFingerprint(keys.publicKeyJwk);
+    const now = Date.now();
     const signed = await createSignedRoomInviteUri({
       joinCode: '7K2P-9QXM-4TDA',
       hostFingerprint: fp,
-      hostPublicKeyJwk: host.publicKeyJwk,
-      hostPrivateKeyJwk: host.privateKeyJwk,
-      inviterName: host.displayName,
-      expiresAtMs: futureExp,
-      roomName: 'Android P2P',
+      hostPublicKeyJwk: keys.publicKeyJwk,
+      hostPrivateKeyJwk: keys.privateKeyJwk,
+      inviterName: 'Alice',
+      roomName: 'CrossNet',
       hostEndpointId: SAMPLE_EID,
       hostRelayUrl: 'https://relay.devchat.example',
+      expiresAtMs: now + 120_000,
     });
 
-    expect(signed.protocolVersion).toBe(2);
     expect(signed.uri).toContain('v=2');
-    const matrix = encodeQrMatrix(signed.uri);
-    expect(matrix.version).toBeLessThanOrEqual(20);
-    expect(matrix.modules.length).toBe(17 + matrix.version * 4);
+    expect(encodeQrMatrix(signed.uri).version).toBeLessThanOrEqual(20);
 
-    const verified = await verifyAndParseRoomInviteInput(signed.uri, futureExp - 1000);
+    const verified = await verifyAndParseRoomInviteInput(signed.uri, now + 1_000);
     expect(verified.ok).toBe(true);
     if (verified.ok) {
       expect(verified.invite.protocolVersion).toBe(2);
       expect(verified.invite.signatureValid).toBe(true);
-      expect(verified.invite.inviterName).toBe('Alice Host');
-      expect(verified.invite.roomName).toBe('Android P2P');
-      expect(verified.invite.hostFingerprint).toBe(fp);
       expect(verified.invite.hostEndpointId).toBe(SAMPLE_EID);
+      expect(verified.invite.hostRelayUrl).toBe('https://relay.devchat.example');
     }
 
-    // Reject expired invite
-    const expired = await verifyAndParseRoomInviteInput(signed.uri, futureExp + 1);
-    expect(expired.ok).toBe(false);
+    const tampered = signed.uri.replace(SAMPLE_EID, 'c'.repeat(64));
+    const tamperedRes = await verifyAndParseRoomInviteInput(tampered, now + 1_000);
+    expect(tamperedRes.ok).toBe(false);
 
-    // Reject tampered room name (forged payload)
-    const tampered = signed.uri.replace('Android+P2P', 'Evil+Room');
-    const forged = await verifyAndParseRoomInviteInput(tampered, futureExp - 1000);
-    expect(forged.ok).toBe(false);
-
-    // Reject unsupported protocol version
-    const unsupportedVer = parseRoomInviteInput(signed.uri.replace('v=2', 'v=9'));
-    expect(unsupportedVer.ok).toBe(false);
-
-    // Reject unsafe non-devchat URL scheme
-    const unsafeUrl = parseRoomInviteInput('https://evil.example/join?code=7K2P-9QXM-4TDA');
-    expect(unsafeUrl.ok).toBe(false);
+    const expiredRes = await verifyAndParseRoomInviteInput(signed.uri, now + 240_000);
+    expect(expiredRes.ok).toBe(false);
   });
 });

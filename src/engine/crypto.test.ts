@@ -15,7 +15,9 @@ import {
   normalizePublicKeyFingerprint,
   parsePublicKeyFingerprint,
   signPayload,
+  signPeerRelayEnvelope,
   verifyPayload,
+  verifyPeerRelayEnvelope,
 } from './crypto';
 
 describe('crypto - AES-GCM encryption/decryption', () => {
@@ -286,5 +288,49 @@ describe('crypto - Phase 8.1 versioned identity backup and public-key fingerprin
     await expect(importEncryptedIdentityBackup(forgedBackup, passphrase)).rejects.toThrow(
       /authorId does not match/i,
     );
+  });
+});
+
+describe('crypto - peer relay envelope signatures', () => {
+  const envelopeBase = {
+    version: 1,
+    roomId: 'room-1',
+    senderId: 'sender-1',
+    targetId: 'target-1',
+    relayPeerId: 'relay-1',
+    hopCount: 1,
+    frameId: 'frame-1',
+    opaquePayloadJson: '{"type":"data","ciphertextHex":"deadbeef"}',
+    epoch: 3,
+  };
+
+  it('roundtrips a valid signature', async () => {
+    const identity = await generateIdentityKeypair('alice');
+    const signatureHex = await signPeerRelayEnvelope(identity.privateKeyJwk, envelopeBase);
+    expect(signatureHex).toMatch(/^[0-9a-f]{128}$/);
+    await expect(
+      verifyPeerRelayEnvelope(identity.publicKeyJwk, { ...envelopeBase, signatureHex }),
+    ).resolves.toBe(true);
+  });
+
+  it('rejects a tampered payload', async () => {
+    const identity = await generateIdentityKeypair('alice');
+    const signatureHex = await signPeerRelayEnvelope(identity.privateKeyJwk, envelopeBase);
+    await expect(
+      verifyPeerRelayEnvelope(identity.publicKeyJwk, {
+        ...envelopeBase,
+        opaquePayloadJson: '{"type":"data","ciphertextHex":"cafebabe"}',
+        signatureHex,
+      }),
+    ).resolves.toBe(false);
+  });
+
+  it('rejects a signature from a different identity', async () => {
+    const alice = await generateIdentityKeypair('alice');
+    const mallory = await generateIdentityKeypair('mallory');
+    const signatureHex = await signPeerRelayEnvelope(mallory.privateKeyJwk, envelopeBase);
+    await expect(
+      verifyPeerRelayEnvelope(alice.publicKeyJwk, { ...envelopeBase, signatureHex }),
+    ).resolves.toBe(false);
   });
 });

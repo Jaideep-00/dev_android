@@ -13,15 +13,29 @@ import {
   verifyEcP256PublicJwkImport,
 } from './keyExchange';
 import {
+  JOIN_CHALLENGE_TTL_MS,
   JOIN_REQUEST_MAX_SKEW_MS,
+  MAX_JOIN_CHALLENGES_PER_REQUEST,
   canonicalJoinAcceptPayload,
   matchJoinRequest,
+  verifyJoinAuthPacketSignature,
   type JoinAcceptPacket,
+  type JoinAuthPacket,
+  type JoinChallengePacket,
   type JoinRequestMatch,
   type JoinRequestPacket,
 } from './keyExchangePackets';
+import { verifySpake2HostConfirm, verifySpake2JoinerAuth, type Spake2Context } from './spake2';
 import { AuthenticatedReplayCache, extractSourceIp } from './packetSecurity';
-import type { AuthorId, Epoch, LocalIdentity, RoomData, RoomId } from './types';
+import { getActiveMemberCount } from './sync';
+import {
+  MAX_MEMBERS_PER_ROOM,
+  type AuthorId,
+  type Epoch,
+  type LocalIdentity,
+  type RoomData,
+  type RoomId,
+} from './types';
 
 /**
  * Host-side and client-side rate-limit tuning constants.
@@ -244,6 +258,20 @@ export class JoinAttemptRateLimiter {
 export interface PendingJoinExpectation {
   canonicalCode: string;
   expectedHostFingerprint: string | null;
+  /**
+   * v2 SPAKE2 join state. When present, the accept MUST carry a valid host
+   * confirmation MAC and the legacy code proof is no longer trusted alone.
+   * The SPAKE2 context is rebuilt from the packet (host/joiner ids) at verify
+   * time, so only the challenge-derived values are stored here.
+   */
+  pake?: {
+    roomId: RoomId;
+    epoch: Epoch;
+    hostNonceHex: string;
+    joinerShareHex: string;
+    hostShareHex: string;
+    joinerSharedPointHex: string;
+  };
 }
 
 export type JoinAcceptAuthResult =
@@ -261,6 +289,7 @@ export type JoinAcceptAuthResult =
         | 'invalid_structure'
         | 'wrong_host_fingerprint'
         | 'invalid_code_proof'
+        | 'invalid_host_confirm'
         | 'invalid_signature'
         | 'unwrap_failed'
         | 'replay';
@@ -358,6 +387,34 @@ export async function authenticateIncomingJoinAccept(params: {
     return { ok: false, reason: 'invalid_signature' };
   }
 
+  // v2 joins: the host must prove possession of the SPAKE2 transcript (fresh
+  // nonce + both shares) before any room key material is unwrapped. Without
+  // this check a host that merely knows the join code could skip the
+  // interactive round entirely.
+  if (pending.pake) {
+    if (pending.pake.roomId !== packet.roomMeta.roomId || pending.pake.epoch !== packet.keyEpoch) {
+      return { ok: false, reason: 'invalid_structure' };
+    }
+    const spakeCtx: Spake2Context = {
+      roomId: packet.roomMeta.roomId,
+      epoch: packet.keyEpoch,
+      hostId: packet.senderId,
+      joinerId: identity.authorId,
+    };
+    const hostConfirmOk = verifySpake2HostConfirm(
+      spakeCtx,
+      pending.canonicalCode,
+      pending.pake.hostNonceHex,
+      pending.pake.joinerShareHex,
+      pending.pake.hostShareHex,
+      pending.pake.joinerSharedPointHex,
+      packet.keyConfirmBHex ?? '',
+    );
+    if (!hostConfirmOk) {
+      return { ok: false, reason: 'invalid_host_confirm' };
+    }
+  }
+
   // Verify the wrapped room key decrypts for our private key + exact room/epoch/sender context
   // before trusting or displaying the accept response.
   const context = keyExchangeContext(
@@ -394,7 +451,9 @@ export async function authenticateIncomingJoinAccept(params: {
 export type HostJoinRequestVerdict =
   | { status: 'ok'; room: RoomData; requesterId: AuthorId; fingerprint: string }
   | { status: 'closed' | 'full' | 'removed'; room: RoomData; requesterId: AuthorId }
-  | { status: 'no-match' | 'rate_limited' | 'invalid_identity' | 'replay' };
+  | { status: 'no-match' | 'rate_limited' | 'invalid_identity' | 'replay' }
+  /** v2 request without a legacy proof: continue with the SPAKE2 challenge round. */
+  | { status: 'pake'; requesterId: AuthorId };
 
 /**
  * Host-side authenticated `join_request` processing:
@@ -450,6 +509,13 @@ export async function processIncomingJoinRequest(params: {
     return { status: 'rate_limited' };
   }
 
+  // v2 requests carry no HMAC proof: they are handled by the SPAKE2 challenge
+  // round (processIncomingJoinRequestV2). Reaching the v1 proof path without a
+  // proof means the sender advertised v2-only, so there is nothing to verify.
+  if (packet.proofHex === undefined) {
+    return { status: 'pake', requesterId };
+  }
+
   const match: JoinRequestMatch = await matchJoinRequest({
     rooms,
     hostId,
@@ -481,4 +547,238 @@ export async function processIncomingJoinRequest(params: {
   const fingerprint = await computePublicKeyFingerprint(packet.publicKeyJwk);
   rateLimiter.recordSuccess(requesterId);
   return { status: 'ok', room: match.room, requesterId, fingerprint };
+}
+
+export type HostJoinRequestV2Verdict =
+  | {
+      status: 'ok';
+      /** Owned rooms with an open invite the joiner may be challenged for. */
+      rooms: RoomData[];
+      requesterId: AuthorId;
+      fingerprint: string;
+    }
+  | { status: 'rate_limited' | 'invalid_identity' };
+
+/**
+ * Host-side validation for a v2 `join_request` (no HMAC proof on the wire).
+ *
+ * Runs the same identity and rate-limit discipline as the v1 path, then returns
+ * the owned rooms with an open invite so the caller can fan out one
+ * `join_challenge` per room (the SPAKE2 round itself proves which code/room the
+ * joiner knows — room matching must not leak an offline oracle either).
+ */
+export async function processIncomingJoinRequestV2(params: {
+  rooms: Record<RoomId, RoomData>;
+  hostId: AuthorId;
+  packet: JoinRequestPacket;
+  sourceAddr?: string;
+  rateLimiter: JoinAttemptRateLimiter;
+  nowMs?: number;
+  sourceSlotReserved?: boolean;
+}): Promise<HostJoinRequestV2Verdict> {
+  const { rooms, hostId, packet, sourceAddr, rateLimiter } = params;
+  const now = params.nowMs ?? Date.now();
+
+  if (!params.sourceSlotReserved) {
+    const slot = rateLimiter.reserveSourceSlot(sourceAddr, now);
+    if (!slot.allowed) {
+      return { status: 'rate_limited' };
+    }
+  }
+
+  if (
+    !Number.isSafeInteger(packet.timestampMs) ||
+    Math.abs(now - packet.timestampMs) > JOIN_REQUEST_MAX_SKEW_MS
+  ) {
+    return { status: 'invalid_identity' };
+  }
+
+  if (
+    !isValidEcP256PublicJwk(packet.publicKeyJwk) ||
+    !(await verifyEcP256PublicJwkImport(packet.publicKeyJwk))
+  ) {
+    return { status: 'invalid_identity' };
+  }
+
+  const requesterId = await deriveAuthorId(packet.publicKeyJwk);
+  if (requesterId !== packet.senderId) {
+    rateLimiter.recordFailure(sourceAddr, null, now);
+    return { status: 'invalid_identity' };
+  }
+
+  const peerLimit = rateLimiter.checkVerifiedPeerLimit(requesterId, now);
+  if (!peerLimit.allowed) {
+    return { status: 'rate_limited' };
+  }
+
+  const candidates: RoomData[] = [];
+  for (const room of Object.values(rooms)) {
+    if (candidates.length >= MAX_JOIN_CHALLENGES_PER_REQUEST) break;
+    if (room.ownerId !== hostId) continue;
+    const inviteOpen =
+      room.inviteActive &&
+      (room.inviteExpiresAtMs === null || room.inviteExpiresAtMs > now);
+    if (!inviteOpen) continue;
+    const existing = room.members[requesterId];
+    if (existing?.status === 'removed') continue;
+    if (existing?.status !== 'active' && getActiveMemberCount(room) >= MAX_MEMBERS_PER_ROOM) {
+      continue;
+    }
+    candidates.push(room);
+  }
+
+  const fingerprint = await computePublicKeyFingerprint(packet.publicKeyJwk);
+  return { status: 'ok', rooms: candidates, requesterId, fingerprint };
+}
+
+/** Host-side in-memory record of an issued `join_challenge`. Never persisted. */
+export interface PendingHostChallenge {
+  requestId: string;
+  roomId: RoomId;
+  epoch: Epoch;
+  joinerId: AuthorId;
+  /** The original `join_request`, replayed into the existing approval flow. */
+  request: JoinRequestPacket;
+  hostNonceHex: string;
+  /** SPAKE2 responder secret scalar. In-memory only; required for `join_auth`. */
+  hostSecretScalarHex: string;
+  hostShareHex: string;
+  joinerFingerprint: string;
+  receivedAtMs: number;
+  expiresAtMs: number;
+}
+
+/** Fields `processIncomingJoinAuth` reads from a pending challenge record. */
+export type PendingHostChallengeLookup = Pick<
+  PendingHostChallenge,
+  | 'roomId'
+  | 'epoch'
+  | 'joinerId'
+  | 'hostNonceHex'
+  | 'hostSecretScalarHex'
+  | 'hostShareHex'
+  | 'expiresAtMs'
+>;
+
+export type HostJoinAuthVerdict =
+  | { status: 'ok'; room: RoomData; requesterId: AuthorId; keyConfirmBHex: string }
+  | {
+      status: 'no-match' | 'rate_limited' | 'invalid_identity' | 'replay' | 'stale';
+    };
+
+/**
+ * Host-side, step 3: authenticates a `join_auth` against the pending
+ * `join_challenge`, verifies the SPAKE2 confirmation with the room's join
+ * code, re-checks room admission state, and commits bounded replay protection.
+ */
+export async function processIncomingJoinAuth(params: {
+  packet: JoinAuthPacket;
+  rooms: Record<RoomId, RoomData>;
+  hostId: AuthorId;
+  sourceAddr?: string;
+  rateLimiter: JoinAttemptRateLimiter;
+  replayCache: AuthenticatedReplayCache;
+  pendingChallenges: ReadonlyMap<string, PendingHostChallengeLookup>;
+  nowMs?: number;
+}): Promise<HostJoinAuthVerdict> {
+  const { packet, rooms, hostId, sourceAddr, rateLimiter, replayCache, pendingChallenges } = params;
+  const now = params.nowMs ?? Date.now();
+
+  const slot = rateLimiter.reserveSourceSlot(sourceAddr, now);
+  if (!slot.allowed) {
+    return { status: 'rate_limited' };
+  }
+
+  if (
+    !isValidEcP256PublicJwk(packet.senderPublicKeyJwk) ||
+    !(await verifyEcP256PublicJwkImport(packet.senderPublicKeyJwk))
+  ) {
+    return { status: 'invalid_identity' };
+  }
+  const requesterId = await deriveAuthorId(packet.senderPublicKeyJwk);
+  if (requesterId !== packet.senderId) {
+    rateLimiter.recordFailure(sourceAddr, null, now);
+    return { status: 'invalid_identity' };
+  }
+
+  const peerLimit = rateLimiter.checkVerifiedPeerLimit(requesterId, now);
+  if (!peerLimit.allowed) {
+    return { status: 'rate_limited' };
+  }
+
+  const challengeKey = `${packet.senderId}:${packet.requestId}`;
+  const challenge = pendingChallenges.get(challengeKey);
+  if (
+    !challenge ||
+    challenge.joinerId !== packet.senderId ||
+    challenge.roomId !== packet.roomId ||
+    challenge.epoch !== packet.epoch ||
+    challenge.expiresAtMs <= now
+  ) {
+    return { status: 'no-match' };
+  }
+
+  const room = rooms[challenge.roomId];
+  if (!room || room.ownerId !== hostId || room.currentEpoch !== packet.epoch) {
+    return { status: 'no-match' };
+  }
+
+  const signatureOk = await verifyJoinAuthPacketSignature({
+    packet,
+    expectedHostId: hostId,
+    nowMs: now,
+  });
+  if (!signatureOk) {
+    rateLimiter.recordFailure(sourceAddr, requesterId, now);
+    return { status: 'invalid_identity' };
+  }
+
+  // Invite and capacity can change between challenge and auth; re-check here so
+  // the confirmation MAC is never treated as an approval bypass.
+  const inviteOpen =
+    room.inviteActive && (room.inviteExpiresAtMs === null || room.inviteExpiresAtMs > now);
+  const existing = room.members[requesterId];
+  if (existing?.status === 'removed') {
+    return { status: 'no-match' };
+  }
+  if (!inviteOpen) {
+    return { status: 'no-match' };
+  }
+  if (existing?.status !== 'active' && getActiveMemberCount(room) >= MAX_MEMBERS_PER_ROOM) {
+    return { status: 'no-match' };
+  }
+
+  const spakeCtx: Spake2Context = {
+    roomId: challenge.roomId,
+    epoch: challenge.epoch,
+    hostId,
+    joinerId: requesterId,
+  };
+  const verified = verifySpake2JoinerAuth(
+    spakeCtx,
+    room.joinCode,
+    challenge.hostNonceHex,
+    challenge.hostSecretScalarHex,
+    challenge.hostShareHex,
+    packet.pakeShareAHex,
+    packet.keyConfirmAHex,
+  );
+  if (!verified.ok || !verified.keyConfirmHex) {
+    rateLimiter.recordFailure(sourceAddr, requesterId, now);
+    return { status: 'no-match' };
+  }
+
+  // Only after SPAKE2 confirmation succeeds do we commit replay protection.
+  const replayKey = `jauth:${challenge.roomId}:${challenge.epoch}:${requesterId}:${packet.requestId}`;
+  if (!replayCache.commit(replayKey, JOIN_REPLAY_TTL_MS, now)) {
+    return { status: 'replay' };
+  }
+
+  rateLimiter.recordSuccess(requesterId);
+  return {
+    status: 'ok',
+    room,
+    requesterId,
+    keyConfirmBHex: verified.keyConfirmHex,
+  };
 }

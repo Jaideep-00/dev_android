@@ -294,10 +294,7 @@ pub fn restore_encrypted_backup(
     derived.zeroize();
 
     cipher
-        .decrypt(
-            XNonce::from_slice(&nonce_bytes),
-            Payload { msg: &ct, aad },
-        )
+        .decrypt(XNonce::from_slice(&nonce_bytes), Payload { msg: &ct, aad })
         .map_err(|_| CryptoError::DecryptionFailed)
 }
 
@@ -318,11 +315,7 @@ pub fn ed25519_public_key_from_seed(secret_key: &[u8; 32]) -> [u8; 32] {
         .to_bytes()
 }
 
-pub fn verify_ed25519_bytes(
-    public_key: &[u8; 32],
-    message: &[u8],
-    signature: &[u8; 64],
-) -> bool {
+pub fn verify_ed25519_bytes(public_key: &[u8; 32], message: &[u8], signature: &[u8; 64]) -> bool {
     let Ok(verifying) = VerifyingKey::from_bytes(public_key) else {
         return false;
     };
@@ -386,7 +379,8 @@ mod tests {
         ));
 
         let mut tampered_ct = env.clone();
-        tampered_ct.ciphertext_base64 = base64::engine::general_purpose::STANDARD.encode(vec![0u8; 32]);
+        tampered_ct.ciphertext_base64 =
+            base64::engine::general_purpose::STANDARD.encode(vec![0u8; 32]);
         assert!(matches!(
             restore_encrypted_backup(&tampered_ct, "hunter2-strong"),
             Err(CryptoError::DecryptionFailed)

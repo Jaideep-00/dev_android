@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  ACK_TIMEOUT_MS,
   BASE_RETRY_DELAY_MS,
   MAX_AUTO_RETRY_ATTEMPTS,
   MAX_RETRY_DELAY_MS,
@@ -564,5 +565,114 @@ describe('Phase 9.4 – Restart reconciliation and storage error resilience', ()
     expect(healedRoom.messages[failedMsg.id].deliveryStatus).toBe('failed');
     expect(healedRoom.messages[deliveredMsg.id].deliveryStatus).toBe('delivered');
     expect(healedRoom.messages[deliveredMsg.id].ackedBy).toEqual([bob.authorId]);
+  });
+});
+
+describe('Phase 9.3 – unacknowledged socket writes stay durably queued', () => {
+  it('retries a sent message only after the ACK window, and never retries an acknowledged one', async () => {
+    const alice = await generateIdentityKeypair('Alice');
+    const bob = await generateIdentityKeypair('Bob');
+    const room0 = makeRoom(alice, [alice, bob], generateRoomKeyBase64());
+    const sentMsg = await createSignedRoomMessage(room0, alice, 1, 'Socket write only', 'sent');
+    const attemptedAt = 1_700_000_000_000;
+    sentMsg.lastAttemptAtMs = attemptedAt;
+    const room: RoomData = {
+      ...room0,
+      logs: { [alice.authorId]: { highestContiguous: 1, outOfOrder: [] } },
+      localNextSeq: 2,
+      messages: { [sentMsg.id]: sentMsg },
+    };
+
+    expect(
+      getMessagesDueForRetry(room, alice.authorId, attemptedAt + ACK_TIMEOUT_MS - 1),
+    ).toEqual([]);
+    expect(
+      getMessagesDueForRetry(room, alice.authorId, attemptedAt + ACK_TIMEOUT_MS).map((m) => m.id),
+    ).toEqual([sentMsg.id]);
+
+    // A message with a verified ACK is delivered, not retried.
+    const ackedRoom: RoomData = {
+      ...room,
+      messages: {
+        [sentMsg.id]: {
+          ...sentMsg,
+          deliveryStatus: 'delivered',
+          ackedBy: [bob.authorId],
+          deliveredTo: 1,
+        },
+      },
+    };
+    expect(getMessagesDueForRetry(ackedRoom, alice.authorId, attemptedAt + 10 * ACK_TIMEOUT_MS)).toEqual(
+      [],
+    );
+  });
+
+  it('re-queues unacknowledged sent messages after a restart', async () => {
+    const alice = await generateIdentityKeypair('Alice');
+    const bob = await generateIdentityKeypair('Bob');
+    const room0 = makeRoom(alice, [alice, bob], generateRoomKeyBase64());
+    const sentMsg = await createSignedRoomMessage(room0, alice, 1, 'Interrupted ACK wait', 'sent');
+    sentMsg.lastAttemptAtMs = 1_700_000_000_000;
+    const workspace = {
+      identity: alice,
+      rooms: {
+        [room0.roomId]: {
+          ...room0,
+          logs: { [alice.authorId]: { highestContiguous: 1, outOfOrder: [] } },
+          localNextSeq: 2,
+          messages: { [sentMsg.id]: sentMsg },
+        },
+      },
+    };
+
+    const restartAt = 1_700_000_100_000;
+    const summary = reconcileWorkspaceOnRestart(workspace, alice.authorId, restartAt);
+    const healed = summary.workspace.rooms[room0.roomId].messages[sentMsg.id];
+    expect(healed.deliveryStatus).toBe('pending');
+    expect(healed.nextRetryAtMs).toBe(restartAt);
+    expect(summary.recoveredPendingCount).toBe(1);
+    expect(
+      getMessagesDueForRetry(summary.workspace.rooms[room0.roomId], alice.authorId, restartAt).map(
+        (m) => m.id,
+      ),
+    ).toEqual([sentMsg.id]);
+  });
+
+  it('counts a failed retry of an unacknowledged send exactly once', async () => {
+    const alice = await generateIdentityKeypair('Alice');
+    const bob = await generateIdentityKeypair('Bob');
+    const room0 = makeRoom(alice, [alice, bob], generateRoomKeyBase64());
+    const sentMsg = await createSignedRoomMessage(room0, alice, 1, 'Retried send', 'sent');
+    sentMsg.lastAttemptAtMs = 1_700_000_000_000;
+    sentMsg.retryCount = 1;
+    const room: RoomData = {
+      ...room0,
+      logs: { [alice.authorId]: { highestContiguous: 1, outOfOrder: [] } },
+      localNextSeq: 2,
+      messages: { [sentMsg.id]: sentMsg },
+    };
+
+    // attemptSendStoredMessage bumps the counter before transmitting.
+    const sending = markMessageDeliveryPending(room, sentMsg.id, {
+      status: 'sending',
+      bumpRetry: true,
+      nowMs: 1_700_000_050_000,
+    });
+    expect(sending.messages[sentMsg.id].retryCount).toBe(2);
+
+    const failed = applySendOutcomeToRoom(
+      sending,
+      sentMsg.id,
+      { ok: false, reason: 'transport_error', error: 'peer offline' },
+      alice.authorId,
+      false,
+      {
+        nowMs: 1_700_000_050_000,
+        allowAutoRetry: true,
+        attemptAlreadyCounted: true,
+      },
+    );
+    expect(failed.messages[sentMsg.id].retryCount).toBe(2);
+    expect(failed.messages[sentMsg.id].deliveryStatus).toBe('pending');
   });
 });

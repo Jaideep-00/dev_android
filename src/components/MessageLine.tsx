@@ -500,13 +500,13 @@ export function MessageLine({
   };
 
   const renderActionButtons = () => (
-    <div className="inline-flex items-center gap-1 opacity-100 md:opacity-0 md:group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
+    <div className="inline-flex items-center gap-1 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
       <button
         type="button"
         onClick={onTogglePinnedMessage}
         title={isPinnedMessage ? 'Unpin message' : 'Pin message'}
         aria-pressed={isPinnedMessage}
-        className="p-1.5 md:p-1 rounded-[5px] hover:bg-[var(--raised)] cursor-pointer"
+        className="p-1 rounded-[5px] hover:bg-[var(--raised)] cursor-pointer"
         style={{ color: isPinnedMessage ? 'var(--accent-text)' : 'var(--muted)' }}
       >
         <Pin className="w-3 h-3" />
@@ -543,6 +543,15 @@ export function MessageLine({
           <span className="inline-flex items-center gap-1 font-medium" style={{ color: 'var(--danger)' }}>
             <AlertTriangle className="w-3 h-3 shrink-0" />
             <span>Failed to send</span>
+            {msg.deliveryError && (
+              <span
+                className="font-normal"
+                style={{ color: 'var(--muted)' }}
+                title={msg.deliveryError}
+              >
+                · {msg.deliveryError.length > 60 ? `${msg.deliveryError.slice(0, 60)}…` : msg.deliveryError}
+              </span>
+            )}
           </span>
           {onRetryMessage && (
             <button

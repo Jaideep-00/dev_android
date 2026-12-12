@@ -57,7 +57,8 @@ pub fn record_sequence(state: &mut AuthorLogState, seq: Sequence) -> bool {
     if seq.saturating_sub(state.highest_contiguous) > MAX_SEQUENCE_GAP {
         return false;
     }
-    if seq != state.highest_contiguous + 1 && state.out_of_order.len() >= MAX_OUT_OF_ORDER_PER_AUTHOR
+    if seq != state.highest_contiguous + 1
+        && state.out_of_order.len() >= MAX_OUT_OF_ORDER_PER_AUTHOR
     {
         return false;
     }
@@ -82,8 +83,7 @@ pub fn compute_wants(
     }
 
     for (author_idx, (author_id, &remote_tip)) in remote_have.authors.iter().enumerate() {
-        if author_idx >= MAX_HAVE_AUTHORS || remaining == 0 || wants.len() >= MAX_SYNC_WANT_RANGES
-        {
+        if author_idx >= MAX_HAVE_AUTHORS || remaining == 0 || wants.len() >= MAX_SYNC_WANT_RANGES {
             break;
         }
         if remote_tip == 0 {

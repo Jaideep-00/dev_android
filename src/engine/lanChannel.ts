@@ -19,6 +19,11 @@ import {
 } from './types';
 import { isHexString, isValidEcdsaSignatureHex, isValidHmacProofHex } from './crypto';
 import { isValidEcP256PublicJwk, validateWrappedSecret, type WrappedSecret } from './keyExchange';
+import {
+  isValidSpake2ConfirmHex,
+  isValidSpake2HostNonce,
+  isValidSpake2ShareHex,
+} from './spake2';
 import type { TrafficLane, TransportPathKind } from './transport';
 import {
   broadcastNativeLanPacket,
@@ -301,10 +306,54 @@ export type LanWirePacket =
       /** Wall-clock time bound into the join-code proof to limit replay. */
       timestampMs: number;
       /**
-       * HMAC-SHA256 proof of knowledge of the room join code. The code itself
-       * is never transmitted in any LAN packet.
+       * Legacy v1 HMAC proof of knowledge of the room join code. v2 joiners
+       * use the SPAKE2 challenge round instead and omit this field, removing
+       * the offline brute-force oracle from the wire.
        */
-      proofHex: string;
+      proofHex?: string;
+      /** Join protocol versions the sender supports (subset of [1, 2]). */
+      protocolVersions?: number[];
+      /**
+       * Optional requester P2P routing hints so a host that received this
+       * request over LAN can still reply to a cross-network joiner.
+       */
+      endpointId?: string;
+      relayUrl?: string;
+      directAddrs?: string[];
+    }
+  | {
+      type: 'join_challenge';
+      senderId: AuthorId;
+      /** Host public key so the joiner can verify the challenge signature. */
+      senderPublicKeyJwk: JsonWebKey;
+      targetId: AuthorId;
+      requestId: string;
+      roomId: RoomId;
+      epoch: Epoch;
+      /** Fresh random host nonce bound into the SPAKE2 transcript. */
+      hostNonceHex: string;
+      /** Host SPAKE2 share (compressed P-256 point, hex). */
+      pakeShareBHex: string;
+      timestampMs: number;
+      /** Signature over the canonical challenge payload by the room owner. */
+      signatureHex: string;
+    }
+  | {
+      type: 'join_auth';
+      senderId: AuthorId;
+      /** Joiner public key (already known to the host from `join_request`). */
+      senderPublicKeyJwk: JsonWebKey;
+      targetId: AuthorId;
+      requestId: string;
+      roomId: RoomId;
+      epoch: Epoch;
+      /** Joiner SPAKE2 share (compressed P-256 point, hex). */
+      pakeShareAHex: string;
+      /** Confirmation MAC proving knowledge of the join code. */
+      keyConfirmAHex: string;
+      timestampMs: number;
+      /** Signature over the canonical auth payload by the joiner. */
+      signatureHex: string;
     }
   | {
       type: 'join_accept';
@@ -318,8 +367,14 @@ export type LanWirePacket =
       wrappedKey: WrappedSecret;
       /** Signature over the canonical accept payload by the room owner. */
       signatureHex: string;
-      /** HMAC proof of the join code, authenticating the host to the joiner. */
+      /** HMAC proof of the join code, authenticating the host to the joiner (v1). */
       codeProofHex: string;
+      /**
+       * v2 SPAKE2 host confirmation MAC, present when the join was negotiated
+       * over the challenge round. The joiner must verify it before unwrapping
+       * the room key.
+       */
+      keyConfirmBHex?: string;
     }
   | {
       type: 'join_reject';
@@ -496,6 +551,37 @@ export type LanWirePacket =
       submissionMsgId?: string;
       status?: 'submitted' | 'reviewed';
       epoch: Epoch;
+      signatureHex: string;
+    }
+  | {
+      type: 'peer_relay';
+      senderId: AuthorId;
+      targetId: AuthorId;
+      roomId: RoomId;
+      relayPeerId: AuthorId;
+      hopCount: number;
+      frameId: string;
+      /** Opaque serialized encrypted DevChat wire packet (`data`, `collab_event`, `have`, `want`, etc.). */
+      opaquePayloadJson: string;
+      epoch: Epoch;
+      signatureHex: string;
+    }
+  | {
+      type: 'relay_receipt';
+      /** The relay issuing this receipt. */
+      senderId: AuthorId;
+      /** The original sender, who receives the receipt. */
+      targetId: AuthorId;
+      roomId: RoomId;
+      frameId: string;
+      originalSenderId: AuthorId;
+      /** Final recipient the relayed frame was addressed to. */
+      frameTargetId: AuthorId;
+      /** What the relay observed. Never a delivery proof — only an ACK is. */
+      disposition: 'forwarded' | 'queued' | 'failed';
+      reason?: string;
+      timestampMs: number;
+      /** Relay's ECDSA signature over the canonical receipt payload. */
       signatureHex: string;
     };
 
@@ -921,6 +1007,33 @@ export class BrowserLanMesh {
   }
 }
 
+/** Validates optional P2P routing hints (`endpointId`, `relayUrl`, `directAddrs`). */
+function hasValidEndpointHintFields(pkt: {
+  endpointId?: unknown;
+  relayUrl?: unknown;
+  directAddrs?: unknown;
+}): boolean {
+  const endpointOk =
+    pkt.endpointId === undefined ||
+    (typeof pkt.endpointId === 'string' &&
+      validateSafeEndpointId(pkt.endpointId) !== undefined);
+  const relayOk =
+    pkt.relayUrl === undefined ||
+    (typeof pkt.relayUrl === 'string' && validateSafeRelayUrl(pkt.relayUrl) !== undefined);
+  const addrsOk =
+    pkt.directAddrs === undefined ||
+    (Array.isArray(pkt.directAddrs) &&
+      pkt.directAddrs.length <= 8 &&
+      pkt.directAddrs.every(
+        (a) =>
+          typeof a === 'string' &&
+          a.length >= 3 &&
+          a.length <= 128 &&
+          !/[\x00-\x1f\x7f]/.test(a),
+      ));
+  return endpointOk && relayOk && addrsOk;
+}
+
 /**
  * Validates a LAN wire packet structure and enforces size/range bounds to
  * prevent malformed, oversized, or resource-exhausting packets from being processed.
@@ -959,16 +1072,19 @@ export function validateLanWirePacket(
           (Number.isSafeInteger(pkt.bulkTcpPort) &&
             pkt.bulkTcpPort > 0 &&
             pkt.bulkTcpPort <= 65_535)) &&
-        (pkt.endpointId === undefined || validateSafeEndpointId(pkt.endpointId) !== undefined) &&
-        (pkt.relayUrl === undefined || validateSafeRelayUrl(pkt.relayUrl) !== undefined) &&
-        (pkt.directAddrs === undefined ||
-          (Array.isArray(pkt.directAddrs) &&
-            pkt.directAddrs.length <= 8 &&
-            pkt.directAddrs.every(
-              (a) => typeof a === 'string' && a.length >= 3 && a.length <= 128 && !/[\x00-\x1f\x7f]/.test(a),
-            )))
+        hasValidEndpointHintFields(pkt)
       );
-    case 'join_request':
+    case 'join_request': {
+      const versionsOk =
+        pkt.protocolVersions === undefined ||
+        (Array.isArray(pkt.protocolVersions) &&
+          pkt.protocolVersions.length > 0 &&
+          pkt.protocolVersions.length <= 2 &&
+          pkt.protocolVersions.every((v, i) => {
+            if (v !== 1 && v !== 2) return false;
+            // Strictly ascending, so duplicates and unsorted lists are rejected.
+            return i === 0 || v > (pkt.protocolVersions as number[])[i - 1];
+          }));
       return (
         isBoundedNonEmptyString(pkt.senderId, MAX_ID_LENGTH) &&
         isBoundedNonEmptyString(pkt.displayName, MAX_NAME_LENGTH) &&
@@ -976,7 +1092,40 @@ export function validateLanWirePacket(
         isBoundedNonEmptyString(pkt.requestId, MAX_ID_LENGTH) &&
         Number.isSafeInteger(pkt.timestampMs) &&
         pkt.timestampMs > 0 &&
-        isValidHmacProofHex(pkt.proofHex)
+        (pkt.proofHex === undefined || isValidHmacProofHex(pkt.proofHex)) &&
+        versionsOk &&
+        hasValidEndpointHintFields(pkt)
+      );
+    }
+    case 'join_challenge':
+      return (
+        isBoundedNonEmptyString(pkt.senderId, MAX_ID_LENGTH) &&
+        isValidEcP256PublicJwk(pkt.senderPublicKeyJwk) &&
+        isBoundedNonEmptyString(pkt.targetId, MAX_ID_LENGTH) &&
+        isBoundedNonEmptyString(pkt.requestId, MAX_ID_LENGTH) &&
+        isBoundedNonEmptyString(pkt.roomId, MAX_ID_LENGTH) &&
+        Number.isSafeInteger(pkt.epoch) &&
+        pkt.epoch > 0 &&
+        isValidSpake2HostNonce(pkt.hostNonceHex) &&
+        isValidSpake2ShareHex(pkt.pakeShareBHex) &&
+        Number.isSafeInteger(pkt.timestampMs) &&
+        pkt.timestampMs > 0 &&
+        isValidEcdsaSignatureHex(pkt.signatureHex)
+      );
+    case 'join_auth':
+      return (
+        isBoundedNonEmptyString(pkt.senderId, MAX_ID_LENGTH) &&
+        isValidEcP256PublicJwk(pkt.senderPublicKeyJwk) &&
+        isBoundedNonEmptyString(pkt.targetId, MAX_ID_LENGTH) &&
+        isBoundedNonEmptyString(pkt.requestId, MAX_ID_LENGTH) &&
+        isBoundedNonEmptyString(pkt.roomId, MAX_ID_LENGTH) &&
+        Number.isSafeInteger(pkt.epoch) &&
+        pkt.epoch > 0 &&
+        isValidSpake2ShareHex(pkt.pakeShareAHex) &&
+        isValidSpake2ConfirmHex(pkt.keyConfirmAHex) &&
+        Number.isSafeInteger(pkt.timestampMs) &&
+        pkt.timestampMs > 0 &&
+        isValidEcdsaSignatureHex(pkt.signatureHex)
       );
     case 'join_accept':
       return (
@@ -990,7 +1139,8 @@ export function validateLanWirePacket(
         pkt.keyEpoch === pkt.roomMeta.currentEpoch &&
         validateWrappedSecret(pkt.wrappedKey) &&
         isValidEcdsaSignatureHex(pkt.signatureHex) &&
-        isValidHmacProofHex(pkt.codeProofHex)
+        isValidHmacProofHex(pkt.codeProofHex) &&
+        (pkt.keyConfirmBHex === undefined || isValidSpake2ConfirmHex(pkt.keyConfirmBHex))
       );
     case 'join_reject':
       return (
@@ -1251,6 +1401,46 @@ export function validateLanWirePacket(
         (pkt.status === undefined ||
           pkt.status === 'submitted' ||
           pkt.status === 'reviewed') &&
+        isValidEcdsaSignatureHex(pkt.signatureHex)
+      );
+    case 'peer_relay':
+      return (
+        isBoundedNonEmptyString(pkt.senderId, MAX_ID_LENGTH) &&
+        isBoundedNonEmptyString(pkt.targetId, MAX_ID_LENGTH) &&
+        pkt.senderId !== pkt.targetId &&
+        isBoundedNonEmptyString(pkt.roomId, MAX_ID_LENGTH) &&
+        isBoundedNonEmptyString(pkt.relayPeerId, MAX_ID_LENGTH) &&
+        pkt.relayPeerId !== pkt.senderId &&
+        pkt.relayPeerId !== pkt.targetId &&
+        Number.isInteger(pkt.hopCount) &&
+        pkt.hopCount === 1 &&
+        isBoundedNonEmptyString(pkt.frameId, 64) &&
+        typeof pkt.opaquePayloadJson === 'string' &&
+        pkt.opaquePayloadJson.length > 0 &&
+        Number.isSafeInteger(pkt.epoch) &&
+        pkt.epoch > 0 &&
+        isValidEcdsaSignatureHex(pkt.signatureHex)
+      );
+    case 'relay_receipt':
+      return (
+        isBoundedNonEmptyString(pkt.senderId, MAX_ID_LENGTH) &&
+        isBoundedNonEmptyString(pkt.targetId, MAX_ID_LENGTH) &&
+        pkt.senderId !== pkt.targetId &&
+        isBoundedNonEmptyString(pkt.roomId, MAX_ID_LENGTH) &&
+        isBoundedNonEmptyString(pkt.frameId, 200) &&
+        isBoundedNonEmptyString(pkt.originalSenderId, MAX_ID_LENGTH) &&
+        pkt.originalSenderId !== pkt.senderId &&
+        isBoundedNonEmptyString(pkt.frameTargetId, MAX_ID_LENGTH) &&
+        pkt.frameTargetId !== pkt.senderId &&
+        (pkt.disposition === 'forwarded' ||
+          pkt.disposition === 'queued' ||
+          pkt.disposition === 'failed') &&
+        (pkt.reason === undefined ||
+          (typeof pkt.reason === 'string' &&
+            pkt.reason.length > 0 &&
+            pkt.reason.length <= MAX_REASON_LENGTH)) &&
+        Number.isSafeInteger(pkt.timestampMs) &&
+        pkt.timestampMs > 0 &&
         isValidEcdsaSignatureHex(pkt.signatureHex)
       );
     default:

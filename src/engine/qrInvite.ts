@@ -284,8 +284,7 @@ export async function createSignedRoomInviteUri(params: {
 /**
  * Parses and strictly validates an invite QR URI (`devchat://join?...`) or plain join code.
  * Rejects URLs containing plaintext key fields, unsupported versions/schemes, expired invites,
- * or invalid codes/fingerprints. For cryptographic v2 signature verification, call
- * `verifyAndParseRoomInviteInput`.
+ * or invalid codes/fingerprints.
  */
 export function parseRoomInviteInput(
   rawInput: string,
@@ -602,7 +601,7 @@ export function encodeQrMatrix(text: string): QrMatrixResult {
   const bytes = new TextEncoder().encode(text);
   const spec = QR_M_SPECS.find((s) => bytes.length <= s.maxBytes);
   if (!spec) {
-    throw new Error(`QR payload (${bytes.length} bytes) exceeds supported Version 20 EC-M limit.`);
+    throw new Error(`QR payload (${bytes.length} bytes) exceeds supported Version 14 EC-M limit.`);
   }
 
   const totalDataCodewords = spec.blocks.reduce((sum, [cnt, dcw]) => sum + cnt * dcw, 0);

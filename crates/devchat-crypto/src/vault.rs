@@ -25,7 +25,8 @@ pub fn seal_vault_envelope(dek: &[u8; 32], plaintext: &[u8]) -> Result<Vec<u8>, 
             },
         )
         .map_err(|_| CryptoError::EncryptionFailed)?;
-    let mut out = Vec::with_capacity(VAULT_ENVELOPE_MAGIC.len() + VAULT_NONCE_LEN + ciphertext.len());
+    let mut out =
+        Vec::with_capacity(VAULT_ENVELOPE_MAGIC.len() + VAULT_NONCE_LEN + ciphertext.len());
     out.extend_from_slice(VAULT_ENVELOPE_MAGIC);
     out.extend_from_slice(&nonce_bytes);
     out.extend_from_slice(&ciphertext);

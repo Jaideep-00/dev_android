@@ -147,7 +147,7 @@ describe('LAN end-to-end flow - join, sync, rotate, encrypted messaging', () => 
   it('lets a joiner pull and decrypt existing history over have/want/data', async () => {
     const hostRoom = await makeFreshHostRoom();
     // 1. Bob proves knowledge of the code and the host accepts.
-    const request = await createJoinRequest({
+    const request = await createJoinRequest({ includeProof: true,
       identity: bob,
       canonicalCode: joinCode,
       requestId: 'e2e-join-1',
@@ -162,7 +162,7 @@ describe('LAN end-to-end flow - join, sync, rotate, encrypted messaging', () => 
       displayName: request.displayName,
       requestId: request.requestId,
       timestampMs: request.timestampMs,
-      proofHex: request.proofHex,
+      proofHex: request.proofHex!,
       nowMs: NOW,
     });
     expect(match.status).toBe('ok');
@@ -527,7 +527,7 @@ describe('LAN end-to-end flow - join, sync, rotate, encrypted messaging', () => 
     expect(serialized).not.toContain('newJoinCode');
 
     // Also verify join_accept doesn't leak.
-    const request = await createJoinRequest({
+    const request = await createJoinRequest({ includeProof: true,
       identity: bob,
       canonicalCode: joinCode,
       requestId: 'req-persist',
@@ -540,7 +540,7 @@ describe('LAN end-to-end flow - join, sync, rotate, encrypted messaging', () => 
       displayName: request.displayName,
       requestId: request.requestId,
       timestampMs: request.timestampMs,
-      proofHex: request.proofHex,
+      proofHex: request.proofHex!,
       nowMs: NOW,
     });
     expect(match.status).toBe('ok');

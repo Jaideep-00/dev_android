@@ -206,10 +206,9 @@ fn validate_bulk_tcp_target(target_addr: &str) -> Result<SocketAddr, String> {
 }
 
 fn validate_lan_udp_target(target_addr: &str) -> Result<SocketAddr, String> {
-    let addr: SocketAddr = target_addr
-        .trim()
-        .parse()
-        .map_err(|_| "Invalid peer UDP endpoint address (expected IP:port or [IPv6]:port).".to_string())?;
+    let addr: SocketAddr = target_addr.trim().parse().map_err(|_| {
+        "Invalid peer UDP endpoint address (expected IP:port or [IPv6]:port).".to_string()
+    })?;
     if addr.port() == 0 || addr.ip().is_unspecified() || addr.ip().is_multicast() {
         return Err("Refusing unspecified, multicast, or zero-port UDP target.".to_string());
     }
@@ -226,9 +225,7 @@ fn validate_outbound_bulk_tcp_json(packet_json: &str) -> Result<String, String> 
     }
     validate_bulk_tcp_frame_with_type(bytes)
         .map(|(json, _)| json)
-        .ok_or_else(|| {
-            "Bulk TCP packet must be an authenticated file transfer frame.".to_string()
-        })
+        .ok_or_else(|| "Bulk TCP packet must be an authenticated file transfer frame.".to_string())
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -293,7 +290,9 @@ fn load_or_create_p2p_secret_key(db_path: &Path) -> Result<ZeroizedP2pSecret, St
 
     if key_path.exists() {
         let sealed = std::fs::read(&key_path).map_err(|e| {
-            format!("Unable to read existing sealed P2P transport key ({e}); existing key preserved.")
+            format!(
+                "Unable to read existing sealed P2P transport key ({e}); existing key preserved."
+            )
         })?;
         let mut raw = vault.unprotect(&sealed).map_err(|e| {
             format!("Unable to unlock sealed P2P transport key via OS Keystore/Vault ({e}); existing key preserved.")
@@ -369,9 +368,7 @@ fn ensure_private_db_dir(base: &Path) -> Result<PathBuf, String> {
         format!("Unable to create application-private DevChat database directory: {e}")
     })?;
     if !devchat_dir.is_dir() {
-        return Err(
-            "Application-private DevChat database path is not a directory.".to_string(),
-        );
+        return Err("Application-private DevChat database path is not a directory.".to_string());
     }
     Ok(devchat_dir.join("devchat.db"))
 }
@@ -440,11 +437,7 @@ async fn get_runtime_info(state: State<'_, AppState>) -> Result<RuntimeInfo, Str
         relay_cfg.custom_relay_urls
     };
     let vault = platform_default_vault();
-    let vault_error = state
-        .vault_error
-        .lock()
-        .ok()
-        .and_then(|g| g.clone());
+    let vault_error = state.vault_error.lock().ok().and_then(|g| g.clone());
     let db_filename = state
         .db_path
         .lock()
@@ -630,10 +623,7 @@ async fn retry_vault_unlock(
 }
 
 #[tauri::command]
-async fn clear_workspace(
-    app: tauri::AppHandle,
-    state: State<'_, AppState>,
-) -> Result<(), String> {
+async fn clear_workspace(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     let store_ok = state
         .store
         .lock()
@@ -835,11 +825,7 @@ fn copy_unlocked_p2p_secret(state: &AppState) -> Result<[u8; 32], String> {
     if let Some(bytes) = key_opt {
         return Ok(bytes);
     }
-    let vault_err = state
-        .vault_error
-        .lock()
-        .ok()
-        .and_then(|g| g.clone());
+    let vault_err = state.vault_error.lock().ok().and_then(|g| g.clone());
     Err(vault_err.unwrap_or_else(|| {
         "Persistent P2P identity key is locked or unavailable; retry unlock before connecting."
             .to_string()
@@ -876,17 +862,11 @@ async fn connect_and_send_p2p_packet(
             .await
             .map_err(|e| e.to_string())
     } else {
-        let vault_err = state
-            .vault_error
-            .lock()
-            .ok()
-            .and_then(|g| g.clone());
+        let vault_err = state.vault_error.lock().ok().and_then(|g| g.clone());
         let p2p_err = state.p2p_mesh_error.read().await.clone();
-        Err(vault_err
-            .or(p2p_err)
-            .unwrap_or_else(|| {
-                "Cross-network P2P transport is initializing or unavailable.".to_string()
-            }))
+        Err(vault_err.or(p2p_err).unwrap_or_else(|| {
+            "Cross-network P2P transport is initializing or unavailable.".to_string()
+        }))
     }
 }
 
@@ -941,7 +921,9 @@ fn sync_peer_relay_room_members(
     active_member_ids: Vec<String>,
 ) -> Result<(), String> {
     validate_identifier(&room_id, "Room ID")?;
-    state.peer_relay.set_room_members(&room_id, &active_member_ids);
+    state
+        .peer_relay
+        .set_room_members(&room_id, &active_member_ids);
     Ok(())
 }
 
@@ -1011,7 +993,10 @@ fn validate_rendezvous_server_input(server_addr: &str) -> Result<String, String>
         .chars()
         .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '?' | '#' | '@' | '\\'))
     {
-        return Err("Rendezvous server must be a clean https://host[:port] or host:port address.".to_string());
+        return Err(
+            "Rendezvous server must be a clean https://host[:port] or host:port address."
+                .to_string(),
+        );
     }
     if let Some(rest) = trimmed.strip_prefix("https://") {
         if rest.contains('/') {
@@ -1039,10 +1024,7 @@ async fn announce_rendezvous(
     let (live_addrs, live_relays) = {
         let guard = state.p2p_mesh.read().await;
         if let Some(handle) = guard.as_ref() {
-            (
-                handle.local_direct_addrs(),
-                handle.local_relay_urls(),
-            )
+            (handle.local_direct_addrs(), handle.local_relay_urls())
         } else {
             (Vec::new(), Vec::new())
         }
@@ -1077,6 +1059,7 @@ async fn announce_rendezvous(
         &p2p_seed,
         author_id,
         relay_url,
+        None,
         sanitized_addrs,
         room_tags.into_iter().take(16).collect(),
         issued_at,
@@ -1131,10 +1114,7 @@ async fn notify_network_changed(
 ) -> Result<(), String> {
     let (direct_addrs, relay_urls) = if let Some(handle) = state.p2p_mesh.read().await.as_ref() {
         handle.reset_paths_on_network_change().await;
-        (
-            handle.local_direct_addrs(),
-            handle.local_relay_urls(),
-        )
+        (handle.local_direct_addrs(), handle.local_relay_urls())
     } else {
         (Vec::new(), Vec::new())
     };
@@ -1188,7 +1168,9 @@ async fn save_file_saf(
     }
     let clean_mime = if mime_type.trim().is_empty()
         || mime_type.len() > 128
-        || mime_type.chars().any(|c| c.is_control() || c.is_whitespace())
+        || mime_type
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace())
     {
         "application/octet-stream".to_string()
     } else {
@@ -1223,11 +1205,7 @@ fn show_android_notification(
         .filter(|c| !c.is_control())
         .take(120)
         .collect();
-    let safe_body: String = body
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(240)
-        .collect();
+    let safe_body: String = body.chars().filter(|c| !c.is_control()).take(240).collect();
     if safe_title.trim().is_empty() {
         return Err("Notification title cannot be empty.".to_string());
     }
@@ -1253,7 +1231,11 @@ fn set_transfer_foreground_service(
     progress_text: String,
     progress_pct: Option<i32>,
 ) -> Result<(), String> {
-    let safe_title: String = title.chars().filter(|c| !c.is_control()).take(100).collect();
+    let safe_title: String = title
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(100)
+        .collect();
     let safe_text: String = progress_text
         .chars()
         .filter(|c| !c.is_control())
@@ -1261,7 +1243,12 @@ fn set_transfer_foreground_service(
         .collect();
     #[cfg(target_os = "android")]
     {
-        android_bridge::set_transfer_foreground_service(active, &safe_title, &safe_text, progress_pct)
+        android_bridge::set_transfer_foreground_service(
+            active,
+            &safe_title,
+            &safe_text,
+            progress_pct,
+        )
     }
     #[cfg(not(target_os = "android"))]
     {
@@ -1462,7 +1449,10 @@ mod tests {
         assert!(validate_workspace_payload("").is_err());
         assert!(validate_workspace_payload("[]").is_err());
         assert!(validate_workspace_payload("{not json}").is_err());
-        let oversized = format!(r#"{{"pad":"{}"}}"#, "x".repeat(MAX_WORKSPACE_JSON_BYTES + 1));
+        let oversized = format!(
+            r#"{{"pad":"{}"}}"#,
+            "x".repeat(MAX_WORKSPACE_JSON_BYTES + 1)
+        );
         assert!(validate_workspace_payload(&oversized).is_err());
     }
 
@@ -1537,8 +1527,12 @@ mod tests {
         );
         assert!(validate_rendezvous_server_input("rendezvous.devchat.example:8787").is_ok());
         assert!(validate_rendezvous_server_input("https://rendezvous.devchat.example").is_ok());
-        assert!(validate_rendezvous_server_input("https://rendezvous.devchat.example:8443").is_ok());
-        assert!(validate_rendezvous_server_input("http://rendezvous.devchat.example:8787").is_err());
+        assert!(
+            validate_rendezvous_server_input("https://rendezvous.devchat.example:8443").is_ok()
+        );
+        assert!(
+            validate_rendezvous_server_input("http://rendezvous.devchat.example:8787").is_err()
+        );
         assert!(validate_rendezvous_server_input("no-port").is_err());
         assert!(validate_rendezvous_server_input("https://host:8787/path").is_err());
         assert!(validate_rendezvous_server_input("bad\nhost:8787").is_err());
@@ -1559,7 +1553,10 @@ mod tests {
         std::fs::write(&key_path, &sentinel).expect("write sentinel sealed key");
 
         let res = load_or_create_p2p_secret_key(&db_path);
-        assert!(res.is_err(), "corrupted key must fail instead of returning ephemeral key");
+        assert!(
+            res.is_err(),
+            "corrupted key must fail instead of returning ephemeral key"
+        );
         assert_eq!(
             std::fs::read(&key_path).expect("sealed key file preserved"),
             sentinel
@@ -1585,8 +1582,7 @@ mod tests {
 
         let conflict_dir = dir.join("conflict");
         std::fs::create_dir_all(&conflict_dir).expect("create conflict dir");
-        std::fs::write(conflict_dir.join("DevChat"), b"not-a-dir")
-            .expect("create blocking file");
+        std::fs::write(conflict_dir.join("DevChat"), b"not-a-dir").expect("create blocking file");
         assert!(ensure_private_db_dir(&conflict_dir).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -1611,7 +1607,10 @@ mod tests {
         assert!(!db_path.with_file_name("devchat_p2p.key.tmp").exists());
 
         let reloaded = load_or_create_p2p_secret_key(&db_path).expect("reload existing key");
-        assert_eq!(created.0, reloaded.0, "reloaded key must match original identity");
+        assert_eq!(
+            created.0, reloaded.0,
+            "reloaded key must match original identity"
+        );
 
         // Tamper with sealed bytes; recovery must fail closed and preserve the file on disk.
         let mut sealed = std::fs::read(&key_path).expect("read sealed key");

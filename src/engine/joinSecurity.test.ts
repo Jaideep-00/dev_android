@@ -66,7 +66,7 @@ async function buildSignedJoinAcceptFixture(params: {
   requestId: string;
   nowMs?: number;
 }) {
-  const req = await createJoinRequest({
+  const req = await createJoinRequest({ includeProof: true,
     identity: params.joiner,
     canonicalCode: params.room.joinCode,
     requestId: params.requestId,
@@ -288,7 +288,7 @@ describe('Task C & D - Authenticated replay cache & host rate limiting', () => {
     const replayCache = new AuthenticatedReplayCache();
     const guard = new NetworkPacketGuard({ deferReplayCommit: true }, now);
 
-    const realReq = await createJoinRequest({
+    const realReq = await createJoinRequest({ includeProof: true,
       identity: bob,
       canonicalCode: room.joinCode,
       requestId: 'req-shared-id',
@@ -341,7 +341,7 @@ describe('Task C & D - Authenticated replay cache & host rate limiting', () => {
 
     // Different room reusing the same requestId is scoped independently
     const room2 = makeRoom(host, 'room-sec-2');
-    const reqRoom2 = await createJoinRequest({
+    const reqRoom2 = await createJoinRequest({ includeProof: true,
       identity: bob,
       canonicalCode: room2.joinCode,
       requestId: 'req-shared-id',
@@ -370,7 +370,7 @@ describe('Task C & D - Authenticated replay cache & host rate limiting', () => {
 
     const rateLimiter = new JoinAttemptRateLimiter();
     const replayCache = new AuthenticatedReplayCache(3);
-    const req = await createJoinRequest({
+    const req = await createJoinRequest({ includeProof: true,
       identity: bob,
       canonicalCode: room.joinCode,
       requestId: 'req-concurrent',
@@ -434,7 +434,7 @@ describe('Task C & D - Authenticated replay cache & host rate limiting', () => {
 
     for (let i = 0; i < 6; i += 1) {
       const spoofed = {
-        ...(await createJoinRequest({
+        ...(await createJoinRequest({ includeProof: true,
           identity: attacker,
           canonicalCode: generateJoinCode(),
           requestId: `spoof-${i}`,
@@ -455,7 +455,7 @@ describe('Task C & D - Authenticated replay cache & host rate limiting', () => {
     }
 
     // Real victim from another IP joins smoothly without any penalty!
-    const victimReq = await createJoinRequest({
+    const victimReq = await createJoinRequest({ includeProof: true,
       identity: victim,
       canonicalCode: room.joinCode,
       requestId: 'victim-legit',
@@ -482,7 +482,7 @@ describe('Task C & D - Authenticated replay cache & host rate limiting', () => {
     });
     const wrongCode = generateJoinCode();
     for (let i = 0; i < 5; i += 1) {
-      const badReq = await createJoinRequest({
+      const badReq = await createJoinRequest({ includeProof: true,
         identity: bob,
         canonicalCode: wrongCode,
         requestId: `bad-${i}`,
@@ -501,7 +501,7 @@ describe('Task C & D - Authenticated replay cache & host rate limiting', () => {
     }
 
     // 6th attempt within cooldown is rate-limited
-    const sixth = await createJoinRequest({
+    const sixth = await createJoinRequest({ includeProof: true,
       identity: bob,
       canonicalCode: room.joinCode,
       requestId: 'bob-6',
@@ -522,7 +522,7 @@ describe('Task C & D - Authenticated replay cache & host rate limiting', () => {
     ).toBe('rate_limited');
 
     // After cooldown expires, legitimate user recovers automatically
-    const afterCooldown = await createJoinRequest({
+    const afterCooldown = await createJoinRequest({ includeProof: true,
       identity: bob,
       canonicalCode: room.joinCode,
       requestId: 'bob-recovered',
@@ -550,7 +550,7 @@ describe('Task C & D - Authenticated replay cache & host rate limiting', () => {
     });
     const concurrentReqs = await Promise.all(
       Array.from({ length: 8 }, (_, idx) =>
-        createJoinRequest({
+        createJoinRequest({ includeProof: true,
           identity: attacker,
           canonicalCode: room.joinCode,
           requestId: `burst-${idx}`,

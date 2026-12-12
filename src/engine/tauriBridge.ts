@@ -34,7 +34,9 @@ export interface NativeRuntimeInfo {
   relayUrls?: string[];
   lanListening?: boolean;
   lanError?: string | null;
+  p2pReady?: boolean;
   p2pError?: string | null;
+  defaultRendezvousServer?: string | null;
 }
 
 interface IncomingLanEvent {
@@ -42,17 +44,9 @@ interface IncomingLanEvent {
   sourceAddr: string;
 }
 
-/** True when running inside the compiled Rust + Tauri 2 desktop or Android shell. */
+/** True when running inside the compiled Rust + Tauri 2 Windows desktop shell. */
 export function isTauriRuntime(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
-}
-
-export function isAndroidRuntime(): boolean {
-  return (
-    isTauriRuntime() &&
-    typeof navigator !== 'undefined' &&
-    /Android/i.test(navigator.userAgent)
-  );
 }
 
 export async function getNativeRuntimeInfo(): Promise<NativeRuntimeInfo | null> {
@@ -125,19 +119,6 @@ export async function clearNativeWorkspace(): Promise<void> {
     await invoke('clear_workspace');
   } catch {
     // ignore cleanup failures
-  }
-}
-
-export async function retryNativeVaultUnlock(): Promise<{ ok: true } | { ok: false; error: string }> {
-  if (!isTauriRuntime()) return { ok: true };
-  try {
-    await invoke<boolean>('retry_vault_unlock');
-    return { ok: true };
-  } catch (err) {
-    return {
-      ok: false,
-      error: err instanceof Error ? err.message : String(err),
-    };
   }
 }
 
@@ -460,6 +441,23 @@ export async function syncNativePeerRelayMembers(
   }
 }
 
+export async function evaluateNativePeerRelay(
+  envelopeJson: string,
+  localPeerId: string,
+  profile: ResourceProfile,
+): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  try {
+    return await invoke<string | null>('evaluate_peer_relay', {
+      envelopeJson,
+      localPeerId,
+      profile,
+    });
+  } catch {
+    return null;
+  }
+}
+
 export async function subscribeNativeP2pPackets(
   onPacket: (parsedPacket: unknown, meta: Omit<IncomingP2pEvent, 'packetJson'>) => void,
 ): Promise<UnlistenFn | null> {
@@ -488,6 +486,7 @@ export interface SignedPeerAnnouncement {
   authorId: string;
   endpointId: string;
   relayUrl?: string | null;
+  relayedAddr?: string | null;
   directAddrs: string[];
   roomTags: string[];
   issuedAtMs: number;
@@ -508,13 +507,14 @@ export async function announceNativeRendezvous(params: {
     return { ok: false, error: 'Tauri runtime is unavailable' };
   }
   try {
+    const cleanCa = params.customCaPem?.trim() || null;
     const announcement = await invoke<SignedPeerAnnouncement>('announce_rendezvous', {
       serverAddr: params.serverAddr,
       authorId: params.authorId,
       directAddrs: params.directAddrs ?? [],
       roomTags: params.roomTags ?? [],
       ttlMs: params.ttlMs ?? null,
-      customCaPem: params.customCaPem ?? null,
+      ...(cleanCa ? { customCaPem: cleanCa } : {}),
     });
     return { ok: true, announcement };
   } catch (err) {
@@ -532,10 +532,11 @@ export async function lookupNativeRendezvousPeer(
 ): Promise<SignedPeerAnnouncement | null> {
   if (!isTauriRuntime()) return null;
   try {
+    const cleanCa = customCaPem?.trim() || null;
     return await invoke<SignedPeerAnnouncement | null>('lookup_rendezvous_peer', {
       serverAddr,
       endpointId,
-      customCaPem: customCaPem ?? null,
+      ...(cleanCa ? { customCaPem: cleanCa } : {}),
     });
   } catch {
     return null;
@@ -549,13 +550,36 @@ export async function lookupNativeRendezvousRoom(
 ): Promise<SignedPeerAnnouncement[]> {
   if (!isTauriRuntime()) return [];
   try {
+    const cleanCa = customCaPem?.trim() || null;
     return await invoke<SignedPeerAnnouncement[]>('lookup_rendezvous_room', {
       serverAddr,
       roomTag,
-      customCaPem: customCaPem ?? null,
+      ...(cleanCa ? { customCaPem: cleanCa } : {}),
     });
   } catch {
     return [];
+  }
+}
+
+export async function checkNativeRendezvousHealth(
+  serverAddr: string,
+  customCaPem?: string | null,
+): Promise<{ ok: true } | { ok: false; error: string }> {
+  if (!isTauriRuntime()) {
+    return { ok: false, error: 'Tauri runtime is unavailable' };
+  }
+  try {
+    const cleanCa = customCaPem?.trim() || null;
+    await invoke('check_rendezvous_health', {
+      serverAddr,
+      ...(cleanCa ? { customCaPem: cleanCa } : {}),
+    });
+    return { ok: true };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
   }
 }
 
@@ -565,93 +589,6 @@ export async function notifyNativeNetworkChanged(): Promise<void> {
     await invoke('notify_network_changed');
   } catch {
     // ignore
-  }
-}
-
-export async function acquireLanMulticastLock(acquire: boolean): Promise<boolean> {
-  if (!isTauriRuntime()) return false;
-  try {
-    return await invoke<boolean>('acquire_lan_multicast_lock', { acquire });
-  } catch {
-    return false;
-  }
-}
-
-export async function scanNativeQrCode(): Promise<
-  { ok: true; value: string | null } | { ok: false; error: string }
-> {
-  if (!isTauriRuntime()) {
-    return { ok: false, error: 'Native camera scanner is only available on Android.' };
-  }
-  try {
-    const value = await invoke<string | null>('scan_qr_code');
-    return { ok: true, value };
-  } catch (err) {
-    return {
-      ok: false,
-      error: err instanceof Error ? err.message : String(err),
-    };
-  }
-}
-
-export async function saveNativeFileSaf(params: {
-  filename: string;
-  mimeType: string;
-  bytesBase64: string;
-}): Promise<{ ok: true; saved: boolean } | { ok: false; error: string }> {
-  if (!isTauriRuntime()) {
-    return { ok: false, error: 'Android Storage Access Framework is unavailable in browser mode.' };
-  }
-  try {
-    const saved = await invoke<boolean>('save_file_saf', {
-      filename: params.filename,
-      mimeType: params.mimeType,
-      bytesBase64: params.bytesBase64,
-    });
-    return { ok: true, saved };
-  } catch (err) {
-    return {
-      ok: false,
-      error: err instanceof Error ? err.message : String(err),
-    };
-  }
-}
-
-export async function showAndroidNotification(params: {
-  notificationId: number;
-  title: string;
-  body: string;
-  channel?: 'messages' | 'transfers';
-}): Promise<void> {
-  if (!isTauriRuntime()) return;
-  try {
-    await invoke('show_android_notification', {
-      notificationId: params.notificationId,
-      title: params.title,
-      body: params.body,
-      channel: params.channel ?? 'messages',
-    });
-  } catch {
-    // ignore notification errors when permission is withheld
-  }
-}
-
-export async function setTransferForegroundService(params: {
-  active: boolean;
-  title: string;
-  progressText: string;
-  progressPct?: number | null;
-}): Promise<void> {
-  if (!isTauriRuntime()) return;
-  try {
-    await invoke('set_transfer_foreground_service', {
-      active: params.active,
-      title: params.title,
-      progressText: params.progressText,
-      progressPct: params.progressPct ?? null,
-    });
-  } catch {
-    // ignore foreground service failures
   }
 }
 
@@ -674,22 +611,6 @@ export async function subscribeNativeNetworkChanged(
         directAddrs: event.payload?.directAddrs,
         relayUrls: event.payload?.relayUrls,
       });
-    });
-  } catch {
-    return null;
-  }
-}
-
-export async function subscribeNativeLifecycle(
-  onState: (state: 'foreground' | 'background') => void,
-): Promise<UnlistenFn | null> {
-  if (!isTauriRuntime()) return null;
-  try {
-    return await listen<{ state?: string }>('devchat://lifecycle', (event) => {
-      const state = event.payload?.state;
-      if (state === 'foreground' || state === 'background') {
-        onState(state);
-      }
     });
   } catch {
     return null;
@@ -722,25 +643,6 @@ export async function subscribeNativeP2pStatus(
         error: event.payload?.error ?? null,
       });
     });
-  } catch {
-    return null;
-  }
-}
-
-export async function subscribeTransferServiceStatus(
-  onStatus: (status: { state: 'active' | 'stopped' | 'blocked' | 'timed_out'; detail: string }) => void,
-): Promise<UnlistenFn | null> {
-  if (!isTauriRuntime()) return null;
-  try {
-    return await listen<{ state?: string; detail?: string }>(
-      'devchat://transfer-service-status',
-      (event) => {
-        const st = event.payload?.state;
-        if (st === 'active' || st === 'stopped' || st === 'blocked' || st === 'timed_out') {
-          onStatus({ state: st, detail: event.payload?.detail ?? '' });
-        }
-      },
-    );
   } catch {
     return null;
   }

@@ -14,6 +14,9 @@ import {
   type WantRange,
 } from './types';
 
+// Re-export types for external use
+export type { AuthorId, AuthorLogStateData, DiagnosticsCounters, DropReason, HaveSummary, Member, Message, RoomData, Sequence, WantRange };
+
 export const MAX_OUT_OF_ORDER_PER_AUTHOR = 256;
 export const MAX_SEQUENCE_GAP = 10_000;
 export const MAX_SYNC_BATCH = 64;
@@ -493,8 +496,8 @@ export class PeerSyncCoordinator {
   }
 
   /**
-   * On network change or mobile foreground resume, shifts active connected/nearby peers
-   * into `reconnecting` and refreshes their grace clock so sleeping devices get one
+   * On network change or OS sleep/resume, shifts active connected/nearby peers
+   * into `reconnecting` and refreshes their grace clock so peers get a full
    * reconnect cycle instead of flashing straight to `offline`.
    */
   markConnectedPeersForHandoff(
@@ -589,6 +592,18 @@ export function reconcileWorkspaceOnRestart<
           }
           reconciledMessages[msgId] = recovered;
           if (recovered.deliveryStatus === 'pending') recoveredPendingCount += 1;
+          continue;
+        }
+        // A `sent` message with no signed ACK was only written to the socket
+        // before the app stopped. Queue it again instead of assuming delivery.
+        if (msg.deliveryStatus === 'sent' && (msg.ackedBy ?? []).length === 0) {
+          reconciledMessages[msgId] = {
+            ...msg,
+            deliveryStatus: 'pending',
+            deliveredTo: 0,
+            nextRetryAtMs: nowMs,
+          };
+          recoveredPendingCount += 1;
           continue;
         }
         if (msg.deliveryStatus === 'failed') {

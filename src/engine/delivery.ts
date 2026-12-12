@@ -14,6 +14,13 @@ export const MAX_AUTO_RETRY_ATTEMPTS = 5;
 export const BASE_RETRY_DELAY_MS = 1_500;
 export const MAX_RETRY_DELAY_MS = 30_000;
 export const MAX_RETRY_BATCH = 16;
+/**
+ * A message is only `sent` (not delivered) until a signed recipient ACK
+ * arrives. If no ACK shows up within this window the durable retry loop picks
+ * it up again, so a successful socket write can never silently masquerade as
+ * delivery.
+ */
+export const ACK_TIMEOUT_MS = 20_000;
 
 export type MessageAckPacket = Extract<LanWirePacket, { type: 'message_ack' }>;
 
@@ -212,16 +219,26 @@ export function prepareDataPacketForSend(
 export function markMessageDeliveryPending(
   room: RoomData,
   msgId: string,
-  options: { status?: 'pending' | 'sending'; resetRetries?: boolean; nowMs?: number } = {},
+  options: {
+    status?: 'pending' | 'sending';
+    resetRetries?: boolean;
+    bumpRetry?: boolean;
+    nowMs?: number;
+  } = {},
 ): RoomData {
   const existing = room.messages[msgId];
   if (!existing) return room;
   const ackedCount = Array.isArray(existing.ackedBy) ? existing.ackedBy.length : 0;
+  const nextRetryCount = options.resetRetries
+    ? 0
+    : options.bumpRetry
+      ? (existing.retryCount ?? 0) + 1
+      : existing.retryCount;
   const nextMsg: Message = {
     ...existing,
     deliveryStatus: options.status ?? 'pending',
     deliveredTo: ackedCount,
-    ...(options.resetRetries ? { retryCount: 0 } : {}),
+    ...(nextRetryCount !== undefined ? { retryCount: nextRetryCount } : {}),
     ...(options.nowMs !== undefined ? { lastAttemptAtMs: options.nowMs } : {}),
   };
   delete nextMsg.deliveryError;
@@ -245,7 +262,12 @@ export function applySendOutcomeToRoom(
   sendRes: LanSendResult,
   _localAuthorId: AuthorId,
   _allPeersOffline: boolean,
-  options: { nowMs?: number; allowAutoRetry?: boolean } = {},
+  options: {
+    nowMs?: number;
+    allowAutoRetry?: boolean;
+    /** True when the caller already incremented `retryCount` before sending. */
+    attemptAlreadyCounted?: boolean;
+  } = {},
 ): RoomData {
   const existing = room.messages[msgId];
   if (!existing) return room;
@@ -255,7 +277,8 @@ export function applySendOutcomeToRoom(
 
   if (!sendRes.ok) {
     if (options.allowAutoRetry) {
-      const nextAttempt = (existing.retryCount ?? 0) + 1;
+      const nextAttempt =
+        (existing.retryCount ?? 0) + (options.attemptAlreadyCounted ? 0 : 1);
       if (nextAttempt <= MAX_AUTO_RETRY_ATTEMPTS) {
         const queuedMsg: Message = {
           ...existing,
@@ -329,14 +352,27 @@ export function getMessagesDueForRetry(
   if (!selfMember || selfMember.status !== 'active') return [];
 
   return Object.values(room.messages)
-    .filter(
-      (msg) =>
-        msg.authorId === localAuthorId &&
-        msg.epoch === room.currentEpoch &&
-        msg.deliveryStatus === 'pending' &&
-        (msg.retryCount ?? 0) <= MAX_AUTO_RETRY_ATTEMPTS &&
-        (msg.nextRetryAtMs === undefined || msg.nextRetryAtMs <= nowMs),
-    )
+    .filter((msg) => {
+      if (msg.authorId !== localAuthorId) return false;
+      if (msg.epoch !== room.currentEpoch) return false;
+      if ((msg.retryCount ?? 0) > MAX_AUTO_RETRY_ATTEMPTS) return false;
+
+      if (msg.deliveryStatus === 'pending') {
+        return msg.nextRetryAtMs === undefined || msg.nextRetryAtMs <= nowMs;
+      }
+      // A socket write that was never acknowledged must not be treated as
+      // delivered: retry it once the ACK window has elapsed.
+      if (msg.deliveryStatus === 'sent') {
+        const ackedCount = Array.isArray(msg.ackedBy) ? msg.ackedBy.length : 0;
+        const attemptedAt = msg.lastAttemptAtMs ?? 0;
+        return (
+          ackedCount === 0 &&
+          attemptedAt > 0 &&
+          attemptedAt + ACK_TIMEOUT_MS <= nowMs
+        );
+      }
+      return false;
+    })
     .sort((a, b) => a.sequence - b.sequence)
     .slice(0, Math.max(0, Math.min(maxBatch, MAX_RETRY_BATCH)));
 }

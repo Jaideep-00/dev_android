@@ -87,7 +87,9 @@ async fn main() {
                 process::exit(1);
             }),
         _ => {
-            eprintln!("Refusing plaintext listener without --tls-cert/--tls-key or --behind-tls-proxy.");
+            eprintln!(
+                "Refusing plaintext listener without --tls-cert/--tls-key or --behind-tls-proxy."
+            );
             print_usage();
             process::exit(2);
         }

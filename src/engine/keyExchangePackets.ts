@@ -11,6 +11,13 @@ import {
   verifyJoinRequestProof,
   verifyPayload,
 } from './crypto';
+import {
+  createSpake2HostChallenge,
+  createSpake2HostNonce,
+  createSpake2JoinerAuth,
+  verifySpake2JoinerAuth,
+  type Spake2Context,
+} from './spake2';
 import { formatGroupedCode, parseJoinCode } from './joinCode';
 import { stableStringify } from './messageAuth';
 import {
@@ -43,6 +50,8 @@ import {
 } from './types';
 
 export type JoinRequestPacket = Extract<LanWirePacket, { type: 'join_request' }>;
+export type JoinChallengePacket = Extract<LanWirePacket, { type: 'join_challenge' }>;
+export type JoinAuthPacket = Extract<LanWirePacket, { type: 'join_auth' }>;
 export type JoinAcceptPacket = Extract<LanWirePacket, { type: 'join_accept' }>;
 export type JoinRejectPacket = Extract<LanWirePacket, { type: 'join_reject' }>;
 export type KeyRotatePacket = Extract<LanWirePacket, { type: 'key_rotate' }>;
@@ -56,6 +65,8 @@ export const JOIN_REQUEST_MAX_SKEW_MS = 2 * 60_000;
 export const HOST_APPROVAL_TTL_MS = 2 * 60_000;
 
 const JOIN_ACCEPT_DOMAIN = 'devchat:key-exchange:join-accept:v1:';
+const JOIN_CHALLENGE_DOMAIN = 'devchat:key-exchange:join-challenge:v2:';
+const JOIN_AUTH_DOMAIN = 'devchat:key-exchange:join-auth:v2:';
 const HOST_APPROVAL_DOMAIN = 'devchat:host-join-approval:v1:';
 const JOIN_REJECT_DOMAIN = 'devchat:join-reject:v1:';
 const KEY_ROTATE_DOMAIN = 'devchat:key-exchange:key-rotate:v1:';
@@ -119,6 +130,62 @@ export function canonicalJoinRejectPayload(fields: {
       senderId: fields.senderId,
       reason: fields.reason,
       attemptsRemaining: fields.attemptsRemaining,
+    })
+  );
+}
+
+/**
+ * Canonical bytes signed by the host in a `join_challenge`. Binds the host
+ * identity, the fresh nonce, the SPAKE2 share, and the room/epoch so a captured
+ * challenge cannot be replayed for a different room, epoch, or joiner.
+ */
+export function canonicalJoinChallengePayload(fields: {
+  requestId: string;
+  targetId: AuthorId;
+  senderId: AuthorId;
+  roomId: RoomId;
+  epoch: Epoch;
+  hostNonceHex: string;
+  pakeShareBHex: string;
+  timestampMs: number;
+}): string {
+  return (
+    JOIN_CHALLENGE_DOMAIN +
+    stableStringify({
+      requestId: fields.requestId,
+      targetId: fields.targetId,
+      senderId: fields.senderId,
+      roomId: fields.roomId,
+      epoch: fields.epoch,
+      hostNonceHex: fields.hostNonceHex,
+      pakeShareBHex: fields.pakeShareBHex,
+      timestampMs: fields.timestampMs,
+    })
+  );
+}
+
+/** Canonical bytes signed by the joiner in a `join_auth`. */
+export function canonicalJoinAuthPayload(fields: {
+  requestId: string;
+  targetId: AuthorId;
+  senderId: AuthorId;
+  roomId: RoomId;
+  epoch: Epoch;
+  pakeShareAHex: string;
+  keyConfirmAHex: string;
+  timestampMs: number;
+}): string {
+  return (
+    JOIN_AUTH_DOMAIN +
+    stableStringify({
+      requestId: fields.requestId,
+      targetId: fields.targetId,
+      senderId: fields.senderId,
+      roomId: fields.roomId,
+      epoch: fields.epoch,
+      pakeShareAHex: fields.pakeShareAHex,
+      keyConfirmAHex: fields.keyConfirmAHex,
+      timestampMs: fields.timestampMs,
     })
   );
 }
@@ -205,15 +272,30 @@ function assertRoomKeyBase64(value: string): void {
 }
 
 /**
- * Builds a join request that proves knowledge of the join code without
- * transmitting it. The proof is bound to the sender, a fresh request id, and a
- * timestamp.
+ * Builds a join request.
+ *
+ * v2 (default): the request carries no password-derived material. The host
+ * replies with a `join_challenge` and both sides run the SPAKE2 exchange, so
+ * no offline brute-force oracle ever appears on the wire.
+ *
+ * v1 legacy (`includeProof: true`): proves knowledge of the join code with an
+ * HMAC bound to the sender, a fresh request id, and a timestamp. Only used for
+ * interoperability with pre-v2 hosts.
  */
 export async function createJoinRequest(params: {
   identity: LocalIdentity;
   canonicalCode: string;
   requestId: string;
   timestampMs?: number;
+  /**
+   * Legacy v1 mode: include the HMAC join-code proof. Omitted (v2) by default
+   * so captured requests cannot be brute-forced offline.
+   */
+  includeProof?: boolean;
+  /** Optional local P2P hints so a host can reply to a cross-network joiner. */
+  endpointId?: string | null;
+  relayUrl?: string | null;
+  directAddrs?: string[];
 }): Promise<JoinRequestPacket> {
   if (!params.requestId) throw new Error('Join request id is required');
   if (!isValidEcP256PublicJwk(params.identity.publicKeyJwk)) {
@@ -226,13 +308,21 @@ export async function createJoinRequest(params: {
   const parsed = parseJoinCode(params.canonicalCode);
   if (!parsed.ok) throw new Error(parsed.error);
   const timestampMs = params.timestampMs ?? Date.now();
-  const proofHex = await createJoinRequestProof(
-    parsed.canonical,
-    params.identity.authorId,
-    params.identity.displayName,
-    params.requestId,
-    timestampMs,
-  );
+  const includeProof = params.includeProof === true;
+  const proofHex = includeProof
+    ? await createJoinRequestProof(
+        parsed.canonical,
+        params.identity.authorId,
+        params.identity.displayName,
+        params.requestId,
+        timestampMs,
+      )
+    : undefined;
+  const endpointId = params.endpointId?.trim();
+  const relayUrl = params.relayUrl?.trim();
+  const directAddrs = Array.isArray(params.directAddrs)
+    ? params.directAddrs.filter((a) => typeof a === 'string' && a.trim()).slice(0, 8)
+    : [];
   return {
     type: 'join_request',
     senderId: params.identity.authorId,
@@ -240,7 +330,11 @@ export async function createJoinRequest(params: {
     publicKeyJwk: params.identity.publicKeyJwk,
     requestId: params.requestId,
     timestampMs,
-    proofHex,
+    protocolVersions: includeProof ? [1] : [2],
+    ...(proofHex ? { proofHex } : {}),
+    ...(endpointId ? { endpointId } : {}),
+    ...(relayUrl ? { relayUrl } : {}),
+    ...(directAddrs.length > 0 ? { directAddrs } : {}),
   };
 }
 
@@ -517,6 +611,11 @@ export async function buildJoinAcceptPacket(params: {
   approval: HostJoinApproval;
   nowMs?: number;
   consumedRequestIds?: Set<string>;
+  /**
+   * v2 SPAKE2 host confirmation MAC. Required when the join was negotiated via
+   * the challenge round; the joiner refuses accepts without it.
+   */
+  keyConfirmBHex?: string;
 }): Promise<JoinAcceptPacket> {
   const { room, senderIdentity, request, approval } = params;
   if (room.ownerId !== senderIdentity.authorId) {
@@ -621,7 +720,235 @@ export async function buildJoinAcceptPacket(params: {
     wrappedKey,
     signatureHex,
     codeProofHex,
+    ...(params.keyConfirmBHex ? { keyConfirmBHex: params.keyConfirmBHex } : {}),
   };
+}
+
+/** TTL for a pending `join_challenge` on both host and joiner sides. */
+export const JOIN_CHALLENGE_TTL_MS = 90_000;
+/** Maximum owned rooms a single v2 join request fans challenges out to. */
+export const MAX_JOIN_CHALLENGES_PER_REQUEST = 4;
+
+/**
+ * Host side, step 2: builds a signed `join_challenge` carrying the SPAKE2
+ * responder share and a fresh nonce. The caller must retain the returned secret
+ * scalar (in memory only) to verify the joiner's `join_auth`.
+ */
+export async function buildJoinChallengePacket(params: {
+  room: RoomData;
+  hostIdentity: LocalIdentity;
+  request: Pick<
+    JoinRequestPacket,
+    'senderId' | 'displayName' | 'publicKeyJwk' | 'requestId' | 'timestampMs' | 'protocolVersions'
+  >;
+  nowMs?: number;
+}): Promise<{ packet: JoinChallengePacket; hostSecretScalarHex: string }> {
+  const { room, hostIdentity, request } = params;
+  if (room.ownerId !== hostIdentity.authorId) {
+    throw new Error('Only the room owner can issue join challenges');
+  }
+  if (!isValidEcP256PublicJwk(hostIdentity.publicKeyJwk)) {
+    throw new Error('Host identity has no valid EC P-256 public key');
+  }
+  if (request.senderId === hostIdentity.authorId) {
+    throw new Error('Cannot challenge the room owner');
+  }
+  const spakeCtx: Spake2Context = {
+    roomId: room.roomId,
+    epoch: room.currentEpoch,
+    hostId: hostIdentity.authorId,
+    joinerId: request.senderId,
+  };
+  const hostNonceHex = createSpake2HostNonce();
+  const { shareHex, secretScalarHex } = createSpake2HostChallenge(
+    spakeCtx,
+    room.joinCode,
+    hostNonceHex,
+  );
+  const timestampMs = params.nowMs ?? Date.now();
+  const payload = canonicalJoinChallengePayload({
+    requestId: request.requestId,
+    targetId: request.senderId,
+    senderId: hostIdentity.authorId,
+    roomId: room.roomId,
+    epoch: room.currentEpoch,
+    hostNonceHex,
+    pakeShareBHex: shareHex,
+    timestampMs,
+  });
+  const signatureHex = await signPayload(hostIdentity.privateKeyJwk, payload);
+  return {
+    hostSecretScalarHex: secretScalarHex,
+    packet: {
+      type: 'join_challenge',
+      senderId: hostIdentity.authorId,
+      senderPublicKeyJwk: hostIdentity.publicKeyJwk,
+      targetId: request.senderId,
+      requestId: request.requestId,
+      roomId: room.roomId,
+      epoch: room.currentEpoch,
+      hostNonceHex,
+      pakeShareBHex: shareHex,
+      timestampMs,
+      signatureHex,
+    },
+  };
+}
+
+export type JoinChallengeVerifyResult =
+  | { ok: true; hostFingerprint: string; roomId: RoomId; epoch: Epoch }
+  | { ok: false; reason: 'invalid_structure' | 'invalid_signature' | 'stale' };
+
+/**
+ * Joiner side, step 2: authenticates a `join_challenge` before any SPAKE2
+ * computation or state mutation. Verifies the host signature, the host
+ * identity binding, and the timestamp skew window.
+ */
+export async function verifyJoinChallengePacket(params: {
+  packet: JoinChallengePacket;
+  expectedJoinerId: AuthorId;
+  nowMs?: number;
+  maxSkewMs?: number;
+}): Promise<JoinChallengeVerifyResult> {
+  const { packet } = params;
+  const now = params.nowMs ?? Date.now();
+  const maxSkewMs = params.maxSkewMs ?? JOIN_REQUEST_MAX_SKEW_MS;
+  if (
+    packet.targetId !== params.expectedJoinerId ||
+    packet.senderId === packet.targetId ||
+    !isValidEcP256PublicJwk(packet.senderPublicKeyJwk)
+  ) {
+    return { ok: false, reason: 'invalid_structure' };
+  }
+  const derivedHost = await deriveAuthorId(packet.senderPublicKeyJwk);
+  if (derivedHost !== packet.senderId) {
+    return { ok: false, reason: 'invalid_structure' };
+  }
+  if (!Number.isSafeInteger(packet.timestampMs) || Math.abs(now - packet.timestampMs) > maxSkewMs) {
+    return { ok: false, reason: 'stale' };
+  }
+  const payload = canonicalJoinChallengePayload({
+    requestId: packet.requestId,
+    targetId: packet.targetId,
+    senderId: packet.senderId,
+    roomId: packet.roomId,
+    epoch: packet.epoch,
+    hostNonceHex: packet.hostNonceHex,
+    pakeShareBHex: packet.pakeShareBHex,
+    timestampMs: packet.timestampMs,
+  });
+  const sigValid = await verifyPayload(packet.senderPublicKeyJwk, payload, packet.signatureHex);
+  if (!sigValid) {
+    return { ok: false, reason: 'invalid_signature' };
+  }
+  const hostFingerprint = await computePublicKeyFingerprint(packet.senderPublicKeyJwk);
+  return { ok: true, hostFingerprint, roomId: packet.roomId, epoch: packet.epoch };
+}
+
+export interface JoinerAuthBuildResult {
+  packet: JoinAuthPacket;
+  /** Retained locally (never sent) to verify the host confirmation later. */
+  sharedPointHex: string;
+}
+
+/**
+ * Joiner side, step 3: computes the SPAKE2 share and confirmation MAC against a
+ * verified `join_challenge`, then signs the `join_auth`.
+ */
+export async function buildJoinAuthPacket(params: {
+  identity: LocalIdentity;
+  canonicalCode: string;
+  challenge: JoinChallengePacket;
+  nowMs?: number;
+}): Promise<JoinerAuthBuildResult> {
+  const { identity, challenge } = params;
+  if (!isValidEcP256PublicJwk(identity.publicKeyJwk)) {
+    throw new Error('Joiner identity has no valid EC P-256 public key');
+  }
+  if (challenge.targetId !== identity.authorId) {
+    throw new Error('Challenge is addressed to a different identity');
+  }
+  const spakeCtx: Spake2Context = {
+    roomId: challenge.roomId,
+    epoch: challenge.epoch,
+    hostId: challenge.senderId,
+    joinerId: identity.authorId,
+  };
+  const auth = createSpake2JoinerAuth(
+    spakeCtx,
+    params.canonicalCode,
+    challenge.hostNonceHex,
+    challenge.pakeShareBHex,
+  );
+  const timestampMs = params.nowMs ?? Date.now();
+  const payload = canonicalJoinAuthPayload({
+    requestId: challenge.requestId,
+    targetId: challenge.senderId,
+    senderId: identity.authorId,
+    roomId: challenge.roomId,
+    epoch: challenge.epoch,
+    pakeShareAHex: auth.shareHex,
+    keyConfirmAHex: auth.keyConfirmHex,
+    timestampMs,
+  });
+  const signatureHex = await signPayload(identity.privateKeyJwk, payload);
+  return {
+    sharedPointHex: auth.sharedPointHex,
+    packet: {
+      type: 'join_auth',
+      senderId: identity.authorId,
+      senderPublicKeyJwk: identity.publicKeyJwk,
+      targetId: challenge.senderId,
+      requestId: challenge.requestId,
+      roomId: challenge.roomId,
+      epoch: challenge.epoch,
+      pakeShareAHex: auth.shareHex,
+      keyConfirmAHex: auth.keyConfirmHex,
+      timestampMs,
+      signatureHex,
+    },
+  };
+}
+
+/**
+ * Host side, step 3: verifies the `join_auth` signature and identity binding
+ * only. SPAKE2 confirmation verification happens against the pending challenge
+ * state via `verifySpake2JoinerAuth` (needs the retained host secret scalar).
+ */
+export async function verifyJoinAuthPacketSignature(params: {
+  packet: JoinAuthPacket;
+  expectedHostId: AuthorId;
+  nowMs?: number;
+  maxSkewMs?: number;
+}): Promise<boolean> {
+  const { packet } = params;
+  const now = params.nowMs ?? Date.now();
+  const maxSkewMs = params.maxSkewMs ?? JOIN_REQUEST_MAX_SKEW_MS;
+  if (
+    packet.targetId !== params.expectedHostId ||
+    packet.senderId === packet.targetId ||
+    !isValidEcP256PublicJwk(packet.senderPublicKeyJwk)
+  ) {
+    return false;
+  }
+  const derivedJoiner = await deriveAuthorId(packet.senderPublicKeyJwk);
+  if (derivedJoiner !== packet.senderId) {
+    return false;
+  }
+  if (!Number.isSafeInteger(packet.timestampMs) || Math.abs(now - packet.timestampMs) > maxSkewMs) {
+    return false;
+  }
+  const payload = canonicalJoinAuthPayload({
+    requestId: packet.requestId,
+    targetId: packet.targetId,
+    senderId: packet.senderId,
+    roomId: packet.roomId,
+    epoch: packet.epoch,
+    pakeShareAHex: packet.pakeShareAHex,
+    keyConfirmAHex: packet.keyConfirmAHex,
+    timestampMs: packet.timestampMs,
+  });
+  return verifyPayload(packet.senderPublicKeyJwk, payload, packet.signatureHex);
 }
 
 /**

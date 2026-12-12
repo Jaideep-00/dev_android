@@ -102,7 +102,7 @@ describe('Phase 13 — Three-device security, sync, and rotation end-to-end audi
     const consumedRequestIds = new Set<string>();
     for (const [idx, joiner] of [bob, carol].entries()) {
       const requestId = `req-${idx + 1}-${joiner.authorId.slice(0, 8)}`;
-      const req = await createJoinRequest({
+      const req = await createJoinRequest({ includeProof: true,
         identity: joiner,
         canonicalCode: joinCode,
         requestId,
@@ -115,7 +115,7 @@ describe('Phase 13 — Three-device security, sync, and rotation end-to-end audi
         displayName: req.displayName,
         requestId: req.requestId,
         timestampMs: req.timestampMs,
-        proofHex: req.proofHex,
+        proofHex: req.proofHex!,
         nowMs: now,
       });
       expect(matched.status).toBe('ok');

@@ -1,7 +1,6 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+﻿import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import {
-  ArrowLeft,
   Bell,
   BellOff,
   ChevronDown,
@@ -49,8 +48,10 @@ import {
   parsePublicKeyFingerprint,
   randomRoomId,
   sha256Hex,
+  signPeerRelayEnvelope,
+  verifyPeerRelayEnvelope,
 } from './engine/crypto';
-import { generateJoinCode } from './engine/joinCode';
+import { deriveBlindedJoinCodeTag, generateJoinCode } from './engine/joinCode';
 import { isValidEcP256PublicJwk, sameEcPublicKey } from './engine/keyExchange';
 import { signMessage, verifyMessage } from './engine/messageAuth';
 import {
@@ -86,9 +87,12 @@ import {
 } from './engine/collaborationSync';
 import {
   HOST_APPROVAL_TTL_MS,
+  JOIN_CHALLENGE_TTL_MS,
   applyKeyRotation,
   applySelfRemovalNotice,
   buildJoinAcceptPacket,
+  buildJoinAuthPacket,
+  buildJoinChallengePacket,
   buildJoinRejectPacket,
   buildKeyRotateAckPacket,
   buildMemberJoinedPacket,
@@ -99,6 +103,7 @@ import {
   getPendingRotationPacketsForRetry,
   markRotationAcked,
   verifyAndUnwrapJoinAccept,
+  verifyJoinChallengePacket,
   verifyJoinRejectPacket,
   verifyKeyRotateAckPacket,
   verifyKeyRotation,
@@ -118,7 +123,9 @@ import {
   JOIN_REPLAY_TTL_MS,
   JoinAttemptRateLimiter,
   authenticateIncomingJoinAccept,
+  processIncomingJoinAuth,
   processIncomingJoinRequest,
+  processIncomingJoinRequestV2,
 } from './engine/joinSecurity';
 import {
   AuthenticatedReplayCache,
@@ -133,7 +140,6 @@ import {
   buildFileChunkReqPacket,
   encryptAndSignFileChunk,
   runWithConcurrency,
-  saveTextExportWithPicker,
   saveVerifiedFileWithPicker,
   validateIncomingFileOfferMetadata,
   validateOutgoingFileCandidate,
@@ -151,15 +157,14 @@ import {
   DEFAULT_NOTIFICATION_PREFS,
   buildDesktopNotificationPayload,
 } from './engine/notifications';
-import { createRoomInviteUri } from './engine/qrInvite';
 import {
   createInitialWorkspace,
   DISCOVERABLE_LAN_ROOMS,
   INITIAL_DIAGNOSTICS,
 } from './engine/seed';
 import {
-  acquireLanMulticastLock,
   announceNativeRendezvous,
+  checkNativeRendezvousHealth,
   clearNativeWorkspace,
   configureNativeP2pRelay,
   deleteNativeRoomFts,
@@ -167,26 +172,21 @@ import {
   getNativePeerConnections,
   getNativeRuntimeInfo,
   indexNativeMessageFts,
-  isAndroidRuntime,
   isTauriRuntime,
   listNativeWindowsAdapters,
   loadNativeWorkspaceResult,
   lookupNativeRendezvousPeer,
   lookupNativeRendezvousRoom,
   notifyNativeNetworkChanged,
-  retryNativeVaultUnlock,
   saveNativeWorkspaceResult,
   setNativeResourceProfile,
-  setTransferForegroundService,
-  showAndroidNotification,
   subscribeCliFileOffers,
-  subscribeNativeLifecycle,
   subscribeNativeNetworkChanged,
   subscribeNativeP2pStatus,
-  subscribeTransferServiceStatus,
   syncNativePeerRelayMembers,
   takeCliStagedFile,
   validateNativeLocalhostShare,
+  evaluateNativePeerRelay,
   type NativeRuntimeInfo,
   type RelayConfig,
 } from './engine/tauriBridge';
@@ -195,13 +195,20 @@ import {
   computeEffectivePresenceTimeouts,
   type PeerTransportSnapshot,
   type ResourceProfile,
+  type TransportPathKind,
 } from './engine/transport';
+import { PendingControlQueue } from './engine/pendingControl';
 import {
   PeerEndpointDirectory,
   RENDEZVOUS_DEFAULT_TTL_MS,
+  buildRendezvousRoomTags,
   deriveBlindedRoomTag,
+  getConfiguredDefaultRendezvousEndpoint,
+  isJoinAcceptDelivered,
   sanitizeDirectSocketAddrs,
-  validateCustomCaPem,
+  selectHostAnnouncement,
+  selectRoomsForRendezvousDiscovery,
+  validateCustomCaPemInput,
   validateRendezvousServerHostPort,
 } from './engine/rendezvous';
 import {
@@ -244,6 +251,13 @@ import {
   recordDrop,
   recordSequence,
 } from './engine/sync';
+import { forwardMessages, type ForwardingRequest } from './engine/syncHandler';
+import {
+  PeerRelayForwarder,
+  buildRelayReceiptPacket,
+  verifyRelayReceiptPacket,
+  type RelayDisposition,
+} from './engine/peerRelayForwarder';
 import {
   FILE_CHUNK_CONCURRENCY,
   FILE_CHUNK_PIPELINE_LOW_WATER,
@@ -253,6 +267,7 @@ import {
   type AuthorId,
   type DiagnosticsCounters,
   type DiscoveryStage,
+  type Epoch,
   type LocalIdentity,
   type Member,
   type Message,
@@ -279,6 +294,8 @@ type ScreenKind =
   | 'settings';
 
 const STORAGE_KEY = 'devchat-workspace-v1';
+/** Minimum gap between rendezvous refreshes for one peer's P2P hint. */
+const PEER_HINT_REFRESH_INTERVAL_MS = 30_000;
 
 interface PersistedWorkspace {
   theme: 'dark' | 'light';
@@ -290,7 +307,13 @@ interface PersistedWorkspace {
   secretScanPrefs?: SecretScanPreferences;
   relayConfig?: RelayConfig;
   rendezvousServer?: string;
-  rendezvousCaPem?: string;
+  rendezvousCustomCaPem?: string;
+}
+
+interface PeerEndpointHint {
+  endpointId: string;
+  relayUrl?: string;
+  directAddrs?: string[];
 }
 
 const CODE_LANGUAGES = [
@@ -309,129 +332,6 @@ const CODE_LANGUAGES = [
   'diff',
   'plaintext',
 ];
-
-export interface PeerEndpointHint {
-  endpointId: string;
-  relayUrl?: string;
-  directAddrs?: string[];
-}
-
-async function fanoutControlP2p(
-  mesh: BrowserLanMesh | null | undefined,
-  packet: LanWirePacket,
-  peerEndpoints: Record<string, PeerEndpointHint>,
-  targetIds?: string[],
-): Promise<{
-  attempted: number;
-  delivered: number;
-  firstOkResult?: LanSendResult;
-  lastError?: string;
-}> {
-  if (!mesh || !isTauriRuntime()) {
-    return { attempted: 0, delivered: 0 };
-  }
-  const ids = targetIds ?? Object.keys(peerEndpoints);
-  const tasks: Array<Promise<LanSendResult>> = [];
-  for (const id of ids) {
-    const ep = peerEndpoints[id];
-    if (!ep) continue;
-    const directAddrs = sanitizeDirectSocketAddrs(ep.directAddrs);
-    tasks.push(
-      mesh.sendP2p({
-        authorId: id,
-        endpointId: ep.endpointId,
-        directAddrs,
-        relayUrl: ep.relayUrl ?? null,
-        lane: 'control',
-        packet,
-      }),
-    );
-  }
-  if (tasks.length === 0) {
-    return { attempted: 0, delivered: 0 };
-  }
-  const results = await Promise.all(tasks);
-  let delivered = 0;
-  let firstOkResult: LanSendResult | undefined;
-  let lastError: string | undefined;
-  for (const res of results) {
-    if (res.ok) {
-      delivered += 1;
-      if (!firstOkResult) firstOkResult = res;
-    } else if (res.error) {
-      lastError = res.error;
-    }
-  }
-  return { attempted: tasks.length, delivered, firstOkResult, lastError };
-}
-
-async function sendControlAndDataAcrossTransports(params: {
-  mesh: BrowserLanMesh;
-  packet: LanWirePacket;
-  room: RoomData;
-  selfId: AuthorId;
-  peerEndpoints: Record<string, PeerEndpointHint>;
-  remoteTargetIds?: string[];
-}): Promise<LanSendResult> {
-  const lanRes = await params.mesh.send(params.packet);
-  if (!isTauriRuntime()) {
-    return lanRes;
-  }
-  const targets =
-    params.remoteTargetIds ??
-    Object.values(params.room.members)
-      .filter((m) => m.id !== params.selfId && m.status === 'active')
-      .map((m) => m.id);
-  const p2pRes = await fanoutControlP2p(
-    params.mesh,
-    params.packet,
-    params.peerEndpoints,
-    targets,
-  );
-  if (p2pRes.firstOkResult) {
-    return p2pRes.firstOkResult;
-  }
-  if (p2pRes.attempted > 0 && !lanRes.ok) {
-    return {
-      ok: false,
-      reason: 'transport_error',
-      serializedBytes: lanRes.serializedBytes,
-      error: p2pRes.lastError ?? lanRes.error,
-    };
-  }
-  if (
-    p2pRes.attempted > 0 &&
-    p2pRes.delivered === 0 &&
-    getConnectedPeerCount(params.room, params.selfId) === 0
-  ) {
-    return {
-      ok: false,
-      reason: 'transport_error',
-      serializedBytes: lanRes.serializedBytes,
-      error: p2pRes.lastError ?? 'Peer is unreachable on LAN, direct P2P, and relay paths.',
-    };
-  }
-  return lanRes;
-}
-
-function sendControlEverywhere(
-  mesh: BrowserLanMesh | null | undefined,
-  packet: LanWirePacket,
-  peerEndpoints: Record<string, PeerEndpointHint>,
-  targetIds?: string[],
-): void {
-  if (!mesh) return;
-  void mesh.send(packet);
-  void fanoutControlP2p(mesh, packet, peerEndpoints, targetIds);
-}
-
-function hashNotificationTag(tag: string): number {
-  let h = 41700;
-  for (let i = 0; i < tag.length; i += 1) {
-    h = (h * 31 + tag.charCodeAt(i)) | 0;
-  }
-  return Math.abs(h) + 1000;
-}
 
 export default function App() {
   const [ready, setReady] = useState(false);
@@ -466,8 +366,6 @@ export default function App() {
   };
 
   const collabPublishQueueRef = useRef<Map<RoomId, Promise<void>>>(new Map());
-  const androidForegroundRef = useRef(true);
-  const prevActiveTransferIdsRef = useRef<Set<string>>(new Set());
   const nextCollabSeqRef = useRef<Record<RoomId, number>>({});
   const pendingCollabWireRef = useRef<
     Record<RoomId, Array<{ senderId: AuthorId; wireEvent: LanWireCollabEvent }>>
@@ -548,11 +446,12 @@ export default function App() {
         setComposerNotice(null);
 
         if (!stateRef.current.allPeersOffline && meshRef.current) {
-          const sendRes = await meshRef.current.send(created.packet);
-          const roomTargets = Object.values(baseRoom.members)
-            .filter((m) => m.id !== me.authorId && m.status === 'active')
-            .map((m) => m.id);
-          fanoutControlP2p(meshRef.current, created.packet, peerP2pEndpointsRef.current, roomTargets);
+          const sendRes = await sendControlAndDataAcrossTransports(
+            meshRef.current,
+            baseRoom,
+            me.authorId,
+            created.packet,
+          );
           if (!sendRes.ok) {
             setComposerNotice(
               `Saved pin/task change locally, but LAN broadcast failed (${sendRes.error}); peers will catch up on reconnect.`,
@@ -624,10 +523,7 @@ export default function App() {
   const [syncingRooms, setSyncingRooms] = useState<Record<RoomId, boolean>>({});
 
   // UI overlays & composer state
-  const [rightPanelOpen, setRightPanelOpen] = useState(() =>
-    typeof window !== 'undefined' ? window.innerWidth >= 960 : true,
-  );
-  const [mobileChatOpen, setMobileChatOpen] = useState(false);
+  const [rightPanelOpen, setRightPanelOpen] = useState(true);
   const [rightPanelTab, setRightPanelTab] = useState<'info' | 'pins' | 'files'>('info');
   const [roomHeaderMenuOpen, setRoomHeaderMenuOpen] = useState(false);
   const [selectedFileId, setSelectedFileId] = useState<string | null>(null);
@@ -668,6 +564,34 @@ export default function App() {
         canonicalCode: string;
         expectedHostFingerprint: string | null;
         cancelTimeout?: () => void;
+        /** v2 SPAKE2 join state captured from the verified `join_challenge`. */
+        pake?: {
+          roomId: RoomId;
+          epoch: Epoch;
+          hostNonceHex: string;
+          joinerShareHex: string;
+          hostShareHex: string;
+          joinerSharedPointHex: string;
+        };
+      }
+    >
+  >(new Map());
+  // Host-side pending SPAKE2 challenges keyed `${joinerId}:${requestId}`.
+  const pendingJoinChallengesRef = useRef<
+    Map<
+      string,
+      {
+        roomId: RoomId;
+        epoch: Epoch;
+        joinerId: AuthorId;
+        request: JoinRequestPacket;
+        hostNonceHex: string;
+        hostSecretScalarHex: string;
+        hostShareHex: string;
+        joinerFingerprint: string;
+        expiresAtMs: number;
+        /** Host confirmation MAC to attach to the approved `join_accept`. */
+        keyConfirmBHex?: string;
       }
     >
   >(new Map());
@@ -683,6 +607,8 @@ export default function App() {
       joinerFingerprint: string;
       receivedAtMs: number;
       expiresAtMs: number;
+      /** True when the request arrived over P2P (cross-network), not LAN. */
+      viaP2p?: boolean;
     }>
   >([]);
   // Joiner-side pending host public-key fingerprint confirmation prior to admitting keys.
@@ -701,6 +627,14 @@ export default function App() {
   const retryingMessagesRef = useRef<Set<string>>(new Set());
   // Per-room lock preventing concurrent member removals / key rotations.
   const removingRoomsRef = useRef<Set<RoomId>>(new Set());
+  // Bounded relay-side forwarding queue: accepted encrypted frames awaiting a
+  // reachable final recipient, with bounded retries. Never a message store.
+  const relayForwarderRef = useRef<PeerRelayForwarder>(new PeerRelayForwarder());
+  // Frames this peer originated via peer relay, for matching relay receipts.
+  const relayedFramesRef = useRef<Map<string, { roomId: RoomId; targetId: AuthorId }>>(new Map());
+  // Throttles coordinated hole-punch dials: one proactive hello per author per
+  // discovery window.
+  const proactiveDialAtByAuthorRef = useRef<Map<AuthorId, number>>(new Map());
   // Serializes async workspace encryption & persistence writes to prevent stale overwrites.
   const persistQueueRef = useRef<Promise<void>>(Promise.resolve());
   // Encrypted LAN file transfer session manager and UI snapshot state.
@@ -737,31 +671,31 @@ export default function App() {
   const nativeRelayUrlRef = useRef<string | null>(null);
   nativeRelayUrlRef.current = nativeRuntimeInfo?.relayUrls?.[0] ?? null;
   const nativeDirectAddrsRef = useRef<string[]>([]);
-  nativeDirectAddrsRef.current = sanitizeDirectSocketAddrs(nativeRuntimeInfo?.directAddrs);
-  const peerEndpointDirectoryRef = useRef<PeerEndpointDirectory>(new PeerEndpointDirectory());
+  nativeDirectAddrsRef.current = nativeRuntimeInfo?.directAddrs ?? [];
   const peerP2pEndpointsRef = useRef<Record<AuthorId, PeerEndpointHint>>({});
+  const peerEndpointDirectoryRef = useRef(new PeerEndpointDirectory());
+  const pendingJoinEndpointHintsRef = useRef<Record<AuthorId, string>>({});
+  const pendingControlQueueRef = useRef(new PendingControlQueue());
+  const pendingControlFlushTimerRef = useRef<number | null>(null);
+  const peerHintRefreshAtRef = useRef<Record<AuthorId, number>>({});
+  const lastPeerHintDiscoveryAtRef = useRef(0);
+  const requestPeerHintDiscoveryRef = useRef<() => void>(() => {});
   const [relayConfigState, setRelayConfigState] = useState<RelayConfig>({
     mode: 'default_public',
     customRelayUrls: [],
   });
-  const envDefaultRendezvous =
-    typeof import.meta !== 'undefined' &&
-    import.meta.env &&
-    typeof import.meta.env.VITE_DEVCHAT_RENDEZVOUS_URL === 'string'
-      ? validateRendezvousServerHostPort(import.meta.env.VITE_DEVCHAT_RENDEZVOUS_URL) ?? ''
-      : '';
-  const [rendezvousServer, setRendezvousServer] = useState<string>(envDefaultRendezvous);
-  const [rendezvousCaPem, setRendezvousCaPem] = useState<string>('');
-  const [rendezvousStatus, setRendezvousStatus] = useState<string | null>(
-    envDefaultRendezvous ? `Configured (${envDefaultRendezvous}, awaiting endpoint)` : null,
-  );
+
+  const [rendezvousServer, setRendezvousServer] = useState<string>('');
+  const [rendezvousCustomCaPem, setRendezvousCustomCaPem] = useState<string>('');
+  const [rendezvousStatus, setRendezvousStatus] = useState<string | null>(null);
+  const lastRendezvousAnnounceAtRef = useRef<number>(0);
+  const lastRendezvousSignatureRef = useRef<string>('');
+  const lastRendezvousLookupAtRef = useRef<number>(0);
+  const rendezvousRoomCursorRef = useRef<number>(0);
+  const rendezvousCooldownUntilRef = useRef<number>(0);
   const lastNetworkTransitionAtRef = useRef<number>(0);
   const lastResumeAtRef = useRef<number>(0);
-  const lastRendezvousAnnounceAtRef = useRef<number>(0);
-  const lastWatcherAnnounceAtRef = useRef<number>(0);
-  const rendezvousBackoffMsRef = useRef<number>(0);
-  const rendezvousNextAllowedAtRef = useRef<number>(0);
-  const rendezvousLookupCooldownRef = useRef<Map<string, number>>(new Map());
+  const prevLanInterfaceSigRef = useRef<string>('');
   const [resourceProfile, setResourceProfile] = useState<ResourceProfile>('good_network');
   const [peerTransportSnapshots, setPeerTransportSnapshots] = useState<PeerTransportSnapshot[]>([]);
   const [nativeAdapters, setNativeAdapters] = useState<NetworkInterfaceCandidate[] | null>(null);
@@ -771,7 +705,7 @@ export default function App() {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
 
-  // Refs for fresh state inside BroadcastChannel callback
+  // Refs for fresh state inside BroadcastChannel & timer callbacks
   const stateRef = useRef({
     identity,
     rooms,
@@ -783,7 +717,8 @@ export default function App() {
     secretScanPrefs,
     relayConfigState,
     rendezvousServer,
-    rendezvousCaPem,
+    rendezvousCustomCaPem,
+    resourceProfile,
   });
   stateRef.current = {
     identity,
@@ -796,7 +731,8 @@ export default function App() {
     secretScanPrefs,
     relayConfigState,
     rendezvousServer,
-    rendezvousCaPem,
+    rendezvousCustomCaPem,
+    resourceProfile,
   };
 
   // Apply theme to document root
@@ -866,32 +802,6 @@ export default function App() {
         saveNative: saveNativeWorkspaceResult,
       });
       if (isCancelled?.()) return;
-
-      if (result.status === 'recovery_required') {
-        setStorageRecovery({
-          reason: result.reason,
-          message: result.message,
-          dataPreserved: result.dataPreserved,
-        });
-        setIdentity(null);
-        setReady(true);
-        return;
-      }
-
-      if (isTauriRuntime()) {
-        const runtimeInfo = await getNativeRuntimeInfo();
-        if (isCancelled?.()) return;
-        if (runtimeInfo?.vaultError) {
-          setStorageRecovery({
-            reason: 'native_storage_error',
-            message: runtimeInfo.vaultError,
-            dataPreserved: true,
-          });
-          setIdentity(null);
-          setReady(true);
-          return;
-        }
-      }
 
       if (result.status === 'ok') {
         const parsed = JSON.parse(result.workspaceJson) as PersistedWorkspace;
@@ -992,33 +902,22 @@ export default function App() {
           setSecretScanPrefs(
             reconciled.workspace.secretScanPrefs ?? DEFAULT_SECRET_SCAN_PREFS,
           );
-          const restoredRelayCfg: RelayConfig =
-            reconciled.workspace.relayConfig &&
-            (reconciled.workspace.relayConfig.mode === 'disabled' ||
-              reconciled.workspace.relayConfig.mode === 'custom' ||
-              reconciled.workspace.relayConfig.mode === 'default_public')
-              ? {
-                  mode: reconciled.workspace.relayConfig.mode,
-                  customRelayUrls: Array.isArray(reconciled.workspace.relayConfig.customRelayUrls)
-                    ? reconciled.workspace.relayConfig.customRelayUrls
-                    : [],
-                }
-              : { mode: 'default_public', customRelayUrls: [] };
-          setRelayConfigState(restoredRelayCfg);
-          if (
-            isTauriRuntime() &&
-            (restoredRelayCfg.mode !== 'default_public' || restoredRelayCfg.customRelayUrls.length > 0)
-          ) {
-            void configureNativeP2pRelay(restoredRelayCfg);
+          const restoredRelay: RelayConfig = reconciled.workspace.relayConfig ?? {
+            mode: 'default_public',
+            customRelayUrls: [],
+          };
+          setRelayConfigState(restoredRelay);
+          if (isTauriRuntime() && restoredRelay.mode !== 'default_public') {
+            void configureNativeP2pRelay(restoredRelay);
           }
-          const restoredRendezvous = reconciled.workspace.rendezvousServer
-            ? validateRendezvousServerHostPort(reconciled.workspace.rendezvousServer) ?? ''
-            : envDefaultRendezvous;
+          const restoredRendezvous =
+            validateRendezvousServerHostPort(reconciled.workspace.rendezvousServer ?? '') ??
+            getConfiguredDefaultRendezvousEndpoint();
           setRendezvousServer(restoredRendezvous);
-          const restoredCaPem = reconciled.workspace.rendezvousCaPem
-            ? validateCustomCaPem(reconciled.workspace.rendezvousCaPem) ?? ''
-            : '';
-          setRendezvousCaPem(restoredCaPem);
+          const restoredCa = validateCustomCaPemInput(
+            reconciled.workspace.rendezvousCustomCaPem ?? '',
+          );
+          setRendezvousCustomCaPem(restoredCa.ok ? restoredCa.pem : '');
           setIdentity({
             ...reconciled.workspace.identity,
             listenAddr: sanitizePersistedListenAddr(reconciled.workspace.identity.listenAddr),
@@ -1049,6 +948,16 @@ export default function App() {
         return;
       }
 
+      if (result.status === 'recovery_required') {
+        setStorageRecovery({
+          reason: result.reason,
+          message: result.message,
+          dataPreserved: result.dataPreserved,
+        });
+        setIdentity(null);
+        setReady(true);
+        return;
+      }
     } catch (err) {
       if (isCancelled?.()) return;
       setStorageRecovery({
@@ -1085,6 +994,673 @@ export default function App() {
     };
   }, [runWorkspaceBoot]);
 
+  const buildSelfHelloPacket = useCallback(
+    (me: LocalIdentity, activeRooms: RoomData[]): LanWirePacket => {
+      const directAddrs = sanitizeDirectSocketAddrs(nativeDirectAddrsRef.current);
+      return {
+        type: 'hello',
+        senderId: me.authorId,
+        displayName: me.displayName,
+        roomIds: activeRooms.map((r) => r.roomId).slice(0, MAX_HELLO_ROOMS),
+        publicKeyJwk: me.publicKeyJwk,
+        ...(nativeBulkTcpPortRef.current ? { bulkTcpPort: nativeBulkTcpPortRef.current } : {}),
+        ...(nativeEndpointIdRef.current ? { endpointId: nativeEndpointIdRef.current } : {}),
+        ...(nativeRelayUrlRef.current ? { relayUrl: nativeRelayUrlRef.current } : {}),
+        ...(directAddrs.length > 0 ? { directAddrs } : {}),
+      };
+    },
+    [],
+  );
+
+  const getP2pHintForPeer = useCallback((authorId: AuthorId): PeerEndpointHint | undefined => {
+    const cached = peerP2pEndpointsRef.current[authorId];
+    const dirEntry = peerEndpointDirectoryRef.current.getCandidate(authorId);
+    if (!cached && !dirEntry) return undefined;
+    const endpointId = dirEntry?.endpointId ?? cached?.endpointId;
+    if (!endpointId) return undefined;
+    const relayUrl = dirEntry?.relayUrl ?? cached?.relayUrl;
+    const directAddrs = sanitizeDirectSocketAddrs([
+      ...(dirEntry?.directAddrs ?? []),
+      ...(cached?.directAddrs ?? []),
+    ]);
+    return {
+      endpointId,
+      ...(relayUrl ? { relayUrl } : {}),
+      ...(directAddrs.length > 0 ? { directAddrs } : {}),
+    };
+  }, []);
+
+  // One rendezvous lookup per peer per interval fills in a hint that is missing
+  // its reachable addresses; without it `connect_and_send` has nothing to dial.
+  const refreshPeerP2pHint = useCallback(
+    async (authorId: AuthorId): Promise<PeerEndpointHint | undefined> => {
+      const current = getP2pHintForPeer(authorId);
+      if (!isTauriRuntime() || !current?.endpointId) return current;
+      if (sanitizeDirectSocketAddrs(current.directAddrs).length > 0) return current;
+      const now = Date.now();
+      if ((peerHintRefreshAtRef.current[authorId] ?? 0) + PEER_HINT_REFRESH_INTERVAL_MS > now) {
+        return current;
+      }
+      peerHintRefreshAtRef.current[authorId] = now;
+      const serverAddr = validateRendezvousServerHostPort(stateRef.current.rendezvousServer);
+      if (!serverAddr) return current;
+      const ann = await lookupNativeRendezvousPeer(
+        serverAddr,
+        current.endpointId,
+        stateRef.current.rendezvousCustomCaPem,
+      );
+      if (
+        !ann ||
+        ann.authorId !== authorId ||
+        ann.endpointId !== current.endpointId ||
+        ann.expiresAtMs <= Date.now()
+      ) {
+        return current;
+      }
+      const upserted = peerEndpointDirectoryRef.current.upsertRendezvousAnnouncement({
+        announcement: ann,
+        expectedEndpointByAuthor: new Map([[authorId, current.endpointId]]),
+        nowMs: Date.now(),
+      });
+      if (!upserted.accepted || !upserted.candidate) return current;
+      peerP2pEndpointsRef.current[authorId] = {
+        endpointId: upserted.candidate.endpointId,
+        ...(upserted.candidate.relayUrl ? { relayUrl: upserted.candidate.relayUrl } : {}),
+        ...(upserted.candidate.directAddrs.length > 0
+          ? { directAddrs: upserted.candidate.directAddrs }
+          : {}),
+      };
+      return getP2pHintForPeer(authorId);
+    },
+    [getP2pHintForPeer],
+  );
+
+  const schedulePendingControlFlushRef = useRef<(delayMs?: number) => void>(() => {});
+
+  const flushPendingControl = useCallback(async (): Promise<number> => {
+    const mesh = meshRef.current;
+    if (!mesh || !isTauriRuntime() || stateRef.current.allPeersOffline) {
+      // Keep the outbox bounded even while delivery is paused.
+      pendingControlQueueRef.current.pruneExpired(Date.now());
+      return 0;
+    }
+    const due = pendingControlQueueRef.current.due(Date.now());
+    if (due.length === 0) {
+      const nextDueAtMs = pendingControlQueueRef.current.nextDueAtMs();
+      if (nextDueAtMs !== null) {
+        schedulePendingControlFlushRef.current(Math.max(500, nextDueAtMs - Date.now()));
+      }
+      return 0;
+    }
+
+    let delivered = 0;
+    let needsHintDiscovery = false;
+    await Promise.all(
+      due.map(async (entry) => {
+        const hinted = await refreshPeerP2pHint(entry.targetId);
+        const directAddrs = sanitizeDirectSocketAddrs(hinted?.directAddrs);
+        if (!hinted?.endpointId || directAddrs.length === 0) {
+          needsHintDiscovery = true;
+          // No hint/address means no dial was attempted; defer instead of
+          // spending retry budget so a slow rendezvous reply still gets a
+          // fair chance.
+          pendingControlQueueRef.current.defer(entry.key, Date.now());
+          return;
+        }
+        const res = await mesh.sendP2p({
+          authorId: entry.targetId,
+          endpointId: hinted.endpointId,
+          relayUrl: hinted.relayUrl ?? null,
+          directAddrs,
+          lane: 'control',
+          packet: entry.packet,
+        });
+        if (res.ok) {
+          delivered += 1;
+          pendingControlQueueRef.current.remove(entry.key);
+        } else {
+          pendingControlQueueRef.current.markAttempt(entry.key, Date.now());
+        }
+      }),
+    );
+
+    if (needsHintDiscovery) {
+      requestPeerHintDiscoveryRef.current();
+    }
+    const nextDueAtMs = pendingControlQueueRef.current.nextDueAtMs();
+    if (nextDueAtMs !== null) {
+      schedulePendingControlFlushRef.current(Math.max(500, nextDueAtMs - Date.now()));
+    }
+    return delivered;
+  }, [refreshPeerP2pHint]);
+
+  schedulePendingControlFlushRef.current = (delayMs = 2_000) => {
+    if (pendingControlFlushTimerRef.current !== null) return;
+    pendingControlFlushTimerRef.current = window.setTimeout(() => {
+      pendingControlFlushTimerRef.current = null;
+      void flushPendingControl();
+    }, delayMs);
+  };
+
+  // Forward messages from one peer to another (peer-to-peer forwarding)
+  const forwardMessagesBetweenPeers = useCallback(async (
+    roomId: RoomId,
+    sourcePeerId: AuthorId,
+    targetPeerId: AuthorId,
+    messageIds: string[],
+  ): Promise<{ forwarded: number; failed: number }> => {
+    const room = stateRef.current.rooms[roomId];
+    if (!room) return { forwarded: 0, failed: messageIds.length };
+
+    const mesh = meshRef.current;
+    if (!mesh || !isTauriRuntime()) return { forwarded: 0, failed: messageIds.length };
+
+    const request: ForwardingRequest = {
+      sourcePeerId,
+      targetPeerId,
+      roomId,
+      messageIds,
+    };
+
+    const result = await forwardMessages(room, request, async (targetId, packet) => {
+      const hint = getP2pHintForPeer(targetId);
+      if (!hint?.endpointId) {
+        return { ok: false, reason: 'transport_error', error: 'no peer hint' };
+      }
+      const directAddrs = sanitizeDirectSocketAddrs(hint.directAddrs);
+      if (directAddrs.length === 0) {
+        return { ok: false, reason: 'transport_error', error: 'no direct addrs' };
+      }
+      return mesh.sendP2p({
+        authorId: targetId,
+        endpointId: hint.endpointId,
+        relayUrl: hint.relayUrl ?? null,
+        directAddrs,
+        lane: 'control',
+        packet,
+      });
+    });
+    return result;
+  }, [getP2pHintForPeer]);
+
+  const queuePendingControl = useCallback((packet: LanWirePacket, targetId: AuthorId): boolean => {
+    const entry = pendingControlQueueRef.current.enqueue(packet, targetId, Date.now());
+    if (!entry) return false;
+    schedulePendingControlFlushRef.current();
+    return true;
+  }, []);
+
+  // Peer relay send: when direct P2P fails, try to send via an eligible relay peer
+  const sendViaPeerRelay = useCallback(
+    async (
+      mesh: BrowserLanMesh,
+      room: RoomData,
+      senderId: AuthorId,
+      targetId: AuthorId,
+      packet: LanWirePacket,
+    ): Promise<{ ok: boolean; relayPeerId?: string; error?: string }> => {
+      if (!isTauriRuntime()) return { ok: false, error: 'Tauri runtime unavailable' };
+      if (!identity) return { ok: false, error: 'Local identity unavailable' };
+      
+      // Find eligible relay peers: active desktop members in the same room (not sender, not target)
+      const relayCandidates = Object.values(room.members).filter((m) => 
+        m.id !== senderId && 
+        m.id !== targetId && 
+        m.status === 'active'
+      );
+      
+      if (relayCandidates.length === 0) {
+        return { ok: false, error: 'No eligible relay peers in room' };
+      }
+      
+      // Try each relay candidate until one works
+      for (const relayPeer of relayCandidates) {
+        // Check if relay peer has a P2P hint
+        const relayHint = getP2pHintForPeer(relayPeer.id);
+        if (!relayHint?.endpointId) continue;
+
+        const directAddrs = sanitizeDirectSocketAddrs(relayHint.directAddrs);
+        if (directAddrs.length === 0) continue;
+
+        const unsigned = {
+          version: 1,
+          roomId: room.roomId,
+          senderId,
+          targetId,
+          relayPeerId: relayPeer.id,
+          hopCount: 1,
+          frameId: `${senderId}:${targetId}:${Date.now()}:${Math.random().toString(36).slice(2, 9)}`,
+          opaquePayloadJson: JSON.stringify(packet),
+          epoch: room.currentEpoch ?? 1,
+        };
+
+        try {
+          // Sign the envelope with the sender's identity key so the relay can
+          // authenticate the origin before forwarding it.
+          const signatureHex = await signPeerRelayEnvelope(identity!.privateKeyJwk, unsigned);
+          const relayPacket: LanWirePacket = {
+            type: 'peer_relay',
+            ...unsigned,
+            signatureHex,
+          };
+          const res = await mesh.sendP2p({
+            authorId: relayPeer.id,
+            endpointId: relayHint.endpointId,
+            relayUrl: relayHint.relayUrl ?? null,
+            directAddrs,
+            lane: 'control',
+            packet: relayPacket,
+          });
+          if (res.ok) {
+            // Track the frame so the relay's signed receipt can be matched to
+            // this origin. Acceptance is NOT delivery: the message stays in
+            // 'sent' until the recipient's authenticated ACK arrives.
+            relayedFramesRef.current.set(unsigned.frameId, {
+              roomId: room.roomId,
+              targetId,
+            });
+            if (relayedFramesRef.current.size > 128) {
+              const oldest = relayedFramesRef.current.keys().next();
+              if (!oldest.done) relayedFramesRef.current.delete(oldest.value);
+            }
+            return { ok: true, relayPeerId: relayPeer.id };
+          }
+        } catch {
+          // Try the next relay candidate.
+        }
+      }
+      
+      return { ok: false, error: 'All relay candidates failed' };
+    },
+    [getP2pHintForPeer, identity],
+  );
+
+  const fanoutControlP2p = useCallback(
+    async (
+      mesh: BrowserLanMesh,
+      targets: AuthorId[],
+      packet: LanWirePacket,
+      excludePeerId?: AuthorId,
+    ): Promise<{
+      attempted: number;
+      delivered: number;
+      pending: number;
+      relayed: number;
+      lastPathKind?: TransportPathKind;
+    }> => {
+      if (!isTauriRuntime() || stateRef.current.allPeersOffline) {
+        return { attempted: 0, delivered: 0, pending: 0, relayed: 0 };
+      }
+      const selfId = stateRef.current.identity?.authorId;
+      if (!selfId) {
+        return { attempted: 0, delivered: 0, pending: 0, relayed: 0 };
+      }
+      const uniqueTargets = Array.from(new Set(targets)).filter(
+        (id) => id !== excludePeerId && id !== selfId,
+      );
+      let attempted = 0;
+      let delivered = 0;
+      let pending = 0;
+      let relayed = 0;
+      let lastPathKind: TransportPathKind | undefined;
+      // Without a rendezvous directory a missing hint can never be filled, so
+      // hold-on-to-it queueing would only collect dead entries. LAN delivery
+      // (the preferred path) still happens in that configuration.
+      const canDiscoverHints = Boolean(
+        validateRendezvousServerHostPort(stateRef.current.rendezvousServer),
+      );
+      
+      // Relay only through members of the room this packet belongs to. Control
+      // packets such as `hello` carry no room, so fall back to a room with
+      // active remote members.
+      const packetRoomId =
+        'roomId' in packet
+          ? packet.roomId
+          : 'summary' in packet && packet.summary && 'roomId' in packet.summary
+            ? (packet.summary as { roomId?: string }).roomId
+            : undefined;
+      const activeRoom = packetRoomId
+        ? stateRef.current.rooms[packetRoomId]
+        : Object.values(stateRef.current.rooms).find(
+            (r) => Object.values(r.members).some((m) => m.id !== selfId && m.status === 'active'),
+          );
+      
+      await Promise.all(
+        uniqueTargets.map(async (peerId) => {
+          let hint = getP2pHintForPeer(peerId);
+          if (!hint?.endpointId) {
+            if (!canDiscoverHints) return;
+            // Never drop a control packet because the hint has not arrived yet:
+            // keep it queued and ask discovery to fill in the gap.
+            if (queuePendingControl(packet, peerId)) pending += 1;
+            return;
+          }
+          if (sanitizeDirectSocketAddrs(hint.directAddrs).length === 0) {
+            hint = (await refreshPeerP2pHint(peerId)) ?? hint;
+          }
+          const directAddrs = sanitizeDirectSocketAddrs(hint.directAddrs);
+          if (directAddrs.length === 0) {
+            // Endpoint known but nothing dialable yet: hold the packet instead
+            // of letting the transport reject it immediately.
+            if (canDiscoverHints && queuePendingControl(packet, peerId)) pending += 1;
+            return;
+          }
+          attempted += 1;
+          const res = await mesh.sendP2p({
+            authorId: peerId,
+            endpointId: hint.endpointId,
+            relayUrl: hint.relayUrl ?? null,
+            directAddrs,
+            lane: 'control',
+            packet,
+          });
+          if (res.ok) {
+            delivered += 1;
+            if (res.transports.nativeP2p) {
+              lastPathKind = res.transports.nativeP2p;
+            }
+          } else {
+            // Direct P2P failed - try peer relay as fallback
+            if (activeRoom) {
+              const relayResult = await sendViaPeerRelay(mesh, activeRoom, selfId, peerId, packet);
+              if (relayResult.ok) {
+                // Relay ACCEPTANCE is tracked separately from delivery:
+                // only the recipient's authenticated ACK establishes delivery.
+                relayed += 1;
+                lastPathKind = 'peer_relay';
+              } else {
+                if (queuePendingControl(packet, peerId)) pending += 1;
+              }
+            } else {
+              if (queuePendingControl(packet, peerId)) pending += 1;
+            }
+          }
+        }),
+      );
+      if (pending > 0) {
+        requestPeerHintDiscoveryRef.current();
+      }
+      return { attempted, delivered, pending, relayed, lastPathKind };
+    },
+    [getP2pHintForPeer, queuePendingControl, refreshPeerP2pHint, sendViaPeerRelay],
+  );
+
+  const sendControlEverywhere = useCallback(
+    async (
+      mesh: BrowserLanMesh | null,
+      packet: LanWirePacket,
+      targetIds: AuthorId[],
+      excludePeerId?: AuthorId,
+    ): Promise<LanSendResult> => {
+      if (!mesh) {
+        return { ok: false, reason: 'transport_error', error: 'Transport mesh is unavailable.' };
+      }
+      const [lanRes, p2pRes] = await Promise.all([
+        mesh.send(packet),
+        fanoutControlP2p(mesh, targetIds, packet, excludePeerId),
+      ]);
+      // LAN stays the preferred path; only fall through to P2P when the local
+      // broadcast did not succeed. A P2P result is reported only when the
+      // transport returned a real path kind, so queued sends cannot masquerade
+      // as a relayed link.
+      if (lanRes.ok) return lanRes;
+      if (p2pRes.delivered > 0 && p2pRes.lastPathKind) {
+        return {
+          ok: true,
+          serializedBytes: lanRes.serializedBytes ?? 0,
+          transports: {
+            broadcastChannel: false,
+            nativeP2p: p2pRes.lastPathKind,
+          },
+        };
+      }
+      if (p2pRes.relayed > 0) {
+        // Handed to a peer relay: reported as 'sent' (awaiting the
+        // recipient's ACK), never as delivery.
+        return {
+          ok: true,
+          serializedBytes: lanRes.serializedBytes ?? 0,
+          transports: {
+            broadcastChannel: false,
+            nativeP2p: 'peer_relay',
+          },
+        };
+      }
+      return lanRes;
+    },
+    [fanoutControlP2p],
+  );
+
+  const sendControlAndDataAcrossTransports = useCallback(
+    async (
+      mesh: BrowserLanMesh,
+      room: RoomData,
+      senderId: AuthorId,
+      packet: LanWirePacket,
+    ): Promise<LanSendResult> => {
+      const targetIds = Object.values(room.members)
+        .filter((m) => m.id !== senderId && m.status === 'active')
+        .map((m) => m.id);
+      
+      return sendControlEverywhere(mesh, packet, targetIds);
+    },
+    [sendControlEverywhere],
+  );
+
+  const runRendezvousRoomDiscovery = useCallback(
+    async (activeRooms: RoomData[], force: boolean = false) => {
+      if (!isTauriRuntime()) return;
+      const me = stateRef.current.identity;
+      if (!me || stateRef.current.allPeersOffline || activeRooms.length === 0) return;
+      const serverAddr = validateRendezvousServerHostPort(stateRef.current.rendezvousServer);
+      if (!serverAddr) return;
+
+      const now = Date.now();
+      const expiredAuthors = peerEndpointDirectoryRef.current.pruneExpiredAuthors(now);
+      for (const expiredId of expiredAuthors) {
+        delete peerP2pEndpointsRef.current[expiredId];
+      }
+      if (!force && now < rendezvousCooldownUntilRef.current) return;
+
+      const needsDiscovery =
+        force ||
+        activeRooms.some((room) =>
+          Object.values(room.members).some(
+            (m) =>
+              m.id !== me.authorId &&
+              m.status === 'active' &&
+              (m.presence !== 'connected' ||
+                peerEndpointDirectoryRef.current.needsRefresh(m.id, now)),
+          ),
+        );
+      if (!needsDiscovery) return;
+      if (!force && now - lastRendezvousLookupAtRef.current < 20_000) return;
+      lastRendezvousLookupAtRef.current = now;
+
+      const authorizedAuthors = new Set<string>();
+      const expectedEndpointByAuthor = new Map<string, string>();
+      for (const room of activeRooms) {
+        for (const m of Object.values(room.members)) {
+          if (m.id !== me.authorId && m.status === 'active') {
+            authorizedAuthors.add(m.id);
+            const knownHint = peerP2pEndpointsRef.current[m.id];
+            if (knownHint?.endpointId) {
+              expectedEndpointByAuthor.set(m.id, knownHint.endpointId);
+            }
+          }
+        }
+      }
+
+      const customCaPem = stateRef.current.rendezvousCustomCaPem;
+      const { batch, nextCursor } = selectRoomsForRendezvousDiscovery(
+        activeRooms,
+        stateRef.current.activeRoomId,
+        rendezvousRoomCursorRef.current,
+      );
+      rendezvousRoomCursorRef.current = nextCursor;
+
+      const roomTagToRoomId = new Map<string, string>();
+      let proactiveDialsThisRound = 0;
+      for (const room of batch) {
+        const tag = await deriveBlindedRoomTag(room.roomId);
+        roomTagToRoomId.set(tag, room.roomId);
+        const announcements = await lookupNativeRendezvousRoom(serverAddr, tag, customCaPem);
+        for (const ann of announcements) {
+          if (ann.authorId === me.authorId) continue;
+          const upserted = peerEndpointDirectoryRef.current.upsertRendezvousAnnouncement({
+            announcement: ann,
+            authorizedAuthors,
+            expectedEndpointByAuthor,
+            roomTagToRoomId,
+            nowMs: Date.now(),
+          });
+          if (upserted.accepted && upserted.candidate) {
+            const isNewDiscovery =
+              !peerP2pEndpointsRef.current[upserted.candidate.authorId];
+            peerP2pEndpointsRef.current[upserted.candidate.authorId] = {
+              endpointId: upserted.candidate.endpointId,
+              ...(upserted.candidate.relayUrl ? { relayUrl: upserted.candidate.relayUrl } : {}),
+              ...(upserted.candidate.directAddrs.length > 0
+                ? { directAddrs: upserted.candidate.directAddrs }
+                : {}),
+            };
+            // Coordinated hole punching: when a room peer is newly discovered,
+            // dial them immediately with an authenticated hello. Their client
+            // dials us the same way on their next discovery round, so both NAT
+            // mappings form inside the same window instead of waiting for user
+            // traffic. Bounded: at most four proactive dials per discovery pass.
+            if (isNewDiscovery && proactiveDialsThisRound < 4) {
+              proactiveDialsThisRound += 1;
+              const lastDial = proactiveDialAtByAuthorRef.current.get(
+                upserted.candidate.authorId,
+              );
+              if (lastDial === undefined || Date.now() - lastDial > 30_000) {
+                proactiveDialAtByAuthorRef.current.set(
+                  upserted.candidate.authorId,
+                  Date.now(),
+                );
+                if (proactiveDialAtByAuthorRef.current.size > 64) {
+                  const oldest = proactiveDialAtByAuthorRef.current.keys().next();
+                  if (!oldest.done) proactiveDialAtByAuthorRef.current.delete(oldest.value);
+                }
+                const dialTargets = activeRooms.some((r) =>
+                  Object.values(r.members).some(
+                    (m) => m.id === upserted.candidate!.authorId && m.status === 'active',
+                  ),
+                )
+                  ? [upserted.candidate.authorId]
+                  : [];
+                if (dialTargets.length > 0) {
+                  void sendControlEverywhere(
+                    meshRef.current,
+                    buildSelfHelloPacket(me, activeRooms),
+                    dialTargets,
+                  );
+                }
+              }
+            }
+            void flushPendingControl();
+          }
+        }
+      }
+    },
+    [flushPendingControl],
+  );
+
+  // Lets the pending-control flush ask for fresh peer announcements without a
+  // direct reference cycle between the two callbacks. Forced discovery is
+  // throttled so a permanently missing hint cannot hammer the directory.
+  requestPeerHintDiscoveryRef.current = () => {
+    const me = stateRef.current.identity;
+    if (!me) return;
+    const now = Date.now();
+    if (now - lastPeerHintDiscoveryAtRef.current < PEER_HINT_REFRESH_INTERVAL_MS) return;
+    lastPeerHintDiscoveryAtRef.current = now;
+    const activeRooms = Object.values(stateRef.current.rooms).filter(
+      (r) => r.members[me.authorId]?.status === 'active',
+    );
+    if (activeRooms.length === 0) return;
+    void runRendezvousRoomDiscovery(activeRooms, true);
+  };
+
+  const runRendezvousAnnounce = useCallback(async (force: boolean = false) => {
+    if (!isTauriRuntime()) return;
+    const me = stateRef.current.identity;
+    if (!me || stateRef.current.allPeersOffline) return;
+    const serverAddr = validateRendezvousServerHostPort(stateRef.current.rendezvousServer);
+    if (!serverAddr) return;
+    const endpointId = nativeEndpointIdRef.current;
+    if (!endpointId) return;
+
+    const now = Date.now();
+    if (!force && now < rendezvousCooldownUntilRef.current) return;
+
+    const activeRooms = Object.values(stateRef.current.rooms).filter(
+      (r) => r.members[me.authorId]?.status === 'active',
+    );
+    const roomTags = await buildRendezvousRoomTags({
+      rooms: activeRooms,
+      selfAuthorId: me.authorId,
+      nowMs: now,
+    });
+    const directAddrs = sanitizeDirectSocketAddrs(nativeDirectAddrsRef.current);
+    const relayUrl = nativeRelayUrlRef.current;
+    const customCaPem = stateRef.current.rendezvousCustomCaPem;
+
+    // Publishing an announcement with no reachable address only teaches peers an
+    // unusable hint. Wait for the transport watcher (LAN interface or STUN
+    // reflexive candidate) to report at least one dialable address.
+    if (directAddrs.length === 0) {
+      setRendezvousStatus('Waiting for a reachable P2P address before announcing.');
+      return;
+    }
+
+    const signature = `${serverAddr}|${customCaPem.length}|${endpointId}|${relayUrl ?? ''}|${directAddrs.join(',')}|${roomTags.join(',')}`;
+
+    if (
+      !force &&
+      signature === lastRendezvousSignatureRef.current &&
+      now - lastRendezvousAnnounceAtRef.current < RENDEZVOUS_DEFAULT_TTL_MS - 45_000
+    ) {
+      return;
+    }
+
+    const res = await announceNativeRendezvous({
+      serverAddr,
+      authorId: me.authorId,
+      directAddrs,
+      roomTags,
+      ttlMs: RENDEZVOUS_DEFAULT_TTL_MS,
+      customCaPem,
+    });
+    if (res.ok) {
+      lastRendezvousSignatureRef.current = signature;
+      lastRendezvousAnnounceAtRef.current = Date.now();
+      rendezvousCooldownUntilRef.current = 0;
+      setRendezvousStatus(
+        `Announced (${res.announcement.directAddrs.length} direct addr${res.announcement.directAddrs.length === 1 ? '' : 's'}) via ${serverAddr}`,
+      );
+    } else {
+      rendezvousCooldownUntilRef.current = Date.now() + 20_000;
+      setRendezvousStatus(
+        `Rendezvous announce failed (${res.error}); LAN & cached paths remain active.`,
+      );
+    }
+  }, []);
+
+  const markAllRoomsForHandoff = useCallback((meId: AuthorId, nowMs: number) => {
+    setRooms((prev) => {
+      let changed = false;
+      const next: Record<RoomId, RoomData> = {};
+      for (const [id, room] of Object.entries(prev)) {
+        const updated = syncCoordinatorRef.current.markConnectedPeersForHandoff(room, meId, nowMs);
+        if (updated !== room) changed = true;
+        next[id] = updated;
+      }
+      return changed ? next : prev;
+    });
+  }, []);
+
   // Live native LAN interface + UDP port polling (tracks Wi-Fi switches and IP changes without hardcoding)
   const refreshLanReachability = useCallback(async () => {
     if (!isTauriRuntime()) return;
@@ -1092,9 +1668,31 @@ export default function App() {
       getNativeRuntimeInfo(),
       listNativeWindowsAdapters(),
     ]);
-    if (info) setNativeRuntimeInfo(info);
-    if (adapters) setNativeAdapters(adapters);
-  }, []);
+    if (info) {
+      setNativeRuntimeInfo(info);
+      if (!stateRef.current.rendezvousServer && info.defaultRendezvousServer) {
+        const validated = validateRendezvousServerHostPort(info.defaultRendezvousServer);
+        if (validated) {
+          setRendezvousServer(validated);
+        }
+      }
+    }
+    if (adapters) {
+      setNativeAdapters(adapters);
+      const sig = `${info?.lanIp ?? ''}|${adapters.map((a) => `${a.name}:${a.ipv4}:${a.isUp}`).join(',')}`;
+      const prevSig = prevLanInterfaceSigRef.current;
+      prevLanInterfaceSigRef.current = sig;
+      if (prevSig && prevSig !== sig) {
+        const now = Date.now();
+        lastNetworkTransitionAtRef.current = now;
+        const me = stateRef.current.identity;
+        if (me) {
+          markAllRoomsForHandoff(me.authorId, now);
+        }
+        void notifyNativeNetworkChanged();
+      }
+    }
+  }, [markAllRoomsForHandoff]);
 
   const refreshLanAndPeerSnapshots = useCallback(async () => {
     await refreshLanReachability();
@@ -1108,44 +1706,133 @@ export default function App() {
     if (!isTauriRuntime()) return;
     void refreshLanAndPeerSnapshots();
     const bootFollowup = window.setTimeout(() => void refreshLanAndPeerSnapshots(), 600);
-    const pollIntervalMs = isAndroidRuntime()
-      ? 120_000
-      : resourceProfile === 'good_network'
-        ? 15_000
-        : 35_000;
-    const interval = window.setInterval(() => void refreshLanAndPeerSnapshots(), pollIntervalMs);
+    const pollIntervalMs = resourceProfile === 'good_network' ? 15_000 : 35_000;
+    const interval = window.setInterval(() => {
+      void refreshLanAndPeerSnapshots();
+      // Periodic safety net: retry queued control messages even if no status
+      // event fires (e.g. the peer hint arrives from a later rendezvous poll).
+      void flushPendingControl();
+    }, pollIntervalMs);
     const onNetworkChange = () => void refreshLanReachability();
     window.addEventListener('focus', onNetworkChange);
     window.addEventListener('online', onNetworkChange);
     window.addEventListener('offline', onNetworkChange);
-    let unlistenTopNet: (() => void) | null = null;
-    if (isAndroidRuntime()) {
-      void subscribeNativeNetworkChanged((payload) => {
-        if (payload.directAddrs !== undefined || payload.relayUrls !== undefined) {
-          setNativeRuntimeInfo((prev) =>
-            prev
-              ? {
-                  ...prev,
-                  ...(payload.directAddrs !== undefined ? { directAddrs: payload.directAddrs } : {}),
-                  ...(payload.relayUrls !== undefined ? { relayUrls: payload.relayUrls } : {}),
-                }
-              : prev,
-          );
-        }
-        void refreshLanReachability();
-      }).then((u) => {
-        unlistenTopNet = u;
-      });
-    }
+
+    let unlistenP2pStatus: (() => void) | null = null;
+    let unlistenNetChanged: (() => void) | null = null;
+    let cancelled = false;
+
+    void subscribeNativeP2pStatus((status) => {
+      if (cancelled) return;
+      if (status.endpointId) nativeEndpointIdRef.current = status.endpointId;
+      if (status.directAddrs) nativeDirectAddrsRef.current = status.directAddrs;
+      // Clear a stale relay hint when the transport stops advertising one;
+      // otherwise hello packets keep publishing an address nobody can dial.
+      if (status.relayUrls !== undefined) {
+        nativeRelayUrlRef.current = status.relayUrls[0] ?? null;
+      }
+      setNativeRuntimeInfo((prev) =>
+        prev
+          ? {
+              ...prev,
+              p2pReady: status.ready,
+              ...(status.endpointId !== undefined ? { endpointId: status.endpointId } : {}),
+              ...(status.directAddrs !== undefined ? { directAddrs: status.directAddrs } : {}),
+              ...(status.relayUrls !== undefined ? { relayUrls: status.relayUrls } : {}),
+              ...(status.error !== undefined ? { p2pError: status.error } : {}),
+            }
+          : prev,
+      );
+      if (status.ready) {
+        void runRendezvousAnnounce(false);
+        // A ready endpoint (or a refreshed address list) can make queued
+        // control messages deliverable.
+        void flushPendingControl();
+      }
+    }).then((unlisten) => {
+      if (cancelled) unlisten?.();
+      else unlistenP2pStatus = unlisten;
+    });
+
+    void subscribeNativeNetworkChanged((payload) => {
+      if (cancelled) return;
+      lastNetworkTransitionAtRef.current = Date.now();
+      setNativeAdapters(payload.interfaces);
+      if (payload.directAddrs) nativeDirectAddrsRef.current = payload.directAddrs;
+      if (payload.relayUrls !== undefined) {
+        nativeRelayUrlRef.current = payload.relayUrls[0] ?? null;
+      }
+      setNativeRuntimeInfo((prev) =>
+        prev
+          ? {
+              ...prev,
+              ...(payload.directAddrs !== undefined ? { directAddrs: payload.directAddrs } : {}),
+              ...(payload.relayUrls !== undefined ? { relayUrls: payload.relayUrls } : {}),
+            }
+          : prev,
+      );
+      const me = stateRef.current.identity;
+      if (me) {
+        const activeRooms = Object.values(stateRef.current.rooms).filter(
+          (r) => r.members[me.authorId]?.status === 'active',
+        );
+        // Addresses cached before the interface change are likely stale, so
+        // allow an immediate hint refresh and rediscovery for every peer.
+        peerHintRefreshAtRef.current = {};
+        lastPeerHintDiscoveryAtRef.current = 0;
+        void runRendezvousAnnounce(true);
+        void runRendezvousRoomDiscovery(activeRooms, true);
+        void flushPendingControl();
+      }
+    }).then((unlisten) => {
+      if (cancelled) unlisten?.();
+      else unlistenNetChanged = unlisten;
+    });
+
     return () => {
+      cancelled = true;
       window.clearTimeout(bootFollowup);
       window.clearInterval(interval);
       window.removeEventListener('focus', onNetworkChange);
       window.removeEventListener('online', onNetworkChange);
       window.removeEventListener('offline', onNetworkChange);
-      unlistenTopNet?.();
+      unlistenP2pStatus?.();
+      unlistenNetChanged?.();
     };
-  }, [refreshLanReachability]);
+  }, [
+    refreshLanReachability,
+    refreshLanAndPeerSnapshots,
+    resourceProfile,
+    runRendezvousAnnounce,
+    runRendezvousRoomDiscovery,
+    flushPendingControl,
+  ]);
+
+  // Announce immediately whenever endpoint becomes ready, directAddrs/relays change, or active rooms change.
+  useEffect(() => {
+    if (!ready || !identity || allPeersOffline || !isTauriRuntime()) return;
+    if (!nativeRuntimeInfo?.endpointId || !rendezvousServer) return;
+    void runRendezvousAnnounce(false);
+  }, [
+    ready,
+    identity,
+    allPeersOffline,
+    rendezvousServer,
+    nativeRuntimeInfo?.endpointId,
+    nativeRuntimeInfo?.directAddrs,
+    nativeRuntimeInfo?.relayUrls,
+    rooms,
+    runRendezvousAnnounce,
+  ]);
+
+  // Look up active room members immediately when opening or switching to a room.
+  useEffect(() => {
+    if (!ready || !identity || !activeRoomId || allPeersOffline || !isTauriRuntime()) return;
+    if (!rendezvousServer) return;
+    const active = stateRef.current.rooms[activeRoomId];
+    if (!active || active.members[identity.authorId]?.status !== 'active') return;
+    void runRendezvousRoomDiscovery([active], true);
+  }, [ready, identity, activeRoomId, allPeersOffline, rendezvousServer, runRendezvousRoomDiscovery]);
 
   useEffect(() => {
     if (
@@ -1190,7 +1877,7 @@ export default function App() {
         secretScanPrefs,
         relayConfig: relayConfigState,
         ...(rendezvousServer ? { rendezvousServer } : {}),
-        ...(rendezvousCaPem ? { rendezvousCaPem } : {}),
+        ...(rendezvousCustomCaPem ? { rendezvousCustomCaPem } : {}),
       };
       const serialized = JSON.stringify(payload);
       persistQueueRef.current = persistQueueRef.current
@@ -1223,7 +1910,7 @@ export default function App() {
       setPersistenceError(detail);
       setComposerNotice(detail);
     }
-  }, [ready, storageRecovery, theme, identity, rooms, activeRoomId, diagnostics, notificationPrefs, secretScanPrefs, relayConfigState, rendezvousServer, rendezvousCaPem]);
+  }, [ready, storageRecovery, theme, identity, rooms, activeRoomId, diagnostics, notificationPrefs, secretScanPrefs, relayConfigState, rendezvousServer]);
 
   const pulseSync = useCallback((roomId: RoomId) => {
     setSyncingRooms((prev) => ({ ...prev, [roomId]: true }));
@@ -1247,25 +1934,6 @@ export default function App() {
         const currentRoom = stateRef.current.rooms[roomId];
         if (!currentRoom) return;
         const now = Date.now();
-        if (meta?.endpointId) {
-          const observedDirect =
-            meta.sourceAddr && meta.sourceAddr !== '0.0.0.0' ? [meta.sourceAddr] : [];
-          const candidate = peerEndpointDirectoryRef.current.upsertDirectPeer({
-            authorId: peerId,
-            endpointId: meta.endpointId,
-            directAddrs: observedDirect,
-            roomIds: [roomId],
-            source: 'hello',
-            nowMs: now,
-          });
-          if (candidate) {
-            peerP2pEndpointsRef.current[peerId] = {
-              endpointId: candidate.endpointId,
-              ...(candidate.relayUrl ? { relayUrl: candidate.relayUrl } : {}),
-              ...(candidate.directAddrs.length > 0 ? { directAddrs: candidate.directAddrs } : {}),
-            };
-          }
-        }
         const res = syncCoordinatorRef.current.recordPeerActivity(currentRoom, peerId, now);
         if (res.room !== currentRoom) {
           setRooms((prev) => {
@@ -1282,17 +1950,16 @@ export default function App() {
           !stateRef.current.allPeersOffline &&
           syncCoordinatorRef.current.shouldSendSync(`recon:${roomId}:${peerId}`, now)
         ) {
-          sendControlEverywhere(
+          void sendControlEverywhere(
             mesh,
             {
               type: 'have',
               senderId: me.authorId,
               summary: buildHaveSummary(res.room),
             },
-            peerP2pEndpointsRef.current,
             [peerId],
           );
-          sendControlEverywhere(
+          void sendControlEverywhere(
             mesh,
             createSyncRequest({
               senderId: me.authorId,
@@ -1300,7 +1967,6 @@ export default function App() {
               roomId,
               currentEpoch: res.room.currentEpoch,
             }),
-            peerP2pEndpointsRef.current,
             [peerId],
           );
           for (const unacked of Object.values(res.room.messages)
@@ -1315,7 +1981,7 @@ export default function App() {
             .slice(0, 16)) {
             const prep = prepareDataPacketForSend(me.authorId, roomId, unacked);
             if (prep.ok) {
-              sendControlEverywhere(mesh, prep.packet, peerP2pEndpointsRef.current, [peerId]);
+              void sendControlEverywhere(mesh, prep.packet, [peerId]);
             }
           }
           for (const fileId of fileTransferManagerRef.current.listInboundResumableForSender(
@@ -1338,12 +2004,14 @@ export default function App() {
           }
           if (derivedId !== pkt.senderId) return;
           let verifiedMember = false;
+          const verifiedRoomIds: string[] = [];
           for (const roomId of pkt.roomIds.slice(0, MAX_HELLO_ROOMS)) {
             const targetRoom = stateRef.current.rooms[roomId];
             const member = targetRoom?.members[pkt.senderId];
             if (!member || member.status !== 'active') continue;
             if (!sameEcPublicKey(member.publicKeyJwk, pkt.publicKeyJwk)) continue;
             verifiedMember = true;
+            verifiedRoomIds.push(roomId);
             notePeerActivity(roomId, pkt.senderId);
           }
           if (verifiedMember && pkt.bulkTcpPort) {
@@ -1354,21 +2022,29 @@ export default function App() {
                 : `${sourceIp}:${pkt.bulkTcpPort}`;
             }
           }
-          if (verifiedMember && pkt.endpointId) {
-            const candidate = peerEndpointDirectoryRef.current.upsertDirectPeer({
+          if (verifiedMember && (pkt.endpointId || meta?.endpointId)) {
+            const endpointId = pkt.endpointId ?? meta?.endpointId;
+            const rawDirectAddrs = [
+              ...(pkt.directAddrs ?? []),
+              ...(meta?.sourceAddr && !meta.sourceAddr.startsWith('p2p:') ? [meta.sourceAddr] : []),
+            ];
+            const upserted = peerEndpointDirectoryRef.current.upsertDirectPeer({
               authorId: pkt.senderId,
-              endpointId: pkt.endpointId,
+              endpointId,
               relayUrl: pkt.relayUrl,
-              directAddrs: pkt.directAddrs,
-              roomIds: pkt.roomIds,
+              directAddrs: rawDirectAddrs,
+              roomIds: verifiedRoomIds,
               source: 'hello',
+              nowMs: Date.now(),
             });
-            if (candidate) {
+            if (upserted) {
               peerP2pEndpointsRef.current[pkt.senderId] = {
-                endpointId: candidate.endpointId,
-                ...(candidate.relayUrl ? { relayUrl: candidate.relayUrl } : {}),
-                ...(candidate.directAddrs.length > 0 ? { directAddrs: candidate.directAddrs } : {}),
+                endpointId: upserted.endpointId,
+                ...(upserted.relayUrl ? { relayUrl: upserted.relayUrl } : {}),
+                ...(upserted.directAddrs.length > 0 ? { directAddrs: upserted.directAddrs } : {}),
               };
+              // A fresh hello can make queued control messages deliverable.
+              void flushPendingControl();
             }
           }
         })();
@@ -1431,7 +2107,7 @@ export default function App() {
           // Active peer is at a newer epoch; request catch-up rotations from the sender and owner.
           const now = Date.now();
           if (syncCoordinatorRef.current.shouldSendSync(`sr:${room.roomId}:${pkt.senderId}:${room.currentEpoch}`, now)) {
-            sendControlEverywhere(
+            void sendControlEverywhere(
               mesh,
               createSyncRequest({
                 senderId: me.authorId,
@@ -1439,7 +2115,6 @@ export default function App() {
                 roomId: room.roomId,
                 currentEpoch: room.currentEpoch,
               }),
-              peerP2pEndpointsRef.current,
               [pkt.senderId],
             );
           }
@@ -1448,7 +2123,7 @@ export default function App() {
             room.ownerId !== me.authorId &&
             syncCoordinatorRef.current.shouldSendSync(`sr:${room.roomId}:${room.ownerId}:${room.currentEpoch}`, now)
           ) {
-            sendControlEverywhere(
+            void sendControlEverywhere(
               mesh,
               createSyncRequest({
                 senderId: me.authorId,
@@ -1456,7 +2131,6 @@ export default function App() {
                 roomId: room.roomId,
                 currentEpoch: room.currentEpoch,
               }),
-              peerP2pEndpointsRef.current,
               [room.ownerId],
             );
           }
@@ -1490,7 +2164,7 @@ export default function App() {
                 sequence: pkt.message.sequence,
                 senderIdentity: me,
               });
-              sendControlEverywhere(mesh, ack, peerP2pEndpointsRef.current, [pkt.message.authorId]);
+              void sendControlEverywhere(mesh, ack, [pkt.message.authorId]);
             })();
           }
           setDiagnostics((d) => recordDrop(d, 'duplicate'));
@@ -1559,26 +2233,16 @@ export default function App() {
               isViewingRoom: isViewing,
               documentHidden: typeof document !== 'undefined' ? document.hidden : true,
             });
-            if (notif) {
+            if (
+              notif &&
+              typeof Notification !== 'undefined' &&
+              Notification.permission === 'granted'
+            ) {
               queueMicrotask(() => {
-                if (isAndroidRuntime()) {
-                  void showAndroidNotification({
-                    notificationId: hashNotificationTag(notif.tag),
-                    title: notif.title,
-                    body: notif.body,
-                    channel: 'messages',
-                  });
-                  return;
-                }
-                if (
-                  typeof Notification !== 'undefined' &&
-                  Notification.permission === 'granted'
-                ) {
-                  try {
-                    new Notification(notif.title, { body: notif.body, tag: notif.tag });
-                  } catch {
-                    // Ignore OS notification denial or headless error.
-                  }
+                try {
+                  new Notification(notif.title, { body: notif.body, tag: notif.tag });
+                } catch {
+                  // Ignore OS notification denial or headless error.
                 }
               });
             }
@@ -1594,7 +2258,7 @@ export default function App() {
                 sequence: pkt.message.sequence,
                 senderIdentity: me,
               });
-              sendControlEverywhere(mesh, ack, peerP2pEndpointsRef.current, [pkt.message.authorId]);
+              void sendControlEverywhere(mesh, ack, [pkt.message.authorId]);
             } catch {
               // Ack signing/sending failure does not block local ingestion.
             }
@@ -1652,16 +2316,13 @@ export default function App() {
               now,
             )
           ) {
-            sendControlEverywhere(
-              mesh,
+            mesh.send(
               createSyncRequest({
                 senderId: me.authorId,
                 targetId: pkt.senderId,
                 roomId: room.roomId,
                 currentEpoch: room.currentEpoch,
               }),
-              peerP2pEndpointsRef.current,
-              [pkt.senderId],
             );
           }
           return;
@@ -1708,15 +2369,14 @@ export default function App() {
                       Date.now(),
                     )
                   ) {
-                    sendControlEverywhere(
+                    void sendControlEverywhere(
                       mesh,
                       {
                         type: 'have',
                         senderId: me.authorId,
                         summary: buildHaveSummary(target),
                       },
-                      peerP2pEndpointsRef.current,
-                      [pkt.senderId],
+                      Object.keys(target.members),
                     );
                   }
                 } else {
@@ -1745,7 +2405,7 @@ export default function App() {
         if (pkt.summary.currentEpoch !== undefined) {
           if (pkt.summary.currentEpoch > room.currentEpoch) {
             if (syncCoordinatorRef.current.shouldSendSync(`sr:${room.roomId}:${pkt.senderId}:${room.currentEpoch}`, now)) {
-              sendControlEverywhere(
+              void sendControlEverywhere(
                 mesh,
                 createSyncRequest({
                   senderId: me.authorId,
@@ -1753,7 +2413,6 @@ export default function App() {
                   roomId: room.roomId,
                   currentEpoch: room.currentEpoch,
                 }),
-                peerP2pEndpointsRef.current,
                 [pkt.senderId],
               );
             }
@@ -1766,7 +2425,7 @@ export default function App() {
                 pkt.senderId,
                 pkt.summary.currentEpoch,
               )) {
-                sendControlEverywhere(mesh, catchUp, peerP2pEndpointsRef.current, [pkt.senderId]);
+                void sendControlEverywhere(mesh, catchUp, [pkt.senderId]);
               }
             }
           }
@@ -1777,7 +2436,7 @@ export default function App() {
           (wants.length > 0 || collabWants.length > 0) &&
           syncCoordinatorRef.current.shouldSendSync(`want:${room.roomId}:${pkt.senderId}`, now)
         ) {
-          sendControlEverywhere(
+          void sendControlEverywhere(
             mesh,
             {
               type: 'want',
@@ -1787,7 +2446,6 @@ export default function App() {
               wants,
               ...(collabWants.length > 0 ? { collabWants } : {}),
             },
-            peerP2pEndpointsRef.current,
             [pkt.senderId],
           );
         }
@@ -1797,6 +2455,9 @@ export default function App() {
       if (pkt.type === 'want' && pkt.targetId === me.authorId) {
         const room = currentRooms[pkt.roomId];
         if (!room) return;
+        // Removed members must not pull history or refresh their presence.
+        const requester = room.members[pkt.senderId];
+        if (!requester || requester.status !== 'active') return;
         notePeerActivity(room.roomId, pkt.senderId);
         const messages = filterMessagesForSync(room, pkt.senderId, pkt.wants, 64);
         const collabEvents = filterCollabEventsForSync(
@@ -1809,8 +2470,7 @@ export default function App() {
           for (const msg of messages) {
             // Wire format: use dedicated LanWireMessage type (no plaintext body)
             const wirePacket = buildDataPacket(me.authorId, room.roomId, msg);
-            const sendRes = await mesh.send(wirePacket);
-            fanoutControlP2p(mesh, wirePacket, peerP2pEndpointsRef.current, [pkt.senderId]);
+            const sendRes = await sendControlEverywhere(mesh, wirePacket, [pkt.senderId]);
             if (!sendRes.ok) {
               setDiagnostics((d) =>
                 recordDrop(
@@ -1844,8 +2504,7 @@ export default function App() {
           }
           for (const ev of collabEvents) {
             const collabPacket = buildCollabEventPacket(me.authorId, room.roomId, ev);
-            const sendRes = await mesh.send(collabPacket);
-            fanoutControlP2p(mesh, collabPacket, peerP2pEndpointsRef.current, [pkt.senderId]);
+            const sendRes = await sendControlEverywhere(mesh, collabPacket, [pkt.senderId]);
             if (!sendRes.ok) {
               setComposerNotice(`Pin/task sync retransmission failed: ${sendRes.error}`);
               break;
@@ -1857,10 +2516,92 @@ export default function App() {
 
       if (pkt.type === 'join_request') {
         const sourceAddr = meta?.sourceAddr;
-        const senderEndpointId = meta?.endpointId;
         const now = Date.now();
         const slot = joinRateLimiterRef.current.reserveSourceSlot(sourceAddr, now);
         if (!slot.allowed) return;
+
+        // v2 requests carry no HMAC proof: answer with signed SPAKE2
+        // challenges for every owned room with an open invite. The joiner's
+        // `join_auth` then proves which code (and therefore room) it knows.
+        if (pkt.proofHex === undefined) {
+          void (async () => {
+            const host = stateRef.current.identity;
+            if (!host) return;
+            const verdict = await processIncomingJoinRequestV2({
+              rooms: stateRef.current.rooms,
+              hostId: host.authorId,
+              packet: pkt,
+              sourceAddr,
+              rateLimiter: joinRateLimiterRef.current,
+              nowMs: now,
+              sourceSlotReserved: true,
+            });
+            if (verdict.status !== 'ok' || verdict.rooms.length === 0) return;
+            guard.commitReplay(pkt, now);
+            const hintedEndpointId = meta?.endpointId ?? pkt.endpointId;
+            if (hintedEndpointId) {
+              pendingJoinEndpointHintsRef.current[pkt.senderId] = hintedEndpointId;
+              const upserted = peerEndpointDirectoryRef.current.upsertDirectPeer({
+                authorId: pkt.senderId,
+                endpointId: hintedEndpointId,
+                relayUrl: pkt.relayUrl,
+                directAddrs: sanitizeDirectSocketAddrs(pkt.directAddrs ?? []),
+                roomIds: verdict.rooms.map((r) => r.roomId),
+                source: 'invite',
+                nowMs: now,
+              });
+              if (upserted) {
+                peerP2pEndpointsRef.current[pkt.senderId] = {
+                  endpointId: upserted.endpointId,
+                  ...(upserted.relayUrl ? { relayUrl: upserted.relayUrl } : {}),
+                  ...(upserted.directAddrs.length > 0
+                    ? { directAddrs: upserted.directAddrs }
+                    : {}),
+                };
+              }
+            }
+            for (const room of verdict.rooms) {
+              const challengeKey = `${verdict.requesterId}:${pkt.requestId}`;
+              if (pendingJoinChallengesRef.current.has(challengeKey)) continue;
+              try {
+                const { packet: challenge, hostSecretScalarHex } = await buildJoinChallengePacket({
+                  room,
+                  hostIdentity: host,
+                  request: pkt,
+                  nowMs: now,
+                });
+                pendingJoinChallengesRef.current.set(challengeKey, {
+                  roomId: room.roomId,
+                  epoch: room.currentEpoch,
+                  joinerId: verdict.requesterId,
+                  request: pkt,
+                  hostNonceHex: challenge.hostNonceHex,
+                  hostSecretScalarHex,
+                  hostShareHex: challenge.pakeShareBHex,
+                  joinerFingerprint: verdict.fingerprint,
+                  expiresAtMs: now + JOIN_CHALLENGE_TTL_MS,
+                });
+                void sendControlEverywhere(mesh, challenge, [pkt.senderId]);
+              } catch {
+                // Skip this room; other candidate challenges still go out.
+              }
+            }
+            // Bound the pending challenge table.
+            const challengeNow = Date.now();
+            for (const [key, value] of pendingJoinChallengesRef.current) {
+              if (value.expiresAtMs <= challengeNow) {
+                pendingJoinChallengesRef.current.delete(key);
+              }
+            }
+            if (pendingJoinChallengesRef.current.size > 64) {
+              const oldest = pendingJoinChallengesRef.current
+                .keys()
+                .next();
+              if (!oldest.done) pendingJoinChallengesRef.current.delete(oldest.value);
+            }
+          })();
+          return;
+        }
 
         void (async () => {
           const host = stateRef.current.identity;
@@ -1885,23 +2626,42 @@ export default function App() {
           }
 
           guard.commitReplay(pkt, now);
-          if (senderEndpointId && isTauriRuntime()) {
-            const incomingDirect =
-              meta?.sourceAddr && meta.sourceAddr !== '0.0.0.0' ? [meta.sourceAddr] : [];
-            const candidate = peerEndpointDirectoryRef.current.upsertDirectPeer({
+          // Prefer the transport-authenticated endpoint id from an inbound P2P
+          // stream; fall back to the requester-supplied hint when the request
+          // arrived over LAN. This lets the host reply across networks.
+          const hintedEndpointId = meta?.endpointId ?? pkt.endpointId;
+          const isRemoteRequest = Boolean(meta?.endpointId);
+          const hintedRelayUrl = pkt.relayUrl;
+          const hintedAddrs = sanitizeDirectSocketAddrs(pkt.directAddrs ?? []);
+
+          // Remember how to reach this requester before replying, so both the
+          // approval and the decline can be routed over P2P when they are not
+          // on the host's LAN.
+          if (hintedEndpointId) {
+            pendingJoinEndpointHintsRef.current[pkt.senderId] = hintedEndpointId;
+            const upserted = peerEndpointDirectoryRef.current.upsertDirectPeer({
               authorId: pkt.senderId,
-              endpointId: senderEndpointId,
-              directAddrs: incomingDirect,
-              source: 'hello',
+              endpointId: hintedEndpointId,
+              relayUrl: hintedRelayUrl,
+              directAddrs: hintedAddrs,
+              roomIds: [verdict.room.roomId],
+              source: 'invite',
               nowMs: now,
             });
-            if (candidate) {
+            if (upserted) {
               peerP2pEndpointsRef.current[pkt.senderId] = {
-                endpointId: candidate.endpointId,
-                ...(candidate.relayUrl ? { relayUrl: candidate.relayUrl } : {}),
-                ...(candidate.directAddrs.length > 0 ? { directAddrs: candidate.directAddrs } : {}),
+                endpointId: upserted.endpointId,
+                ...(upserted.relayUrl ? { relayUrl: upserted.relayUrl } : {}),
+                ...(upserted.directAddrs.length > 0
+                  ? { directAddrs: upserted.directAddrs }
+                  : {}),
               };
             }
+          } else {
+            // Either a LAN request or a P2P frame without a reported endpoint:
+            // ask the directory for this author's announcement so the reply is
+            // not stranded when the requester is on another network.
+            requestPeerHintDiscoveryRef.current();
           }
 
           if (verdict.status !== 'ok') {
@@ -1919,10 +2679,12 @@ export default function App() {
               reason,
               attemptsRemaining: 0,
             });
-            sendControlEverywhere(mesh, reject, peerP2pEndpointsRef.current, [verdict.requesterId]);
+            mesh.send(reject);
+            // Route the decline over P2P as well; fanout keeps it queued when
+            // the requester's endpoint hint has not arrived yet.
+            void fanoutControlP2p(mesh, [verdict.requesterId], reject);
             return;
           }
-
           const receivedAtMs = Date.now();
           const expiresAtMs = receivedAtMs + HOST_APPROVAL_TTL_MS;
           setPendingJoinApprovals((prev) => {
@@ -1947,12 +2709,115 @@ export default function App() {
                 joinerFingerprint: verdict.fingerprint,
                 receivedAtMs,
                 expiresAtMs,
+                ...(isRemoteRequest ? { viaP2p: true } : {}),
               },
             ];
             return next.slice(-32);
           });
           setComposerNotice(
-            `Join request from ${pkt.displayName} for ${verdict.room.name} — verify fingerprint and approve or decline above.`,
+            `Join request from ${pkt.displayName} for ${verdict.room.name} - verify fingerprint and approve or decline above.`,
+          );
+        })();
+        return;
+      }
+
+      if (pkt.type === 'join_challenge' && pkt.targetId === me.authorId) {
+        // Joiner side, step 2: verify the signed challenge, then answer with a
+        // `join_auth` carrying the SPAKE2 share and confirmation MAC. Only a
+        // challenge for a request this tab actually made is processed.
+        const pending = pendingJoinMetaRef.current.get(pkt.requestId);
+        if (!pending) return;
+        void (async () => {
+          const verdict = await verifyJoinChallengePacket({
+            packet: pkt,
+            expectedJoinerId: me.authorId,
+          });
+          if (!verdict.ok) {
+            setDiagnostics((d) =>
+              recordDrop(d, verdict.reason === 'invalid_signature' ? 'invalid_signature' : 'stale_epoch'),
+            );
+            return;
+          }
+          if (
+            pending.expectedHostFingerprint &&
+            pending.expectedHostFingerprint !== verdict.hostFingerprint
+          ) {
+            // The pinned host (QR fingerprint) does not match the challenger.
+            setDiagnostics((d) => recordDrop(d, 'invalid_signature'));
+            return;
+          }
+          if (pendingJoinMetaRef.current.get(pkt.requestId) !== pending) return;
+          guard.commitReplay(pkt);
+          if (!pending.pake) {
+            pending.pake = {
+              roomId: verdict.roomId,
+              epoch: verdict.epoch,
+              hostNonceHex: pkt.hostNonceHex,
+              joinerShareHex: '',
+              hostShareHex: pkt.pakeShareBHex,
+              joinerSharedPointHex: '',
+            };
+          }
+          const auth = await buildJoinAuthPacket({
+            identity: me,
+            canonicalCode: pending.canonicalCode,
+            challenge: pkt,
+          });
+          pending.pake.joinerShareHex = auth.packet.pakeShareAHex;
+          pending.pake.joinerSharedPointHex = auth.sharedPointHex;
+          void sendControlEverywhere(mesh, auth.packet, [pkt.senderId]);
+        })();
+        return;
+      }
+
+      if (pkt.type === 'join_auth' && pkt.targetId === me.authorId) {
+        // Host side, step 3: verify the SPAKE2 confirmation against the pending
+        // challenge, then queue the request for explicit user approval.
+        void (async () => {
+          const verdict = await processIncomingJoinAuth({
+            packet: pkt,
+            rooms: stateRef.current.rooms,
+            hostId: me.authorId,
+            sourceAddr: meta?.sourceAddr,
+            rateLimiter: joinRateLimiterRef.current,
+            replayCache: authenticatedReplayCacheRef.current,
+            pendingChallenges: pendingJoinChallengesRef.current,
+          });
+          if (verdict.status !== 'ok') return;
+          const challengeKey = `${verdict.requesterId}:${pkt.requestId}`;
+          const challenge = pendingJoinChallengesRef.current.get(challengeKey);
+          if (!challenge || challenge.roomId !== verdict.room.roomId) return;
+          guard.commitReplay(pkt);
+          challenge.keyConfirmBHex = verdict.keyConfirmBHex;
+
+          const receivedAtMs = Date.now();
+          const expiresAtMs = receivedAtMs + HOST_APPROVAL_TTL_MS;
+          setPendingJoinApprovals((prev) => {
+            const pruned = prev.filter((item) => item.expiresAtMs > receivedAtMs);
+            if (pruned.some((item) => item.requestId === pkt.requestId)) {
+              return pruned;
+            }
+            const withoutSamePeer = pruned.filter(
+              (item) =>
+                !(item.roomId === verdict.room.roomId && item.request.senderId === verdict.requesterId),
+            );
+            const next = [
+              ...withoutSamePeer,
+              {
+                requestId: pkt.requestId,
+                roomId: verdict.room.roomId,
+                roomName: verdict.room.name,
+                request: challenge.request,
+                joinerFingerprint: challenge.joinerFingerprint,
+                receivedAtMs,
+                expiresAtMs,
+                ...(meta?.endpointId ? { viaP2p: true } : {}),
+              },
+            ];
+            return next.slice(-32);
+          });
+          setComposerNotice(
+            `Join request from ${challenge.request.displayName} for ${verdict.room.name} - verify fingerprint and approve or decline above.`,
           );
         })();
         return;
@@ -1979,23 +2844,8 @@ export default function App() {
 
           guard.commitReplay(pkt);
           pending.cancelTimeout?.();
-          if (meta?.endpointId && isTauriRuntime()) {
-            const observedDirect =
-              meta.sourceAddr && meta.sourceAddr !== '0.0.0.0' ? [meta.sourceAddr] : [];
-            const candidate = peerEndpointDirectoryRef.current.upsertDirectPeer({
-              authorId: pkt.senderId,
-              endpointId: meta.endpointId,
-              directAddrs: observedDirect,
-              roomIds: [auth.roomId],
-              source: 'invite',
-            });
-            if (candidate) {
-              peerP2pEndpointsRef.current[pkt.senderId] = {
-                endpointId: candidate.endpointId,
-                ...(candidate.relayUrl ? { relayUrl: candidate.relayUrl } : {}),
-                ...(candidate.directAddrs.length > 0 ? { directAddrs: candidate.directAddrs } : {}),
-              };
-            }
+          if (meta?.endpointId) {
+            pendingJoinEndpointHintsRef.current[pkt.senderId] = meta.endpointId;
           }
 
           if (pending.expectedHostFingerprint) {
@@ -2120,9 +2970,7 @@ export default function App() {
                 targetId: room.ownerId,
                 epoch: pkt.newEpoch,
                 senderIdentity: me,
-              }).then((ack) =>
-                sendControlEverywhere(mesh, ack, peerP2pEndpointsRef.current, [room.ownerId]),
-              );
+              }).then((ack) => sendControlEverywhere(mesh, ack, [room.ownerId]));
             }
             return;
           }
@@ -2131,7 +2979,7 @@ export default function App() {
         }
         if (pkt.newEpoch > room.currentEpoch + 1) {
           // Missed one or more earlier rotations while offline; ask for ordered catch-up.
-          sendControlEverywhere(
+          void sendControlEverywhere(
             mesh,
             createSyncRequest({
               senderId: me.authorId,
@@ -2139,7 +2987,6 @@ export default function App() {
               roomId: room.roomId,
               currentEpoch: room.currentEpoch,
             }),
-            peerP2pEndpointsRef.current,
             [room.ownerId],
           );
           return;
@@ -2179,8 +3026,8 @@ export default function App() {
               epoch: rotation.newEpoch,
               senderIdentity: me,
             });
-            sendControlEverywhere(mesh, ack, peerP2pEndpointsRef.current, [room.ownerId]);
-            sendControlEverywhere(
+            void sendControlEverywhere(mesh, ack, [room.ownerId]);
+            void sendControlEverywhere(
               mesh,
               createSyncRequest({
                 senderId: me.authorId,
@@ -2188,7 +3035,6 @@ export default function App() {
                 roomId: room.roomId,
                 currentEpoch: rotation.newEpoch,
               }),
-              peerP2pEndpointsRef.current,
               [room.ownerId],
             );
             pulseSync(pkt.roomId);
@@ -2222,17 +3068,16 @@ export default function App() {
         if (!sender || sender.status !== 'active') return;
         if (pkt.currentEpoch !== undefined && pkt.currentEpoch < room.currentEpoch) {
           for (const catchUp of getCatchUpPacketsForPeer(room, pkt.senderId, pkt.currentEpoch)) {
-            sendControlEverywhere(mesh, catchUp, peerP2pEndpointsRef.current, [pkt.senderId]);
+            void sendControlEverywhere(mesh, catchUp, [pkt.senderId]);
           }
         }
-        sendControlEverywhere(
+        void sendControlEverywhere(
           mesh,
           {
             type: 'have',
             senderId: me.authorId,
             summary: buildHaveSummary(room),
           },
-          peerP2pEndpointsRef.current,
           [pkt.senderId],
         );
         return;
@@ -2538,6 +3383,202 @@ export default function App() {
         })();
         return;
       }
+
+      if (pkt.type === 'peer_relay') {
+        // Only process if we are the intended relay peer
+        if (pkt.relayPeerId !== me.authorId) return;
+        // Only process relay packets for rooms we're in
+        const room = currentRooms[pkt.roomId];
+        if (!room) return;
+        const senderMember = room.members[pkt.senderId];
+        if (!senderMember?.publicKeyJwk) {
+          setDiagnostics((d) => recordDrop(d, 'invalid_signature'));
+          return;
+        }
+        const envelope = {
+          version: 1,
+          roomId: pkt.roomId,
+          senderId: pkt.senderId,
+          targetId: pkt.targetId,
+          relayPeerId: pkt.relayPeerId,
+          hopCount: pkt.hopCount,
+          frameId: pkt.frameId,
+          opaquePayloadJson: pkt.opaquePayloadJson,
+          epoch: pkt.epoch,
+          signatureHex: pkt.signatureHex,
+        };
+        // Authenticate the claimed sender before spending bandwidth on the
+        // forward. The relayed payload stays opaque; only the envelope metadata
+        // is covered by this signature.
+        void (async () => {
+          const signatureValid = await verifyPeerRelayEnvelope(
+            senderMember.publicKeyJwk as JsonWebKey,
+            envelope,
+          );
+          if (!signatureValid) {
+            setDiagnostics((d) => recordDrop(d, 'invalid_signature'));
+            return;
+          }
+          // Evaluate and forward the relay envelope
+          const innerJson = await evaluateNativePeerRelay(
+            JSON.stringify(envelope),
+            me.authorId,
+            stateRef.current.resourceProfile ?? 'good_network',
+          );
+          if (!innerJson) return; // Rejected by relay policy
+          // Parse the inner packet
+          let innerPkt: LanWirePacket;
+          try {
+            innerPkt = JSON.parse(innerJson) as LanWirePacket;
+          } catch {
+            return; // Drop malformed inner packet
+          }
+          // Register the accepted frame in the bounded forwarding queue
+          // BEFORE attempting delivery, then try the recipient once
+          // immediately. Acceptance is not delivery: the queue retries with
+          // backoff while the recipient is unreachable and fails honestly
+          // when the TTL expires. Every outcome gets a signed receipt.
+          const admission = relayForwarderRef.current.enqueue({
+            frameId: pkt.frameId,
+            roomId: pkt.roomId,
+            epoch: pkt.epoch,
+            innerPacketJson: innerJson,
+            targetId: pkt.targetId,
+            originalSenderId: pkt.senderId,
+          });
+          if (admission === 'duplicate') {
+            // Already queued/forwarded for this frame id: replay attempt.
+            return;
+          }
+          if (admission === 'rejected') {
+            void (async () => {
+              try {
+                const receipt = await buildRelayReceiptPacket({
+                  relayIdentity: { authorId: me.authorId, privateKeyJwk: me.privateKeyJwk },
+                  roomId: pkt.roomId,
+                  frameId: pkt.frameId,
+                  originalSenderId: pkt.senderId,
+                  frameTargetId: pkt.targetId,
+                  disposition: 'failed',
+                  reason: 'relay forwarding queue is full',
+                });
+                void sendControlEverywhere(mesh, receipt, [pkt.senderId]);
+              } catch {
+                // Receipt failures must not break the packet loop.
+              }
+            })();
+            return;
+          }
+          void (async () => {
+            let hint = getP2pHintForPeer(pkt.targetId);
+            let deliveredNow = false;
+            if (hint?.endpointId) {
+              const directAddrs = sanitizeDirectSocketAddrs(hint.directAddrs);
+              if (directAddrs.length > 0) {
+                try {
+                  const sendRes = await mesh.sendP2p({
+                    authorId: pkt.targetId,
+                    endpointId: hint.endpointId,
+                    relayUrl: hint.relayUrl ?? null,
+                    directAddrs,
+                    lane: 'control',
+                    packet: innerPkt,
+                  });
+                  deliveredNow = sendRes.ok;
+                } catch {
+                  deliveredNow = false;
+                }
+              }
+            }
+            const nowMs = Date.now();
+            const outcome = relayForwarderRef.current.recordAttempt(
+              pkt.frameId,
+              deliveredNow,
+              nowMs,
+            );
+            let disposition: RelayDisposition;
+            let reason: string | undefined;
+            if (outcome.status === 'forwarded') {
+              disposition = 'forwarded';
+            } else if (outcome.status === 'retry') {
+              disposition = 'queued';
+              reason = 'recipient unreachable; queued with bounded retries';
+              requestPeerHintDiscoveryRef.current();
+            } else if (outcome.status === 'failed') {
+              disposition = 'failed';
+              reason = outcome.reason;
+            } else {
+              return;
+            }
+            try {
+              const receipt = await buildRelayReceiptPacket({
+                relayIdentity: { authorId: me.authorId, privateKeyJwk: me.privateKeyJwk },
+                roomId: pkt.roomId,
+                frameId: pkt.frameId,
+                originalSenderId: pkt.senderId,
+                frameTargetId: pkt.targetId,
+                disposition,
+                reason,
+                nowMs,
+              });
+              void sendControlEverywhere(mesh, receipt, [pkt.senderId]);
+            } catch {
+              // Receipt failures must not crash the packet loop.
+            }
+          })();
+          return;
+        })();
+        return;
+      }
+
+      if (pkt.type === 'relay_receipt' && pkt.targetId === me.authorId) {
+        // Sender side: a relay reports what it actually did with our frame.
+        // This updates diagnostics only; the recipient's authenticated ACK
+        // remains the sole proof of delivery.
+        void (async () => {
+          const room = currentRooms[pkt.roomId];
+          const relayMember = room?.members[pkt.senderId];
+          if (!room || !relayMember?.publicKeyJwk) {
+            setDiagnostics((d) => recordDrop(d, 'invalid_signature'));
+            return;
+          }
+          const expected = relayedFramesRef.current.get(pkt.frameId);
+          const verdict = await verifyRelayReceiptPacket({
+            packet: pkt,
+            relayPublicKeyJwk: relayMember.publicKeyJwk as JsonWebKey,
+            expectedRelayId: pkt.senderId,
+            expectedFrameId: pkt.frameId,
+            expectedOriginalSenderId: me.authorId,
+          });
+          if (!verdict.ok) {
+            setDiagnostics((d) =>
+              recordDrop(
+                d,
+                verdict.reason === 'invalid_signature' ? 'invalid_signature' : 'duplicate',
+              ),
+            );
+            return;
+          }
+          if (expected && expected.roomId !== pkt.roomId) {
+            setDiagnostics((d) => recordDrop(d, 'wrong_room'));
+            return;
+          }
+          guard.commitReplay(pkt);
+          if (pkt.disposition === 'forwarded') {
+            relayedFramesRef.current.delete(pkt.frameId);
+          }
+          setDiagnostics((d) => ({
+            ...d,
+            relayReceiptsForwarded:
+              (d.relayReceiptsForwarded ?? 0) + (pkt.disposition === 'forwarded' ? 1 : 0),
+            relayReceiptsQueued:
+              (d.relayReceiptsQueued ?? 0) + (pkt.disposition === 'queued' ? 1 : 0),
+            relayReceiptsFailed:
+              (d.relayReceiptsFailed ?? 0) + (pkt.disposition === 'failed' ? 1 : 0),
+          }));
+        })();
+        return;
+      }
     }, {
       guard,
       onRejected: (reason) => {
@@ -2558,172 +3599,13 @@ export default function App() {
     };
   }, [ready, pulseSync]);
 
-  const buildSelfHelloPacket = useCallback(
-    (me: LocalIdentity, activeRooms: RoomData[]): Extract<LanWirePacket, { type: 'hello' }> => ({
-      type: 'hello',
-      senderId: me.authorId,
-      displayName: me.displayName,
-      roomIds: activeRooms.map((r) => r.roomId).slice(0, MAX_HELLO_ROOMS),
-      publicKeyJwk: me.publicKeyJwk,
-      ...(nativeBulkTcpPortRef.current ? { bulkTcpPort: nativeBulkTcpPortRef.current } : {}),
-      ...(nativeEndpointIdRef.current ? { endpointId: nativeEndpointIdRef.current } : {}),
-      ...(nativeRelayUrlRef.current ? { relayUrl: nativeRelayUrlRef.current } : {}),
-      ...(nativeDirectAddrsRef.current.length > 0
-        ? { directAddrs: nativeDirectAddrsRef.current }
-        : {}),
-    }),
-    [],
-  );
-
-  const runRendezvousAnnounce = useCallback(async (force = false) => {
-    if (!isTauriRuntime()) return;
-    const serverAddr = stateRef.current.rendezvousServer.trim();
-    const me = stateRef.current.identity;
-    if (!me || stateRef.current.allPeersOffline || !nativeEndpointIdRef.current) return;
-    if (!serverAddr) {
-      setRendezvousStatus('Directory server not configured (using LAN + Direct + N0 relay).');
-      return;
-    }
-    const now = Date.now();
-    if (!force) {
-      if (!androidForegroundRef.current && isAndroidRuntime()) return;
-      if (now < rendezvousNextAllowedAtRef.current) return;
-      if (now - lastRendezvousAnnounceAtRef.current < 90_000) return;
-    }
-    lastRendezvousAnnounceAtRef.current = now;
-    const activeRooms = Object.values(stateRef.current.rooms).filter(
-      (r) => r.members[me.authorId]?.status === 'active',
-    );
-    const roomTags = await Promise.all(
-      activeRooms.slice(0, 16).map((r) => deriveBlindedRoomTag(r.roomId)),
-    );
-    const customCaPem = stateRef.current.rendezvousCaPem.trim() || null;
-    const res = await announceNativeRendezvous({
-      serverAddr,
-      authorId: me.authorId,
-      directAddrs: nativeDirectAddrsRef.current,
-      roomTags,
-      ttlMs: RENDEZVOUS_DEFAULT_TTL_MS,
-      customCaPem,
-    });
-    if (res.ok) {
-      rendezvousBackoffMsRef.current = 0;
-      rendezvousNextAllowedAtRef.current = 0;
-      const timeLabel = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
-      setRendezvousStatus(
-        `TLS OK (${serverAddr}) — announced ${res.announcement.directAddrs.length} direct, ${res.announcement.relayUrl ? 'relay ready' : 'no relay'} at ${timeLabel}`,
-      );
-    } else {
-      const nextBackoff =
-        rendezvousBackoffMsRef.current === 0
-          ? 5_000
-          : Math.min(120_000, rendezvousBackoffMsRef.current * 2);
-      rendezvousBackoffMsRef.current = nextBackoff;
-      rendezvousNextAllowedAtRef.current = Date.now() + nextBackoff;
-      setRendezvousStatus(
-        `Unavailable (${serverAddr}, LAN unaffected): ${res.error} — retry in ${Math.round(nextBackoff / 1000)}s`,
-      );
-    }
-  }, []);
-
-  const runRendezvousRoomDiscovery = useCallback(
-    async (roomIds?: RoomId[], force = false) => {
-      if (!isTauriRuntime()) return;
-      const serverAddr = stateRef.current.rendezvousServer.trim();
-      const me = stateRef.current.identity;
-      if (!serverAddr || !me || stateRef.current.allPeersOffline) return;
-
-      const targetRooms = (
-        roomIds
-          ? roomIds.map((id) => stateRef.current.rooms[id]).filter((r): r is RoomData => Boolean(r))
-          : Object.values(stateRef.current.rooms)
-      ).filter((r) => r.members[me.authorId]?.status === 'active');
-      if (targetRooms.length === 0) return;
-
-      const now = Date.now();
-      peerEndpointDirectoryRef.current.pruneExpired(now);
-      const helloPkt = buildSelfHelloPacket(
-        me,
-        Object.values(stateRef.current.rooms).filter(
-          (r) => r.members[me.authorId]?.status === 'active',
-        ),
-      );
-
-      for (const room of targetRooms) {
-        const lastLookup = rendezvousLookupCooldownRef.current.get(room.roomId) ?? 0;
-        const remoteMembers = Object.values(room.members).filter(
-          (m) => m.id !== me.authorId && m.status === 'active',
-        );
-        const needsCandidate = remoteMembers.some(
-          (m) =>
-            m.presence !== 'connected' ||
-            peerEndpointDirectoryRef.current.needsRefresh(m.id, now),
-        );
-        if (!force && (!needsCandidate || now - lastLookup < 30_000)) {
-          continue;
-        }
-        rendezvousLookupCooldownRef.current.set(room.roomId, now);
-
-        const tag = await deriveBlindedRoomTag(room.roomId);
-        const list = await lookupNativeRendezvousRoom(
-          serverAddr,
-          tag,
-          stateRef.current.rendezvousCaPem.trim() || null,
-        );
-        if (list.length === 0) continue;
-
-        const authorizedAuthors = new Set(remoteMembers.map((m) => m.id));
-        const expectedEndpointByAuthor = new Map<string, string>();
-        for (const m of remoteMembers) {
-          const existing = peerP2pEndpointsRef.current[m.id];
-          if (existing?.endpointId) {
-            expectedEndpointByAuthor.set(m.id, existing.endpointId);
-          }
-        }
-        const roomTagToRoomId = new Map<string, string>([[tag, room.roomId]]);
-
-        const refreshedTargets: string[] = [];
-        for (const ann of list) {
-          const merged = peerEndpointDirectoryRef.current.upsertRendezvousAnnouncement({
-            announcement: ann,
-            authorizedAuthors,
-            expectedEndpointByAuthor,
-            roomTagToRoomId,
-            nowMs: Date.now(),
-          });
-          if (merged.accepted && merged.candidate) {
-            peerP2pEndpointsRef.current[merged.candidate.authorId] = {
-              endpointId: merged.candidate.endpointId,
-              ...(merged.candidate.relayUrl ? { relayUrl: merged.candidate.relayUrl } : {}),
-              ...(merged.candidate.directAddrs.length > 0
-                ? { directAddrs: merged.candidate.directAddrs }
-                : {}),
-            };
-            refreshedTargets.push(merged.candidate.authorId);
-          }
-        }
-
-        if (refreshedTargets.length > 0 && meshRef.current) {
-          // Actively probe newly discovered/refreshed candidates; only a verified reply marks peer connected.
-          void fanoutControlP2p(
-            meshRef.current,
-            helloPkt,
-            peerP2pEndpointsRef.current,
-            refreshedTargets,
-          );
-        }
-      }
-    },
-    [buildSelfHelloPacket],
-  );
-
-  // Bounded retries (rotations & messages), peer heartbeat/timeout detection, and reconnect catch-up.
+  // Bounded retries (rotations & messages), peer heartbeat/timeout detection, sleep/resume recovery, and rendezvous sync.
   useEffect(() => {
     if (!ready || !identity) return;
     const wasOffline = prevAllPeersOfflineRef.current;
     prevAllPeersOfflineRef.current = allPeersOffline;
 
-    const triggerOnlineRecovery = (reason: 'reconnect' | 'online_event') => {
+    const triggerOnlineRecovery = (reason: 'reconnect' | 'online_event' | 'resume') => {
       const currentMesh = meshRef.current;
       const me = stateRef.current.identity;
       if (!currentMesh || !me || stateRef.current.allPeersOffline) return;
@@ -2732,20 +3614,25 @@ export default function App() {
       const activeRooms = Object.values(stateRef.current.rooms).filter(
         (r) => r.members[me.authorId]?.status === 'active',
       );
+      const allRemoteMemberIds = Array.from(
+        new Set(
+          activeRooms.flatMap((r) =>
+            Object.values(r.members)
+              .filter((m) => m.id !== me.authorId && m.status === 'active')
+              .map((m) => m.id),
+          ),
+        ),
+      );
       if (activeRooms.length > 0) {
-        sendControlEverywhere(
+        void sendControlEverywhere(
           currentMesh,
           buildSelfHelloPacket(me, activeRooms),
-          peerP2pEndpointsRef.current,
+          allRemoteMemberIds,
         );
       }
-      if (isTauriRuntime() && stateRef.current.rendezvousServer.trim()) {
-        void runRendezvousAnnounce(true);
-        void runRendezvousRoomDiscovery(
-          activeRooms.map((r) => r.roomId),
-          true,
-        );
-      }
+
+      void runRendezvousAnnounce(true);
+      void runRendezvousRoomDiscovery(activeRooms, true);
 
       const now = Date.now();
       for (const room of activeRooms) {
@@ -2754,7 +3641,7 @@ export default function App() {
           .map((m) => m.id);
         if (room.ownerId === me.authorId) {
           for (const rot of getPendingRotationPacketsForRetry(room)) {
-            sendControlEverywhere(currentMesh, rot, peerP2pEndpointsRef.current, roomTargets);
+            void sendControlEverywhere(currentMesh, rot, roomTargets);
           }
         } else if (
           syncCoordinatorRef.current.shouldSendSync(
@@ -2762,7 +3649,7 @@ export default function App() {
             now,
           )
         ) {
-          sendControlEverywhere(
+          void sendControlEverywhere(
             currentMesh,
             createSyncRequest({
               senderId: me.authorId,
@@ -2770,19 +3657,17 @@ export default function App() {
               roomId: room.roomId,
               currentEpoch: room.currentEpoch,
             }),
-            peerP2pEndpointsRef.current,
             [room.ownerId],
           );
         }
         if (syncCoordinatorRef.current.shouldSendSync(`${reason}:have:${room.roomId}`, now)) {
-          sendControlEverywhere(
+          void sendControlEverywhere(
             currentMesh,
             {
               type: 'have',
               senderId: me.authorId,
               summary: buildHaveSummary(room),
             },
-            peerP2pEndpointsRef.current,
             roomTargets,
           );
         }
@@ -2794,6 +3679,15 @@ export default function App() {
 
     const onBrowserOnline = () => {
       setComposerNotice(null);
+      const now = Date.now();
+      lastNetworkTransitionAtRef.current = now;
+      const me = stateRef.current.identity;
+      if (me) {
+        markAllRoomsForHandoff(me.authorId, now);
+      }
+      if (isTauriRuntime()) {
+        void notifyNativeNetworkChanged();
+      }
       triggerOnlineRecovery('online_event');
     };
     const onBrowserOffline = () => {
@@ -2802,181 +3696,35 @@ export default function App() {
     window.addEventListener('online', onBrowserOnline);
     window.addEventListener('offline', onBrowserOffline);
 
-    let unlistenNet: (() => void) | null = null;
-    let unlistenLifecycle: (() => void) | null = null;
-    let unlistenP2pStatus: (() => void) | null = null;
-    let unlistenTransferSvc: (() => void) | null = null;
-    if (isTauriRuntime()) {
-      void subscribeNativeP2pStatus((status) => {
-        if (status.error) {
-          setComposerNotice(status.error);
-        }
-        if (status.ready) {
-          const prevEid = nativeEndpointIdRef.current;
-          const prevAddrsKey = nativeDirectAddrsRef.current.join(',');
-          const prevRelay = nativeRelayUrlRef.current ?? '';
+    let lastTickAt = Date.now();
+    const handleResumeIfNeeded = (now: number): boolean => {
+      const gapMs = now - lastTickAt;
+      lastTickAt = now;
+      if (gapMs <= 15_000) return false;
+      lastResumeAtRef.current = now;
+      const me = stateRef.current.identity;
+      if (me) {
+        markAllRoomsForHandoff(me.authorId, now);
+      }
+      if (isTauriRuntime()) {
+        void notifyNativeNetworkChanged();
+      }
+      triggerOnlineRecovery('resume');
+      return true;
+    };
 
-          const nextDirect =
-            status.directAddrs !== undefined
-              ? sanitizeDirectSocketAddrs(status.directAddrs)
-              : nativeDirectAddrsRef.current;
-          const nextRelay =
-            status.relayUrls !== undefined
-              ? status.relayUrls[0] ?? null
-              : nativeRelayUrlRef.current;
-          const nextEid = status.endpointId ?? prevEid;
-
-          nativeEndpointIdRef.current = nextEid;
-          nativeDirectAddrsRef.current = nextDirect;
-          nativeRelayUrlRef.current = nextRelay;
-
-          setNativeRuntimeInfo((prev) =>
-            prev
-              ? {
-                  ...prev,
-                  endpointId: nextEid,
-                  directAddrs: nextDirect,
-                  relayUrls: status.relayUrls ?? prev.relayUrls,
-                  p2pError: status.error ?? null,
-                }
-              : prev,
-          );
-
-          const candidatesChanged =
-            nextEid !== prevEid ||
-            nextDirect.join(',') !== prevAddrsKey ||
-            (nextRelay ?? '') !== prevRelay;
-
-          if (!stateRef.current.allPeersOffline && candidatesChanged) {
-            const nowWatcher = Date.now();
-            const meNow = stateRef.current.identity;
-            if (meNow && meshRef.current) {
-              const activeRoomsNow = Object.values(stateRef.current.rooms).filter(
-                (r) => r.members[meNow.authorId]?.status === 'active',
-              );
-              if (activeRoomsNow.length > 0) {
-                sendControlEverywhere(
-                  meshRef.current,
-                  buildSelfHelloPacket(meNow, activeRoomsNow),
-                  peerP2pEndpointsRef.current,
-                );
-              }
-            }
-            if (
-              stateRef.current.rendezvousServer.trim() &&
-              nowWatcher - lastWatcherAnnounceAtRef.current >= 4_000
-            ) {
-              lastWatcherAnnounceAtRef.current = nowWatcher;
-              void runRendezvousAnnounce(true);
-            }
-            if (!prevEid && nextEid && stateRef.current.rendezvousServer.trim()) {
-              void runRendezvousRoomDiscovery(undefined, true);
-            }
-          }
-        }
-      }).then((u) => {
-        unlistenP2pStatus = u;
-      });
-    }
-    if (isAndroidRuntime()) {
-      void acquireLanMulticastLock(!allPeersOffline);
-      void subscribeNativeNetworkChanged((payload) => {
-        const handoffNow = Date.now();
-        lastNetworkTransitionAtRef.current = handoffNow;
-        if (payload.directAddrs !== undefined || payload.relayUrls !== undefined) {
-          if (payload.directAddrs !== undefined) {
-            nativeDirectAddrsRef.current = sanitizeDirectSocketAddrs(payload.directAddrs);
-          }
-          if (payload.relayUrls !== undefined) {
-            nativeRelayUrlRef.current = payload.relayUrls[0] ?? null;
-          }
-          setNativeRuntimeInfo((prev) =>
-            prev
-              ? {
-                  ...prev,
-                  ...(payload.directAddrs !== undefined ? { directAddrs: payload.directAddrs } : {}),
-                  ...(payload.relayUrls !== undefined ? { relayUrls: payload.relayUrls } : {}),
-                }
-              : prev,
-          );
-        }
-        const meNow = stateRef.current.identity;
-        if (meNow) {
-          setRooms((prev) => {
-            let changed = false;
-            const nextRooms: Record<RoomId, RoomData> = {};
-            for (const [rId, room] of Object.entries(prev)) {
-              const updated = syncCoordinatorRef.current.markConnectedPeersForHandoff(
-                room,
-                meNow.authorId,
-                handoffNow,
-              );
-              nextRooms[rId] = updated;
-              if (updated !== room) changed = true;
-            }
-            return changed ? nextRooms : prev;
-          });
-        }
-        void refreshLanAndPeerSnapshots();
-        if (!stateRef.current.allPeersOffline) {
-          triggerOnlineRecovery('reconnect');
-        }
-      }).then((u) => {
-        unlistenNet = u;
-      });
-      void subscribeNativeLifecycle((state) => {
-        androidForegroundRef.current = state === 'foreground';
-        if (state === 'foreground') {
-          const resumeNow = Date.now();
-          lastResumeAtRef.current = resumeNow;
-          const meNow = stateRef.current.identity;
-          if (meNow) {
-            setRooms((prev) => {
-              let changed = false;
-              const nextRooms: Record<RoomId, RoomData> = {};
-              for (const [rId, room] of Object.entries(prev)) {
-                const updated = syncCoordinatorRef.current.markConnectedPeersForHandoff(
-                  room,
-                  meNow.authorId,
-                  resumeNow,
-                );
-                nextRooms[rId] = updated;
-                if (updated !== room) changed = true;
-              }
-              return changed ? nextRooms : prev;
-            });
-          }
-          void acquireLanMulticastLock(!stateRef.current.allPeersOffline);
-          if (!stateRef.current.allPeersOffline) {
-            void notifyNativeNetworkChanged();
-            triggerOnlineRecovery('reconnect');
-          }
-        } else {
-          void acquireLanMulticastLock(false);
-        }
-      }).then((u) => {
-        unlistenLifecycle = u;
-      });
-      void subscribeTransferServiceStatus((status) => {
-        if ((status.state === 'blocked' || status.state === 'timed_out') && status.detail) {
-          setComposerNotice(status.detail);
-        }
-      }).then((u) => {
-        unlistenTransferSvc = u;
-      });
-    }
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        handleResumeIfNeeded(Date.now());
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
 
     if (allPeersOffline) {
       return () => {
         window.removeEventListener('online', onBrowserOnline);
         window.removeEventListener('offline', onBrowserOffline);
-        unlistenNet?.();
-        unlistenLifecycle?.();
-        unlistenP2pStatus?.();
-        unlistenTransferSvc?.();
-        if (isAndroidRuntime()) {
-          void acquireLanMulticastLock(false);
-        }
+        document.removeEventListener('visibilitychange', onVisibilityChange);
       };
     }
 
@@ -2985,53 +3733,141 @@ export default function App() {
     }
 
     const timer = window.setInterval(() => {
+      const now = Date.now();
+      if (handleResumeIfNeeded(now)) return;
+
       const currentMesh = meshRef.current;
       const me = stateRef.current.identity;
       if (!currentMesh || !me || stateRef.current.allPeersOffline) return;
 
-      const now = Date.now();
-      const budget = budgetForResourceProfile(resourceProfile, isAndroidRuntime());
+      // Relay-side drain: retry queued frames whose backoff elapsed and fail
+      // frames whose TTL expired, each producing a signed receipt for the
+      // original sender. Acceptance still never equals delivery.
+      const forwarder = relayForwarderRef.current;
+      if (forwarder.size > 0) {
+        for (const expired of forwarder.expiredEntries(now)) {
+          forwarder.removeExpired(expired.frameId);
+          void (async () => {
+            try {
+              const receipt = await buildRelayReceiptPacket({
+                relayIdentity: { authorId: me.authorId, privateKeyJwk: me.privateKeyJwk },
+                roomId: expired.roomId,
+                frameId: expired.frameId,
+                originalSenderId: expired.originalSenderId,
+                frameTargetId: expired.targetId,
+                disposition: 'failed',
+                reason: 'relay forwarding window expired',
+                nowMs: now,
+              });
+              void sendControlEverywhere(currentMesh, receipt, [expired.originalSenderId]);
+            } catch {
+              // Never crash the timer on receipt construction.
+            }
+          })();
+        }
+        for (const entry of forwarder.dueEntries(now)) {
+          void (async () => {
+            const hint = getP2pHintForPeer(entry.targetId);
+            let ok = false;
+            if (hint?.endpointId) {
+              const directAddrs = sanitizeDirectSocketAddrs(hint.directAddrs);
+              if (directAddrs.length > 0) {
+                try {
+                  const innerPkt = JSON.parse(entry.innerPacketJson) as LanWirePacket;
+                  const sendRes = await currentMesh.sendP2p({
+                    authorId: entry.targetId,
+                    endpointId: hint.endpointId,
+                    relayUrl: hint.relayUrl ?? null,
+                    directAddrs,
+                    lane: 'control',
+                    packet: innerPkt,
+                  });
+                  ok = sendRes.ok;
+                } catch {
+                  ok = false;
+                }
+              }
+            }
+            const outcome = forwarder.recordAttempt(entry.frameId, ok, now);
+            if (outcome.status === 'unknown') return;
+            const disposition: RelayDisposition =
+              outcome.status === 'forwarded'
+                ? 'forwarded'
+                : outcome.status === 'retry'
+                  ? 'queued'
+                  : 'failed';
+            if (disposition === 'queued') {
+              requestPeerHintDiscoveryRef.current();
+            }
+            try {
+              const receipt = await buildRelayReceiptPacket({
+                relayIdentity: { authorId: me.authorId, privateKeyJwk: me.privateKeyJwk },
+                roomId: entry.roomId,
+                frameId: entry.frameId,
+                originalSenderId: entry.originalSenderId,
+                frameTargetId: entry.targetId,
+                disposition,
+                reason:
+                  outcome.status === 'failed'
+                    ? outcome.reason
+                    : outcome.status === 'retry'
+                      ? 'recipient unreachable; queued with bounded retries'
+                      : undefined,
+                nowMs: now,
+              });
+              void sendControlEverywhere(currentMesh, receipt, [entry.originalSenderId]);
+            } catch {
+              // Receipt failures must not break the retry loop.
+            }
+          })();
+        }
+      }
+
+      const budget = budgetForResourceProfile(stateRef.current.resourceProfile);
       const activeHeartbeatMs = Math.max(HEARTBEAT_INTERVAL_MS, budget.heartbeatIntervalMs);
-      const { reconnectingTimeoutMs, offlineTimeoutMs } = computeEffectivePresenceTimeouts(
-        budget,
-        {
-          nowMs: now,
-          lastNetworkTransitionAtMs: lastNetworkTransitionAtRef.current,
-          lastResumeAtMs: lastResumeAtRef.current,
-        },
-      );
+      const timeouts = computeEffectivePresenceTimeouts(budget, {
+        nowMs: now,
+        lastNetworkTransitionAtMs: lastNetworkTransitionAtRef.current,
+        lastResumeAtMs: lastResumeAtRef.current,
+      });
       const activeRooms = Object.values(stateRef.current.rooms).filter(
         (r) => r.members[me.authorId]?.status === 'active',
       );
+      const allRemoteMemberIds = Array.from(
+        new Set(
+          activeRooms.flatMap((r) =>
+            Object.values(r.members)
+              .filter((m) => m.id !== me.authorId && m.status === 'active')
+              .map((m) => m.id),
+          ),
+        ),
+      );
 
-      // Adaptive authenticated hello heartbeat so peers detect disconnection/reconnection without burning mobile battery.
+      // Adaptive authenticated hello heartbeat across LAN & P2P with direct address hints.
       if (
         activeRooms.length > 0 &&
         syncCoordinatorRef.current.shouldSendSync('hello:heartbeat', now, activeHeartbeatMs)
       ) {
-        sendControlEverywhere(
+        void sendControlEverywhere(
           currentMesh,
           buildSelfHelloPacket(me, activeRooms),
-          peerP2pEndpointsRef.current,
+          allRemoteMemberIds,
         );
       }
 
-      if (activeRooms.length > 0 && isTauriRuntime() && stateRef.current.rendezvousServer.trim()) {
+      if (activeRooms.length > 0) {
         void runRendezvousAnnounce(false);
-        void runRendezvousRoomDiscovery(
-          activeRooms.map((r) => r.roomId),
-          false,
-        );
+        void runRendezvousRoomDiscovery(activeRooms, false);
       }
 
       for (const room of activeRooms) {
-        // Detect peers entering 'reconnecting' state before full offline timeout.
+        // Detect peers entering 'reconnecting' state before full offline timeout using active profile timeout.
         const reconnecting = syncCoordinatorRef.current.findReconnectingPeers(
           room,
           me.authorId,
           now,
-          reconnectingTimeoutMs,
-          offlineTimeoutMs,
+          timeouts.reconnectingTimeoutMs,
+          timeouts.offlineTimeoutMs,
         );
         if (reconnecting.length > 0) {
           setRooms((prev) => {
@@ -3051,7 +3887,7 @@ export default function App() {
           room,
           me.authorId,
           now,
-          offlineTimeoutMs,
+          timeouts.offlineTimeoutMs,
         );
         if (timedOut.length > 0) {
           setRooms((prev) => {
@@ -3089,7 +3925,7 @@ export default function App() {
             const count = rotationRetryCountRef.current.get(retryKey) ?? 0;
             if (count >= 12) continue;
             rotationRetryCountRef.current.set(retryKey, count + 1);
-            sendControlEverywhere(currentMesh, rot, peerP2pEndpointsRef.current, roomTargets);
+            void sendControlEverywhere(currentMesh, rot, roomTargets);
           }
         }
       }
@@ -3153,25 +3989,18 @@ export default function App() {
     return () => {
       window.removeEventListener('online', onBrowserOnline);
       window.removeEventListener('offline', onBrowserOffline);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
       window.clearInterval(timer);
       window.clearInterval(fileStallTimer);
-      unlistenNet?.();
-      unlistenLifecycle?.();
-      unlistenP2pStatus?.();
-      unlistenTransferSvc?.();
-      if (isAndroidRuntime()) {
-        void acquireLanMulticastLock(false);
-      }
     };
   }, [
     ready,
     identity,
     allPeersOffline,
-    resourceProfile,
     buildSelfHelloPacket,
+    sendControlEverywhere,
     runRendezvousAnnounce,
     runRendezvousRoomDiscovery,
-    refreshLanAndPeerSnapshots,
   ]);
 
   // Listen for files staged by the authenticated loopback devchat-cli desktop bridge.
@@ -3238,101 +4067,6 @@ export default function App() {
       if (unlisten) unlisten();
     };
   }, [ready, identity]);
-
-  useEffect(() => {
-    if (!isAndroidRuntime()) return;
-    const allViews = Object.values(transferViews);
-    const activeTransfers = allViews.filter(
-      (v) => v.status === 'transferring' || v.status === 'verifying',
-    );
-    const activeIds = new Set(activeTransfers.map((v) => v.fileId));
-
-    // Surface honest background transfer status if an active transfer paused, failed, cancelled, or completed.
-    if (!androidForegroundRef.current) {
-      for (const prevId of prevActiveTransferIdsRef.current) {
-        if (activeIds.has(prevId)) continue;
-        const finished = transferViews[prevId];
-        if (!finished) continue;
-        if (finished.status === 'completed') {
-          void showAndroidNotification({
-            notificationId: 41743,
-            title: 'Encrypted transfer complete',
-            body: `${finished.sanitizedName} verified`,
-            channel: 'transfers',
-          });
-        } else if (finished.status === 'paused') {
-          void showAndroidNotification({
-            notificationId: 41743,
-            title: 'Encrypted transfer paused',
-            body: `${finished.sanitizedName} paused`,
-            channel: 'transfers',
-          });
-        } else if (finished.status === 'cancelled') {
-          void showAndroidNotification({
-            notificationId: 41743,
-            title: 'Encrypted transfer cancelled',
-            body: `${finished.sanitizedName} was cancelled`,
-            channel: 'transfers',
-          });
-        } else if (finished.status === 'failed') {
-          void showAndroidNotification({
-            notificationId: 41743,
-            title: 'Encrypted transfer interrupted',
-            body: finished.error || `${finished.sanitizedName} failed before completion`,
-            channel: 'transfers',
-          });
-        }
-      }
-    }
-    prevActiveTransferIdsRef.current = activeIds;
-
-    if (activeTransfers.length === 0) {
-      void setTransferForegroundService({
-        active: false,
-        title: 'DevChat file transfer',
-        progressText: '',
-        progressPct: null,
-      });
-      return;
-    }
-    const lead = activeTransfers[0];
-    const pct =
-      lead.size > 0
-        ? Math.min(100, Math.round((lead.bytesTransferred / lead.size) * 100))
-        : null;
-    void setTransferForegroundService({
-      active: true,
-      title:
-        activeTransfers.length > 1
-          ? `DevChat · ${activeTransfers.length} encrypted transfers`
-          : `DevChat · ${lead.direction === 'outbound' ? 'Sending' : 'Receiving'} file`,
-      progressText: `${lead.sanitizedName} (${pct ?? 0}%)`,
-      progressPct: pct,
-    });
-  }, [transferViews]);
-
-  useEffect(() => {
-    if (!isAndroidRuntime()) return;
-    const handlePopState = () => {
-      if (rightPanelOpen && window.innerWidth < 960) {
-        setRightPanelOpen(false);
-        return;
-      }
-      if (screen === 'room-settings' || screen === 'create' || screen === 'join') {
-        setScreen('room');
-        return;
-      }
-      if (screen === 'diagnostics' || screen === 'settings' || screen === 'lab') {
-        setScreen('room');
-        return;
-      }
-      if (screen === 'room' && mobileChatOpen) {
-        setMobileChatOpen(false);
-      }
-    };
-    window.addEventListener('popstate', handlePopState);
-    return () => window.removeEventListener('popstate', handlePopState);
-  }, [rightPanelOpen, screen, mobileChatOpen]);
 
   // Global keyboard shortcuts (Ctrl+K, Ctrl+/, Ctrl+F, Escape)
   useEffect(() => {
@@ -3444,21 +4178,10 @@ export default function App() {
   function selectRoom(roomId: RoomId) {
     setActiveRoomId(roomId);
     setScreen('room');
-    setMobileChatOpen(true);
     setSearchOpen(false);
     setSearchQuery('');
     setRoomHeaderMenuOpen(false);
     setSelectedFileId(null);
-    if (isTauriRuntime() && stateRef.current.rendezvousServer.trim() && !stateRef.current.allPeersOffline) {
-      void runRendezvousRoomDiscovery([roomId], true);
-    }
-    if (typeof window !== 'undefined' && window.innerWidth < 768) {
-      try {
-        window.history.pushState({ devchatView: 'chat', roomId }, '');
-      } catch {
-        // ignore
-      }
-    }
     setRooms((prev) => {
       const target = prev[roomId];
       if (!target || target.unreadCount === 0) return prev;
@@ -3514,13 +4237,13 @@ export default function App() {
       : messages.map((m) =>
           `[${new Date(m.hlc.physicalMs).toLocaleString()}] ${m.authorName}: ${m.body || (m.kind.type === 'file_offer' ? `[File: ${m.kind.name}]` : `[${m.kind.type}]`)}`
         ).join('\n');
-    void saveTextExportWithPicker({
-      text: payload,
-      fileName: `devchat-${sanitizeWindowsFilename(activeRoom.name)}-${Date.now()}.${format}`,
-      mimeType: format === 'json' ? 'application/json' : 'text/plain',
-    }).catch((err) => {
-      setComposerNotice(`Export failed: ${err instanceof Error ? err.message : String(err)}`);
-    });
+    const blob = new Blob([payload], { type: format === 'json' ? 'application/json' : 'text/plain' });
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement('a');
+    anchor.href = url;
+    anchor.download = `devchat-${sanitizeWindowsFilename(activeRoom.name)}-${Date.now()}.${format}`;
+    anchor.click();
+    URL.revokeObjectURL(url);
   }
 
   async function handleCreateRoom(
@@ -3615,9 +4338,28 @@ export default function App() {
     failedJoinCooldownUntilRef.current = 0;
     resolver?.({ ok: true, roomId: joinedRoom.roomId });
 
+    const hostEndpointId = pendingJoinEndpointHintsRef.current[packet.senderId];
+    if (hostEndpointId) {
+      delete pendingJoinEndpointHintsRef.current[packet.senderId];
+      const upserted = peerEndpointDirectoryRef.current.upsertDirectPeer({
+        authorId: packet.senderId,
+        endpointId: hostEndpointId,
+        roomIds: [joinedRoom.roomId],
+        source: 'invite',
+        nowMs: Date.now(),
+      });
+      if (upserted) {
+        peerP2pEndpointsRef.current[packet.senderId] = {
+          endpointId: upserted.endpointId,
+          ...(upserted.relayUrl ? { relayUrl: upserted.relayUrl } : {}),
+          ...(upserted.directAddrs.length > 0 ? { directAddrs: upserted.directAddrs } : {}),
+        };
+      }
+    }
+
     // Ask the host for its have summary once the room state is installed.
     window.setTimeout(() => {
-      sendControlEverywhere(
+      void sendControlEverywhere(
         meshRef.current,
         createSyncRequest({
           senderId: me.authorId,
@@ -3625,7 +4367,6 @@ export default function App() {
           roomId: joinedRoom.roomId,
           currentEpoch: joinedRoom.currentEpoch,
         }),
-        peerP2pEndpointsRef.current,
         [packet.senderId],
       );
     }, 50);
@@ -3702,6 +4443,19 @@ export default function App() {
     }
 
     try {
+      // v2 joins must carry the SPAKE2 host confirmation; refuse to approve a
+      // request whose challenge round never completed (no shared secret).
+      const challengeKey = `${item.request.senderId}:${requestId}`;
+      const challenge = pendingJoinChallengesRef.current.get(challengeKey);
+      const keyConfirmBHex = challenge?.keyConfirmBHex;
+      if (!keyConfirmBHex) {
+        setComposerNotice(
+          'Cannot approve join request: the SPAKE2 handshake did not complete. Ask the peer to re-request.',
+        );
+        return;
+      }
+      pendingJoinChallengesRef.current.delete(challengeKey);
+
       const approval = await createHostJoinApproval({
         room,
         hostIdentity: host,
@@ -3713,10 +4467,46 @@ export default function App() {
         request: item.request,
         approval,
         consumedRequestIds: approvedJoinRequestIdsRef.current,
+        keyConfirmBHex,
       });
-      sendControlEverywhere(meshRef.current, accept, peerP2pEndpointsRef.current, [item.request.senderId]);
 
       const joiner = accept.roomMeta.members[item.request.senderId];
+      const existingHint = getP2pHintForPeer(joiner.id);
+      const joinerEndpointId =
+        pendingJoinEndpointHintsRef.current[joiner.id] ?? existingHint?.endpointId;
+      delete pendingJoinEndpointHintsRef.current[joiner.id];
+      if (joinerEndpointId) {
+        const upserted = peerEndpointDirectoryRef.current.upsertDirectPeer({
+          authorId: joiner.id,
+          endpointId: joinerEndpointId,
+          relayUrl: existingHint?.relayUrl,
+          directAddrs: existingHint?.directAddrs,
+          roomIds: [item.roomId],
+          source: 'invite',
+          nowMs: Date.now(),
+        });
+        if (upserted) {
+          peerP2pEndpointsRef.current[joiner.id] = {
+            endpointId: upserted.endpointId,
+            ...(upserted.relayUrl ? { relayUrl: upserted.relayUrl } : {}),
+            ...(upserted.directAddrs.length > 0 ? { directAddrs: upserted.directAddrs } : {}),
+          };
+        }
+      }
+
+      // Deliver the accept over LAN and, for cross-network joiners, P2P. Track
+      // the result so a failed remote reply is surfaced instead of silently lost.
+      const isRemoteJoin = Boolean(item.viaP2p);
+      const lanAccept = meshRef.current ? await meshRef.current.send(accept) : null;
+      const p2pAccept = meshRef.current
+        ? await fanoutControlP2p(meshRef.current, [joiner.id], accept)
+        : { attempted: 0, delivered: 0, pending: 0 };
+      const acceptDelivered = isJoinAcceptDelivered({
+        isRemote: isRemoteJoin,
+        lanOk: Boolean(lanAccept?.ok),
+        p2pDelivered: p2pAccept.delivered,
+      });
+
       const announcement = await buildMemberJoinedPacket({
         room,
         senderIdentity: host,
@@ -3744,24 +4534,36 @@ export default function App() {
         };
       });
 
-      const roomTargets = Object.values(room.members)
-        .filter((m) => m.id !== host.authorId && m.status === 'active')
-        .map((m) => m.id);
-      if (!roomTargets.includes(joiner.id)) roomTargets.push(joiner.id);
-      sendControlEverywhere(meshRef.current, announcement, peerP2pEndpointsRef.current, roomTargets);
-      sendControlEverywhere(
+      const allRoomTargets = Array.from(
+        new Set([...Object.keys(room.members), joiner.id]),
+      );
+      void sendControlEverywhere(meshRef.current, announcement, allRoomTargets);
+      void sendControlEverywhere(
         meshRef.current,
         {
           type: 'have',
           senderId: host.authorId,
           summary: buildHaveSummary(room),
         },
-        peerP2pEndpointsRef.current,
-        roomTargets,
+        [joiner.id],
       );
-      setComposerNotice(
-        `Approved ${item.request.displayName} (${formatPublicKeyFingerprint(item.joinerFingerprint).slice(0, 23)}…) to join ${room.name}.`,
-      );
+      if (acceptDelivered) {
+        setComposerNotice(
+          `Approved ${item.request.displayName} (${formatPublicKeyFingerprint(item.joinerFingerprint).slice(0, 23)}…) to join ${room.name}.`,
+        );
+      } else if (p2pAccept.pending > 0) {
+        // The encrypted accept is queued with bounded retries; say so instead of
+        // reporting a hard failure that the retry loop may still resolve.
+        setComposerNotice(
+          `Approved ${item.request.displayName}. The encrypted join reply is queued over P2P and will be retried in the background while their endpoint is discovered.`,
+        );
+      } else {
+        setComposerNotice(
+          `Approved ${item.request.displayName}, but the encrypted join reply could not be delivered${
+            isRemoteJoin ? ' over P2P' : ''
+          }. Ask them to retry the join.`,
+        );
+      }
     } catch (err) {
       setComposerNotice(
         `Unable to approve join request: ${err instanceof Error ? err.message : String(err)}`,
@@ -3777,6 +4579,8 @@ export default function App() {
     const host = stateRef.current.identity;
     const room = stateRef.current.rooms[item.roomId];
     if (!host || !room) return;
+    // Drop any lingering SPAKE2 challenge state for this request.
+    pendingJoinChallengesRef.current.delete(`${item.request.senderId}:${requestId}`);
     try {
       const reject = await buildJoinRejectPacket({
         room,
@@ -3786,7 +4590,13 @@ export default function App() {
         reason: 'Join request declined by the room owner.',
         attemptsRemaining: 3,
       });
-      sendControlEverywhere(meshRef.current, reject, peerP2pEndpointsRef.current, [item.request.senderId]);
+      meshRef.current?.send(reject);
+      // Queue the P2P decline instead of dropping it when the hint is missing;
+      // the bounded retry reports failure through the normal delivery paths.
+      if (meshRef.current) {
+        void fanoutControlP2p(meshRef.current, [item.request.senderId], reject);
+      }
+      delete pendingJoinEndpointHintsRef.current[item.request.senderId];
       setComposerNotice(`Declined join request from ${item.request.displayName}.`);
     } catch {
       // Best-effort rejection notice.
@@ -3847,6 +4657,9 @@ export default function App() {
           canonicalCode,
           requestId,
           timestampMs: Date.now(),
+          endpointId: nativeEndpointIdRef.current,
+          relayUrl: nativeRelayUrlRef.current,
+          directAddrs: sanitizeDirectSocketAddrs(nativeDirectAddrsRef.current),
         });
       } catch (err) {
         return {
@@ -3883,40 +4696,91 @@ export default function App() {
           resolve(res);
         });
 
-        // Only a proof of the join code is sent; the code itself never leaves
-        // this device in a LAN packet.
+        // v2 joins send no password-derived material: the host replies with a
+        // signed SPAKE2 challenge and the code never leaves this device.
         if (manualAddr && isTauriRuntime()) {
           void meshRef.current?.sendUnicast(manualAddr, request);
         }
         if (p2pHint?.endpointId && isTauriRuntime()) {
-          const hintEndpointId = p2pHint.endpointId;
-          const sendJoinP2p = async () => {
-            let directAddrs: string[] = [];
-            let relayUrl = p2pHint.relayUrl ?? null;
-            const dirAddr = stateRef.current.rendezvousServer.trim();
-            if (dirAddr) {
-              const ann = await lookupNativeRendezvousPeer(
-                dirAddr,
-                hintEndpointId,
-                stateRef.current.rendezvousCaPem.trim() || null,
-              );
-              if (ann && ann.expiresAtMs > Date.now()) {
-                directAddrs = sanitizeDirectSocketAddrs(ann.directAddrs);
-                if (!relayUrl && ann.relayUrl) {
-                  relayUrl = ann.relayUrl;
-                }
-              }
-            }
-            await meshRef.current?.sendP2p({
+          const targetEndpointId = p2pHint.endpointId;
+          const initialRelayUrl = p2pHint.relayUrl ?? null;
+          const serverAddr = validateRendezvousServerHostPort(stateRef.current.rendezvousServer);
+          if (serverAddr) {
+            void lookupNativeRendezvousPeer(serverAddr, targetEndpointId)
+              .then((ann) => {
+                const nowMs = Date.now();
+                const usable =
+                  ann &&
+                  ann.endpointId === targetEndpointId &&
+                  ann.expiresAtMs > nowMs
+                    ? ann
+                    : null;
+                const directAddrs = usable ? sanitizeDirectSocketAddrs(usable.directAddrs) : [];
+                const relayUrl = usable?.relayUrl ?? initialRelayUrl;
+                return meshRef.current?.sendP2p({
+                  authorId: 'join-host',
+                  endpointId: targetEndpointId,
+                  relayUrl,
+                  directAddrs,
+                  lane: 'control',
+                  packet: request,
+                });
+              })
+              .catch(() => {
+                void meshRef.current?.sendP2p({
+                  authorId: 'join-host',
+                  endpointId: targetEndpointId,
+                  relayUrl: initialRelayUrl,
+                  lane: 'control',
+                  packet: request,
+                });
+              });
+          } else {
+            void meshRef.current?.sendP2p({
               authorId: 'join-host',
-              endpointId: hintEndpointId,
-              directAddrs,
-              relayUrl,
+              endpointId: targetEndpointId,
+              relayUrl: initialRelayUrl,
               lane: 'control',
               packet: request,
             });
-          };
-          void sendJoinP2p();
+          }
+        }
+        // No QR/invite hint: derive the blinded join-code tag and ask the
+        // rendezvous directory which endpoint is hosting this code, so a typed
+        // code can reach a host on a different network.
+        if (!manualAddr && !p2pHint?.endpointId && isTauriRuntime()) {
+          const serverAddr = validateRendezvousServerHostPort(stateRef.current.rendezvousServer);
+          if (serverAddr) {
+            void (async () => {
+              const codeTag = await deriveBlindedJoinCodeTag(canonicalCode);
+              const announcements = await lookupNativeRendezvousRoom(
+                serverAddr,
+                codeTag,
+                stateRef.current.rendezvousCustomCaPem,
+              );
+              const host = selectHostAnnouncement({
+                announcements,
+                selfAuthorId: identity.authorId,
+              });
+              if (!host) return;
+              const cleanAddrs = sanitizeDirectSocketAddrs(host.directAddrs);
+              peerP2pEndpointsRef.current[host.authorId] = {
+                endpointId: host.endpointId,
+                ...(host.relayUrl ? { relayUrl: host.relayUrl } : {}),
+                ...(cleanAddrs.length > 0 ? { directAddrs: cleanAddrs } : {}),
+              };
+              await meshRef.current?.sendP2p({
+                authorId: host.authorId,
+                endpointId: host.endpointId,
+                relayUrl: host.relayUrl ?? null,
+                directAddrs: cleanAddrs,
+                lane: 'control',
+                packet: request,
+              });
+            })().catch(() => {
+              // Rendezvous lookup is best-effort; the LAN broadcast still runs.
+            });
+          }
         }
         meshRef.current?.send(request);
       });
@@ -4173,13 +5037,12 @@ export default function App() {
 
     // Deliver over local LAN mesh AND encrypted cross-network P2P links for verified remote endpoints.
     const nowMs = Date.now();
-    const sendRes = await sendControlAndDataAcrossTransports({
-      mesh: meshRef.current,
-      packet: prep.packet,
+    const sendRes = await sendControlAndDataAcrossTransports(
+      meshRef.current,
       room,
-      selfId: identity.authorId,
-      peerEndpoints: peerP2pEndpointsRef.current,
-    });
+      identity.authorId,
+      prep.packet,
+    );
     setRooms((prev) => {
       const target = prev[roomId];
       if (!target) return prev;
@@ -4255,18 +5118,20 @@ export default function App() {
           [roomId]: markMessageDeliveryPending(target, msgId, {
             status: 'sending',
             resetRetries: options.resetRetries,
+            // An unacknowledged `sent` message is being retried, so consume
+            // one attempt from the bounded retry budget.
+            bumpRetry: existing.deliveryStatus === 'sent',
             nowMs,
           }),
         };
       });
 
-      const sendRes = await sendControlAndDataAcrossTransports({
+      const sendRes = await sendControlAndDataAcrossTransports(
         mesh,
-        packet: prep.packet,
         room,
-        selfId: me.authorId,
-        peerEndpoints: peerP2pEndpointsRef.current,
-      });
+        me.authorId,
+        prep.packet,
+      );
       const completedAtMs = Date.now();
       setRooms((prev) => {
         const target = prev[roomId];
@@ -4279,7 +5144,11 @@ export default function App() {
             sendRes,
             me.authorId,
             stateRef.current.allPeersOffline,
-            { nowMs: completedAtMs, allowAutoRetry: options.allowAutoRetry },
+            {
+              nowMs: completedAtMs,
+              allowAutoRetry: options.allowAutoRetry,
+              attemptAlreadyCounted: existing.deliveryStatus === 'sent',
+            },
           ),
         };
       });
@@ -4491,11 +5360,8 @@ export default function App() {
         return;
       }
       setRooms((prev) => ({ ...prev, [roomId]: applied.room }));
-      if (!allPeersOffline) {
-        const roomTargets = Object.values(room.members)
-          .filter((m) => m.id !== me.authorId && m.status === 'active')
-          .map((m) => m.id);
-        sendControlEverywhere(meshRef.current, pkt, peerP2pEndpointsRef.current, roomTargets);
+      if (!allPeersOffline && meshRef.current) {
+        await sendControlAndDataAcrossTransports(meshRef.current, applied.room, me.authorId, pkt);
       }
       pulseSync(roomId);
       setComposerNotice(`Lab Mode ${enabled ? 'enabled' : 'disabled'} for ${room.name}.`);
@@ -4526,11 +5392,8 @@ export default function App() {
         return;
       }
       setRooms((prev) => ({ ...prev, [roomId]: applied.room }));
-      if (!allPeersOffline) {
-        const roomTargets = Object.values(room.members)
-          .filter((m) => m.id !== me.authorId && m.status === 'active')
-          .map((m) => m.id);
-        sendControlEverywhere(meshRef.current, pkt, peerP2pEndpointsRef.current, roomTargets);
+      if (!allPeersOffline && meshRef.current) {
+        await sendControlAndDataAcrossTransports(meshRef.current, applied.room, me.authorId, pkt);
       }
       pulseSync(roomId);
     } catch (err) {
@@ -4560,11 +5423,8 @@ export default function App() {
         return;
       }
       setRooms((prev) => ({ ...prev, [room.roomId]: applied.room }));
-      if (!allPeersOffline) {
-        const roomTargets = Object.values(room.members)
-          .filter((m) => m.id !== me.authorId && m.status === 'active')
-          .map((m) => m.id);
-        sendControlEverywhere(meshRef.current, pkt, peerP2pEndpointsRef.current, roomTargets);
+      if (!allPeersOffline && meshRef.current) {
+        await sendControlAndDataAcrossTransports(meshRef.current, applied.room, me.authorId, pkt);
       }
       pulseSync(room.roomId);
     } catch (err) {
@@ -4617,8 +5477,8 @@ export default function App() {
           expiresAtMs: now + params.durationMinutes * 60_000,
         },
       ]);
-      if (!allPeersOffline) {
-        sendControlEverywhere(meshRef.current, reqPkt, peerP2pEndpointsRef.current, [params.targetId]);
+      if (!allPeersOffline && meshRef.current) {
+        await sendControlEverywhere(meshRef.current, reqPkt, [params.targetId]);
       }
       setComposerNotice(
         `Sent scoped localhost share request (${reqPkt.label} · 127.0.0.1:${reqPkt.port}) awaiting peer approval.`,
@@ -4670,8 +5530,8 @@ export default function App() {
         },
         approved,
       });
-      if (!allPeersOffline) {
-        sendControlEverywhere(meshRef.current, resp, peerP2pEndpointsRef.current, [session.hostId]);
+      if (!allPeersOffline && meshRef.current) {
+        await sendControlEverywhere(meshRef.current, resp, [session.hostId]);
       }
     } catch (err) {
       setComposerNotice(err instanceof Error ? err.message : 'Unable to send localhost share response.');
@@ -4692,8 +5552,8 @@ export default function App() {
         shareId: session.shareId,
         reason: 'Stopped by participant.',
       });
-      if (!allPeersOffline) {
-        sendControlEverywhere(meshRef.current, revokePkt, peerP2pEndpointsRef.current, [targetId]);
+      if (!allPeersOffline && meshRef.current) {
+        await sendControlEverywhere(meshRef.current, revokePkt, [targetId]);
       }
       setComposerNotice(`Stopped localhost share "${session.label}" (127.0.0.1:${session.port}).`);
     } catch (err) {
@@ -4740,13 +5600,16 @@ export default function App() {
       // until the peer's next verified hello refreshes its TCP endpoint.
       delete peerBulkTcpAddrsRef.current[targetPeerId];
     }
-    const p2pTarget = isTauriRuntime() ? peerP2pEndpointsRef.current[targetPeerId] : undefined;
+    let p2pTarget = isTauriRuntime() ? getP2pHintForPeer(targetPeerId) : undefined;
+    if (p2pTarget && sanitizeDirectSocketAddrs(p2pTarget.directAddrs).length === 0) {
+      p2pTarget = (await refreshPeerP2pHint(targetPeerId)) ?? p2pTarget;
+    }
     if (p2pTarget) {
       const p2pRes = await mesh.sendP2p({
         authorId: targetPeerId,
         endpointId: p2pTarget.endpointId,
-        directAddrs: sanitizeDirectSocketAddrs(p2pTarget.directAddrs),
         relayUrl: p2pTarget.relayUrl ?? null,
+        directAddrs: sanitizeDirectSocketAddrs(p2pTarget.directAddrs),
         lane: 'bulk',
         packet,
       });
@@ -4935,6 +5798,8 @@ export default function App() {
         });
         if (res.saved) {
           setComposerNotice(`Saved "${res.fileName}" via destination picker (never auto-opened).`);
+        } else if (res.error) {
+          setComposerNotice(`Could not save "${res.fileName}": ${res.error}`);
         }
       } catch (err) {
         setComposerNotice(
@@ -5028,19 +5893,18 @@ export default function App() {
   }
 
   function handleToggleInvite(roomId: RoomId) {
-    setRooms((prev) => {
-      const r = prev[roomId];
-      if (!r) return prev;
-      const nextActive = !r.inviteActive;
-      return {
-        ...prev,
-        [roomId]: {
-          ...r,
-          inviteActive: nextActive,
-          inviteExpiresAtMs: nextActive ? Date.now() + 5 * 60_000 : null,
-        },
-      };
-    });
+    const nextActive = !stateRef.current.rooms[roomId]?.inviteActive;
+    const inviteExpiresAtMs = nextActive ? Date.now() + 5 * 60_000 : null;
+    const committed = commitRoomMutation(roomId, (room) => ({
+      ...room,
+      inviteActive: nextActive,
+      inviteExpiresAtMs,
+    }));
+    if (committed && nextActive) {
+      // stateRef was advanced synchronously by commitRoomMutation, so the
+      // announce can include the newly opened join-code tag immediately.
+      void runRendezvousAnnounce(true);
+    }
   }
 
   async function handleResetJoinCode(roomId: RoomId) {
@@ -5078,19 +5942,19 @@ export default function App() {
 
     const nextLog = recordSequence(room.logs[identity.authorId] ?? createEmptyLogState(), seq).next;
 
-    setRooms((prev) => ({
-      ...prev,
-      [roomId]: {
-        ...room,
-        joinCode: newCode,
-        inviteActive: true,
-        inviteExpiresAtMs: Date.now() + 5 * 60_000,
-        clock: hlc,
-        localNextSeq: seq + 1,
-        logs: { ...room.logs, [identity.authorId]: nextLog },
-        messages: { ...room.messages, [sysMsg.id]: sysMsg },
-      },
+    const inviteExpiresAtMs = Date.now() + 5 * 60_000;
+    const committed = commitRoomMutation(roomId, (latest) => ({
+      ...latest,
+      joinCode: newCode,
+      inviteActive: true,
+      inviteExpiresAtMs,
+      clock: hlc,
+      localNextSeq: seq + 1,
+      logs: { ...latest.logs, [identity.authorId]: nextLog },
+      messages: { ...latest.messages, [sysMsg.id]: sysMsg },
     }));
+    // stateRef is advanced synchronously, so the announce sees the new code tag.
+    if (committed) void runRendezvousAnnounce(true);
   }
 
   function commitRoomMutation(
@@ -5135,20 +5999,17 @@ export default function App() {
       );
     }
 
-    // Rotation and system message are broadcast only after the local state
+    // Rotation and system message are broadcast over LAN and P2P only after the local state
     // transition has committed successfully.
     const latestRoom = stateRef.current.rooms[roomId];
-    const roomTargets = latestRoom
-      ? Object.values(latestRoom.members)
-          .filter((m) => m.id !== activeIdentity.authorId && m.status === 'active')
-          .map((m) => m.id)
-      : undefined;
-    sendControlEverywhere(meshRef.current, result.rotationPacket, peerP2pEndpointsRef.current, roomTargets);
-    sendControlEverywhere(
+    const targetIds = latestRoom
+      ? Object.keys(latestRoom.members)
+      : [];
+    void sendControlEverywhere(meshRef.current, result.rotationPacket, targetIds);
+    void sendControlEverywhere(
       meshRef.current,
       buildDataPacket(activeIdentity.authorId, roomId, result.systemMessage),
-      peerP2pEndpointsRef.current,
-      roomTargets,
+      targetIds,
     );
   }
 
@@ -5166,9 +6027,10 @@ export default function App() {
       if (hint?.endpointId) {
         void disconnectNativeP2pPeer(hint.endpointId, targetId);
       }
-      delete peerP2pEndpointsRef.current[targetId];
       peerEndpointDirectoryRef.current.delete(targetId);
+      delete peerP2pEndpointsRef.current[targetId];
       delete peerBulkTcpAddrsRef.current[targetId];
+      pendingControlQueueRef.current.removeForTarget(targetId);
       const latestRoom = stateRef.current.rooms[roomId];
       if (latestRoom) {
         const activeIds = Object.values(latestRoom.members)
@@ -5200,7 +6062,7 @@ export default function App() {
     const activeIdentity = stateRef.current.identity;
     const room = stateRef.current.rooms[roomId];
     if (!activeIdentity || !room) return;
-    sendControlEverywhere(
+    void sendControlEverywhere(
       meshRef.current,
       createSyncRequest({
         senderId: activeIdentity.authorId,
@@ -5208,7 +6070,6 @@ export default function App() {
         roomId: room.roomId,
         currentEpoch: room.currentEpoch,
       }),
-      peerP2pEndpointsRef.current,
       [room.ownerId],
     );
     setComposerNotice(
@@ -5262,15 +6123,15 @@ export default function App() {
     const selfMember = activeRoom.members[identity.authorId];
     if (!selfMember || selfMember.status !== 'active') return;
     rotationRetryCountRef.current.clear();
-    const roomTargets = Object.values(activeRoom.members)
+    const activeMemberIds = Object.values(activeRoom.members)
       .filter((m) => m.id !== identity.authorId && m.status === 'active')
       .map((m) => m.id);
     if (activeRoom.ownerId === identity.authorId) {
       for (const rot of getPendingRotationPacketsForRetry(activeRoom)) {
-        sendControlEverywhere(meshRef.current, rot, peerP2pEndpointsRef.current, roomTargets);
+        void sendControlEverywhere(meshRef.current, rot, activeMemberIds);
       }
     } else {
-      sendControlEverywhere(
+      void sendControlEverywhere(
         meshRef.current,
         createSyncRequest({
           senderId: identity.authorId,
@@ -5278,20 +6139,18 @@ export default function App() {
           roomId: activeRoom.roomId,
           currentEpoch: activeRoom.currentEpoch,
         }),
-        peerP2pEndpointsRef.current,
         [activeRoom.ownerId],
       );
     }
-    // Broadcast real Have summary to any open tabs and remote peers
-    sendControlEverywhere(
+    // Broadcast real Have summary over LAN & P2P
+    void sendControlEverywhere(
       meshRef.current,
       {
         type: 'have',
         senderId: identity.authorId,
         summary: buildHaveSummary(activeRoom),
       },
-      peerP2pEndpointsRef.current,
-      roomTargets,
+      activeMemberIds,
     );
 
     // Heal any held simulated gap messages using computeWants
@@ -5436,11 +6295,6 @@ export default function App() {
         'Cannot create a new workspace while existing local storage is awaiting recovery or reset.',
       );
     }
-    if (typeof crypto === 'undefined' || !crypto.subtle) {
-      throw new Error(
-        'WebCrypto (crypto.subtle) is unavailable in this WebView context. Ensure HTTPS origin (https://tauri.localhost) is active.',
-      );
-    }
     const fresh = await createInitialWorkspace(newName, lanReachability.primaryAddr ?? '');
     const initialPayload: PersistedWorkspace = {
       theme,
@@ -5537,18 +6391,7 @@ export default function App() {
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              onClick={() => {
-                void (async () => {
-                  if (isTauriRuntime()) {
-                    try {
-                      await retryNativeVaultUnlock();
-                    } catch {
-                      // runWorkspaceBoot will re-surface the authoritative native error if still locked.
-                    }
-                  }
-                  await runWorkspaceBoot();
-                })();
-              }}
+              onClick={() => void runWorkspaceBoot()}
               className="px-4 py-2 text-xs font-semibold rounded-[4px] cursor-pointer"
               style={{ backgroundColor: 'var(--accent-fill)', color: 'var(--accent-on-fill)' }}
             >
@@ -5607,18 +6450,13 @@ export default function App() {
     );
   }
 
-  const isMobileViewport = windowWidth < 768;
-  const showMobileRoomList = isMobileViewport && screen === 'room' && !mobileChatOpen;
   const showRoomsSidebar =
-    isMobileViewport
-      ? showMobileRoomList
-      : screen === 'room' ||
-        screen === 'create' ||
-        screen === 'join' ||
-        screen === 'room-settings';
-  const showMobileMainPane = !isMobileViewport || !showMobileRoomList;
+    screen === 'room' ||
+    screen === 'create' ||
+    screen === 'join' ||
+    screen === 'room-settings';
   const showRightPanel =
-    rightPanelOpen && screen === 'room' && activeRoom !== null;
+    rightPanelOpen && windowWidth >= 960 && screen === 'room' && activeRoom !== null;
   const activeMembers = activeRoom ? Object.values(activeRoom.members) : [];
   const activeCount = activeRoom ? getActiveMemberCount(activeRoom) : 0;
   const connectedPeers = activeRoom
@@ -5659,25 +6497,20 @@ export default function App() {
   };
 
   return (
-    <div
-      className="flex flex-col md:flex-row h-dvh w-full overflow-hidden pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)]"
-      style={{ backgroundColor: 'var(--bg)' }}
-    >
-      {/* Column 1: Compact Left Navigation Rail (desktop/tablet) */}
-      <div className="hidden md:flex shrink-0">
-        <NavRail
-          activeSection={activeNavSection}
-          totalUnread={totalUnread}
-          labRoomCount={labRooms.length}
-          securityAlertCount={securityAlertCount}
-          lanConnected={!allPeersOffline}
-          identityName={identity.displayName}
-          identityId={identity.authorId}
-          onSelectSection={handleSelectNavSection}
-        />
-      </div>
+    <div className="flex h-dvh w-full overflow-hidden" style={{ backgroundColor: 'var(--bg)' }}>
+      {/* Column 1: Compact Left Navigation Rail */}
+      <NavRail
+        activeSection={activeNavSection}
+        totalUnread={totalUnread}
+        labRoomCount={labRooms.length}
+        securityAlertCount={securityAlertCount}
+        lanConnected={!allPeersOffline}
+        identityName={identity.displayName}
+        identityId={identity.authorId}
+        onSelectSection={handleSelectNavSection}
+      />
 
-      {/* Column 2: Rooms & Conversations Sidebar (full-screen room list on phones when chat is closed) */}
+      {/* Column 2: Rooms & Conversations Sidebar */}
       {showRoomsSidebar && (
         <RoomsSidebar
           rooms={sortedRoomList}
@@ -5696,7 +6529,6 @@ export default function App() {
       )}
 
       {/* Main Content Pane */}
-      {showMobileMainPane && (
       <main
         className="flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden"
         style={{ backgroundColor: 'var(--bg)' }}
@@ -6012,9 +6844,27 @@ export default function App() {
               allPeersOffline={allPeersOffline}
               resourceProfile={resourceProfile}
               peerSnapshots={peerTransportSnapshots}
+              relayConfig={relayConfigState}
               rendezvousServer={rendezvousServer}
-              rendezvousCaPem={rendezvousCaPem}
+              rendezvousCustomCaPem={rendezvousCustomCaPem}
               rendezvousStatus={rendezvousStatus}
+              onCheckRendezvousHealth={async (serverHostPort: string, customCaPem?: string) => {
+                const validated = validateRendezvousServerHostPort(serverHostPort);
+                if (!validated) {
+                  return {
+                    ok: false,
+                    error: 'Invalid TLS rendezvous host:port. Use https://host[:port] or host:port.',
+                  };
+                }
+                const caToUse = customCaPem !== undefined ? customCaPem : stateRef.current.rendezvousCustomCaPem;
+                const res = await checkNativeRendezvousHealth(validated, caToUse);
+                if (res.ok) {
+                  setRendezvousStatus(`TLS 1.2/1.3 verified (${validated})`);
+                } else {
+                  setRendezvousStatus(`TLS health check failed (${res.error})`);
+                }
+                return res;
+              }}
               onChangeResourceProfile={(nextProfile) => {
                 setResourceProfile(nextProfile);
                 if (isTauriRuntime()) {
@@ -6025,46 +6875,64 @@ export default function App() {
                 setRelayConfigState(cfg);
                 const eid = await configureNativeP2pRelay(cfg);
                 await refreshLanAndPeerSnapshots();
-                if (stateRef.current.rendezvousServer.trim() && !stateRef.current.allPeersOffline) {
-                  void runRendezvousAnnounce(true);
-                }
+                void runRendezvousAnnounce(true);
                 return eid;
               }}
-              onConfigureRendezvous={async (rawHostPort: string, rawCaPem?: string) => {
-                const cleaned = rawHostPort.trim();
-                const cleanedCa = rawCaPem?.trim() ?? '';
-                if (cleanedCa && !validateCustomCaPem(cleanedCa)) {
-                  return {
-                    ok: false,
-                    error: 'Custom Root CA PEM must contain valid -----BEGIN CERTIFICATE----- / -----END CERTIFICATE----- blocks.',
-                  };
+              onConfigureRendezvous={async (serverHostPort: string, customCaPem?: string) => {
+                const trimmed = serverHostPort.trim();
+                const caCheck = validateCustomCaPemInput(
+                  customCaPem !== undefined ? customCaPem : stateRef.current.rendezvousCustomCaPem,
+                );
+                if (!caCheck.ok) {
+                  return { ok: false, error: caCheck.error };
                 }
-                if (!cleaned) {
+                setRendezvousCustomCaPem(caCheck.pem);
+                if (!trimmed) {
                   setRendezvousServer('');
-                  setRendezvousCaPem('');
-                  stateRef.current.rendezvousServer = '';
-                  stateRef.current.rendezvousCaPem = '';
-                  setRendezvousStatus('Directory server cleared (using LAN + Direct + N0 relay).');
+                  setRendezvousStatus('Rendezvous disabled (LAN & direct P2P still active).');
+                  lastRendezvousSignatureRef.current = '';
                   return { ok: true };
                 }
-                const valid = validateRendezvousServerHostPort(cleaned);
-                if (!valid) {
+                const validated = validateRendezvousServerHostPort(trimmed);
+                if (!validated) {
                   return {
                     ok: false,
-                    error: 'Rendezvous endpoint must be https://host[:port] or host:port over TLS (for example, https://rendezvous.example.com or 203.0.113.10:8443).',
+                    error: 'Invalid TLS rendezvous endpoint. Use https://host[:port] or host:port (no http:// or paths).',
                   };
                 }
-                setRendezvousServer(valid);
-                setRendezvousCaPem(cleanedCa);
-                stateRef.current.rendezvousServer = valid;
-                stateRef.current.rendezvousCaPem = cleanedCa;
-                await runRendezvousAnnounce(true);
-                await runRendezvousRoomDiscovery(undefined, true);
+                setRendezvousServer(validated);
+                lastRendezvousSignatureRef.current = '';
+                rendezvousCooldownUntilRef.current = 0;
+                const me = stateRef.current.identity;
+                if (isTauriRuntime() && me) {
+                  const activeRooms = Object.values(stateRef.current.rooms).filter(
+                    (r) => r.members[me.authorId]?.status === 'active',
+                  );
+                  const roomTags = await buildRendezvousRoomTags({
+                    rooms: activeRooms,
+                    selfAuthorId: me.authorId,
+                  });
+                  const res = await announceNativeRendezvous({
+                    serverAddr: validated,
+                    authorId: me.authorId,
+                    directAddrs: sanitizeDirectSocketAddrs(nativeDirectAddrsRef.current),
+                    roomTags,
+                    ttlMs: RENDEZVOUS_DEFAULT_TTL_MS,
+                    customCaPem: caCheck.pem,
+                  });
+                  if (res.ok) {
+                    lastRendezvousAnnounceAtRef.current = Date.now();
+                    setRendezvousStatus(
+                      `Announced (${res.announcement.directAddrs.length} direct addr${res.announcement.directAddrs.length === 1 ? '' : 's'}) via ${validated}`,
+                    );
+                    void runRendezvousRoomDiscovery(activeRooms, true);
+                    return { ok: true };
+                  }
+                  setRendezvousStatus(`Configured ${validated} (announce failed: ${res.error})`);
+                  return { ok: false, error: res.error };
+                }
+                setRendezvousStatus(`Configured rendezvous server: ${validated}`);
                 return { ok: true };
-              }}
-              onRefreshRendezvousNow={async () => {
-                await runRendezvousAnnounce(true);
-                await runRendezvousRoomDiscovery(undefined, true);
               }}
               onBack={() => setScreen('room')}
               onRestoreIdentity={(restored) => setIdentity(restored)}
@@ -6168,20 +7036,10 @@ export default function App() {
           <>
             {/* Room Header */}
             <header
-              className="h-[58px] px-3 sm:px-5 border-b flex items-center justify-between gap-2 sm:gap-3 shrink-0 relative"
+              className="h-[58px] px-5 border-b flex items-center justify-between gap-3 shrink-0 relative"
               style={{ borderColor: 'var(--border)', backgroundColor: 'var(--bg)' }}
             >
-              <div className="flex items-center gap-2 sm:gap-3 min-w-0">
-                <button
-                  type="button"
-                  onClick={() => setMobileChatOpen(false)}
-                  title="Back to rooms"
-                  aria-label="Back to rooms"
-                  className="md:hidden w-9 h-9 rounded-[8px] inline-flex items-center justify-center cursor-pointer bg-transparent border-0 shrink-0 hover:bg-[var(--hover)]"
-                  style={{ color: 'var(--text)' }}
-                >
-                  <ArrowLeft className="w-4 h-4" />
-                </button>
+              <div className="flex items-center gap-3 min-w-0">
                 <RoomSigil roomId={activeRoom.roomId} name={activeRoom.name} size="md" />
                 <div className="min-w-0">
                   <h1 className="text-[16px] font-semibold m-0 leading-tight truncate">
@@ -7022,7 +7880,7 @@ export default function App() {
               </div>
 
               <div
-                className="hidden sm:flex items-center justify-center gap-3 text-[11px] pt-0.5"
+                className="flex items-center justify-center gap-3 text-[11px] pt-0.5"
                 style={{ color: 'var(--muted)' }}
               >
                 {draft.length > 0 && (
@@ -7049,13 +7907,13 @@ export default function App() {
           <div className="flex-1 flex flex-col items-center justify-center p-8 text-center space-y-3">
             <h1 className="text-[20px] font-semibold m-0">No room selected</h1>
             <p className="text-sm max-w-[380px] m-0" style={{ color: 'var(--muted)' }}>
-              Create a new encrypted LAN room or join a teammate using a 12-character code or QR invite.
+              Create a new encrypted LAN room or join a teammate using a 12-character code. Press Ctrl+K anytime to switch.
             </p>
-            <div className="flex flex-wrap items-center justify-center gap-2 pt-2">
+            <div className="flex items-center gap-2 pt-2">
               <button
                 type="button"
                 onClick={() => setScreen('create')}
-                className="min-h-[42px] px-4 py-2 text-sm font-semibold rounded-[8px] cursor-pointer"
+                className="px-4 py-2 text-sm font-semibold rounded-[4px] cursor-pointer"
                 style={{ backgroundColor: 'var(--accent-fill)', color: 'var(--accent-on-fill)' }}
               >
                 Create room
@@ -7063,48 +7921,18 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => setScreen('join')}
-                className="min-h-[42px] px-4 py-2 text-sm font-semibold rounded-[8px] border cursor-pointer"
+                className="px-4 py-2 text-sm font-semibold rounded-[4px] border cursor-pointer"
                 style={{ borderColor: 'var(--border)', color: 'var(--text)' }}
               >
-                Join with code / QR
+                Join with code
               </button>
             </div>
           </div>
         )}
       </main>
-      )}
 
-      {/* Bottom Navigation Bar (phones < 768px, hidden while inside active chat room or subviews) */}
-      {isMobileViewport && !mobileChatOpen && screen !== 'room-settings' && screen !== 'create' && screen !== 'join' && (
-        <div className="md:hidden shrink-0 border-t" style={{ borderColor: 'var(--border)', backgroundColor: 'var(--surface)' }}>
-          <NavRail
-            orientation="bottom"
-            activeSection={activeNavSection}
-            totalUnread={totalUnread}
-            labRoomCount={labRooms.length}
-            securityAlertCount={securityAlertCount}
-            lanConnected={!allPeersOffline}
-            identityName={identity.displayName}
-            identityId={identity.authorId}
-            onSelectSection={handleSelectNavSection}
-          />
-        </div>
-      )}
-
-      {/* Collapsible Right Contextual Panel (drawer overlay below 960px, docked column >= 960px) */}
+      {/* Collapsible Right Contextual Panel (Info | Pins | Files; auto-closes below 960px wide) */}
       {showRightPanel && activeRoom && (
-        <div
-          className={
-            windowWidth < 960
-              ? 'fixed inset-0 z-40 flex justify-end bg-black/50 pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)]'
-              : 'contents'
-          }
-          onClick={(e) => {
-            if (windowWidth < 960 && e.target === e.currentTarget) {
-              setRightPanelOpen(false);
-            }
-          }}
-        >
         <RightContextPanel
           tab={rightPanelTab}
           room={activeRoom}
@@ -7165,7 +7993,6 @@ export default function App() {
           onCancelFile={(msg) => void handleCancelFileTransfer(msg)}
           onResumeFile={(msg) => void handleResumeFileTransfer(msg)}
         />
-        </div>
       )}
 
       {/* Global Dialogs */}
@@ -7181,3 +8008,5 @@ export default function App() {
     </div>
   );
 }
+
+

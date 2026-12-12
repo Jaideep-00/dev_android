@@ -101,7 +101,7 @@ export function budgetForResourceProfile(
 
 /**
  * Computes effective reconnecting/offline thresholds aligned with the active adaptive heartbeat
- * interval plus a bounded grace extension during recent network switches or Android resume.
+ * interval plus a bounded grace extension during recent network switches or OS sleep/resume.
  */
 export function computeEffectivePresenceTimeouts(
   budget: AdaptiveNetworkBudget,

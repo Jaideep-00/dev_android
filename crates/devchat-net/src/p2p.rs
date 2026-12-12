@@ -1,11 +1,17 @@
 use crate::transport::ConnectionRegistry;
-use crate::{validate_bulk_tcp_frame_with_type, validate_inbound_udp_frame_with_type, MAX_BULK_TCP_PACKET_BYTES, MAX_UDP_PACKET_BYTES};
+use crate::{
+    validate_bulk_tcp_frame_with_type, validate_inbound_udp_frame_with_type,
+    MAX_BULK_TCP_PACKET_BYTES, MAX_UDP_PACKET_BYTES,
+};
 use devchat_core::transport::{
     PathCandidate, PeerConnectionState, TrafficLane, TransportPathKind, DEVCHAT_ALPN_BULK,
     DEVCHAT_ALPN_CTRL,
 };
 use iroh::endpoint::{presets, Connection, SendStream};
-use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMap, RelayMode, RelayUrl, SecretKey, TransportAddr, Watcher};
+use iroh::{
+    Endpoint, EndpointAddr, EndpointId, RelayMap, RelayMode, RelayUrl, SecretKey, TransportAddr,
+    Watcher,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -310,7 +316,9 @@ impl IrohMeshHandle {
 
         let mut builder = match relay_config.mode {
             RelayConfigMode::DefaultPublic => Endpoint::builder(presets::N0),
-            RelayConfigMode::Disabled | RelayConfigMode::Custom => Endpoint::builder(presets::Minimal),
+            RelayConfigMode::Disabled | RelayConfigMode::Custom => {
+                Endpoint::builder(presets::Minimal)
+            }
         };
 
         builder = builder
@@ -363,8 +371,9 @@ impl IrohMeshHandle {
 
         let connections: Arc<AsyncMutex<HashMap<(EndpointId, TrafficLane), Connection>>> =
             Arc::new(AsyncMutex::new(HashMap::new()));
-        let send_streams: Arc<AsyncMutex<HashMap<(EndpointId, TrafficLane), Arc<AsyncMutex<SendStream>>>>> =
-            Arc::new(AsyncMutex::new(HashMap::new()));
+        let send_streams: Arc<
+            AsyncMutex<HashMap<(EndpointId, TrafficLane), Arc<AsyncMutex<SendStream>>>>,
+        > = Arc::new(AsyncMutex::new(HashMap::new()));
         let peer_author_hints: Arc<AsyncMutex<HashMap<EndpointId, String>>> =
             Arc::new(AsyncMutex::new(HashMap::new()));
 
@@ -390,7 +399,8 @@ impl IrohMeshHandle {
             let watch_cb = Arc::new(on_addr_change);
             tokio::spawn(async move {
                 let mut addr_watcher = watch_ep.watch_addr();
-                let mut last_emitted = collect_snapshot_from_endpoint(&watch_ep, &addr_watcher.get());
+                let mut last_emitted =
+                    collect_snapshot_from_endpoint(&watch_ep, &addr_watcher.get());
                 if let Ok(mut g) = snap_store.lock() {
                     *g = last_emitted.clone();
                 }
@@ -507,14 +517,17 @@ impl IrohMeshHandle {
                         let Ok(mut recv) = conn.accept_uni().await else {
                             break;
                         };
-                        let Ok(stream_permit) = Arc::clone(&stream_slots).try_acquire_owned() else {
+                        let Ok(stream_permit) = Arc::clone(&stream_slots).try_acquire_owned()
+                        else {
                             drop(recv);
                             continue;
                         };
                         let cb_stream = Arc::clone(&cb);
                         let conn_stream = conn.clone();
                         let initial_path = path_kind;
-                        let initial_src = relay_url.clone().unwrap_or_else(|| format!("iroh:{remote_eid}"));
+                        let initial_src = relay_url
+                            .clone()
+                            .unwrap_or_else(|| format!("iroh:{remote_eid}"));
                         tokio::spawn(async move {
                             let _stream_permit = stream_permit;
                             let mut len_buf = [0u8; 4];
@@ -557,7 +570,8 @@ impl IrohMeshHandle {
                                     if frame_counter % 32 == 0 {
                                         let (p, _, r) = detect_conn_path(&conn_stream);
                                         curr_path = p;
-                                        src_label = r.unwrap_or_else(|| format!("iroh:{remote_eid}"));
+                                        src_label =
+                                            r.unwrap_or_else(|| format!("iroh:{remote_eid}"));
                                     }
                                     frame_counter = frame_counter.wrapping_add(1);
                                     cb_stream(IncomingP2pPacket {
@@ -615,10 +629,16 @@ impl IrohMeshHandle {
         self.latest_snapshot
             .lock()
             .map(|g| g.clone())
-            .unwrap_or_else(|_| collect_snapshot_from_endpoint(&self.endpoint, &self.endpoint.addr()))
+            .unwrap_or_else(|_| {
+                collect_snapshot_from_endpoint(&self.endpoint, &self.endpoint.addr())
+            })
     }
 
-    pub async fn bind_author_to_endpoint(&self, endpoint_id_str: &str, author_id: String) -> Result<(), P2pError> {
+    pub async fn bind_author_to_endpoint(
+        &self,
+        endpoint_id_str: &str,
+        author_id: String,
+    ) -> Result<(), P2pError> {
         let eid: EndpointId = endpoint_id_str
             .trim()
             .parse()
@@ -831,9 +851,10 @@ mod tests {
         let reg_b = Arc::new(ConnectionRegistry::new(false));
         let (tx_b, mut rx_b) = mpsc::channel::<IncomingP2pPacket>(16);
 
-        let peer_a = IrohMeshHandle::start(None, RelayConfig::default(), Arc::clone(&reg_a), |_| {})
-            .await
-            .expect("peer_a starts");
+        let peer_a =
+            IrohMeshHandle::start(None, RelayConfig::default(), Arc::clone(&reg_a), |_| {})
+                .await
+                .expect("peer_a starts");
         let peer_b = IrohMeshHandle::start(
             None,
             RelayConfig::default(),
@@ -880,7 +901,9 @@ mod tests {
         assert!(lanes.contains(&TrafficLane::Bulk));
 
         // Verify disconnect removes peer cleanly
-        peer_a.disconnect_peer(&peer_b.endpoint_id_string(), "bob").await;
+        peer_a
+            .disconnect_peer(&peer_b.endpoint_id_string(), "bob")
+            .await;
         assert!(reg_a.snapshots().is_empty());
 
         peer_a.close().await;
@@ -946,9 +969,10 @@ mod tests {
         let done_cell = Arc::new(tokio::sync::Mutex::new(Some(done_tx)));
         let total_chunks = 80usize; // 80 x 128 KiB ~ 10 MiB raw payload
 
-        let peer_a = IrohMeshHandle::start(None, RelayConfig::default(), Arc::clone(&reg_a), |_| {})
-            .await
-            .unwrap();
+        let peer_a =
+            IrohMeshHandle::start(None, RelayConfig::default(), Arc::clone(&reg_a), |_| {})
+                .await
+                .unwrap();
         let peer_b = IrohMeshHandle::start(
             None,
             RelayConfig::default(),
@@ -1001,7 +1025,10 @@ mod tests {
             "[P2P QUIC BENCH] connect_plus_ctrl_ms={:.2} bulk_10MiB_ms={:.2} throughput_MB_s={:.2}",
             connect_plus_first_ctrl_ms, bulk_ms, throughput_mbps
         );
-        assert_eq!(received_count.load(std::sync::atomic::Ordering::SeqCst), total_chunks);
+        assert_eq!(
+            received_count.load(std::sync::atomic::Ordering::SeqCst),
+            total_chunks
+        );
 
         peer_a.close().await;
         peer_b.close().await;
@@ -1161,7 +1188,10 @@ mod tests {
 
         assert_eq!(update.endpoint_id, peer.endpoint_id_string());
         assert_eq!(update.relay_urls, vec![relay_url.to_string()]);
-        assert_eq!(peer.current_address_snapshot().endpoint_id, peer.endpoint_id_string());
+        assert_eq!(
+            peer.current_address_snapshot().endpoint_id,
+            peer.endpoint_id_string()
+        );
 
         // Closing the handle cleanly shuts down the watcher without hanging.
         tokio::time::timeout(Duration::from_secs(3), peer.close())

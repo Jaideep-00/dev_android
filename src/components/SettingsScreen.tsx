@@ -19,7 +19,6 @@ import {
   importEncryptedIdentityBackup,
   type EncryptedIdentityBackup,
 } from '../engine/crypto';
-import { saveTextExportWithPicker } from '../engine/fileTransfer';
 import type {
   LocalIdentity,
   NotificationPreferences,
@@ -149,24 +148,18 @@ export function SettingsScreen({
       return;
     }
     const backup = await exportEncryptedIdentityBackup(identity, exportPassphrase);
-    try {
-      const saveRes = await saveTextExportWithPicker({
-        text: JSON.stringify(backup, null, 2),
-        fileName: `devchat-identity-${identity.authorId.slice(0, 8)}.devchat-key.json`,
-        mimeType: 'application/json',
-      });
-      if (saveRes.cancelled) return;
-      setExportPassphrase('');
-      setStatusMsg({
-        kind: 'ok',
-        text: 'Encrypted identity backup exported. Keep your passphrase safe.',
-      });
-    } catch (err) {
-      setStatusMsg({
-        kind: 'err',
-        text: err instanceof Error ? err.message : 'Unable to export identity backup.',
-      });
-    }
+    const blob = new Blob([JSON.stringify(backup, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `devchat-identity-${identity.authorId.slice(0, 8)}.devchat-key.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+    setExportPassphrase('');
+    setStatusMsg({
+      kind: 'ok',
+      text: 'Encrypted identity backup downloaded. Keep your passphrase safe.',
+    });
   }
 
   async function handleImportFile(e: React.ChangeEvent<HTMLInputElement>) {
@@ -632,7 +625,7 @@ export function SettingsScreen({
                   <div>
                     <h2 className="text-sm font-semibold m-0">Local data</h2>
                     <p className="text-[11px] m-0 mt-0.5" style={{ color: 'var(--muted)' }}>
-                      Sealed with Android Keystore / Windows DPAPI (or encrypted browser storage)
+                      Sealed with Windows DPAPI (or encrypted browser storage)
                     </p>
                   </div>
                 </div>

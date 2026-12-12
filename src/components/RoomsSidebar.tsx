@@ -43,7 +43,7 @@ export function RoomsSidebar({
   return (
     <aside
       aria-label="Rooms and conversations"
-      className="w-full md:w-[264px] shrink-0 h-full min-h-0 flex-1 md:flex-none flex flex-col border-r overflow-hidden"
+      className="w-[264px] shrink-0 h-full min-h-0 flex flex-col border-r overflow-hidden"
       style={{ backgroundColor: 'var(--surface)', borderColor: 'var(--border)' }}
     >
       {/* Header */}
@@ -57,7 +57,7 @@ export function RoomsSidebar({
             onClick={onJoinRoom}
             title="Join room with invite code or QR"
             aria-label="Join room"
-            className="min-w-[38px] min-h-[38px] md:w-8 md:h-8 md:min-w-0 md:min-h-0 rounded-[8px] border inline-flex items-center justify-center cursor-pointer transition-colors hover:bg-[var(--hover)]"
+            className="w-8 h-8 rounded-[7px] border inline-flex items-center justify-center cursor-pointer transition-colors hover:bg-[var(--hover)]"
             style={{
               backgroundColor: 'var(--bg)',
               borderColor: 'var(--border)',
@@ -71,7 +71,7 @@ export function RoomsSidebar({
             onClick={onCreateRoom}
             title="Create new encrypted room"
             aria-label="Create room"
-            className="min-w-[38px] min-h-[38px] md:w-8 md:h-8 md:min-w-0 md:min-h-0 rounded-[8px] inline-flex items-center justify-center cursor-pointer transition-opacity hover:opacity-90 border-0"
+            className="w-8 h-8 rounded-[7px] inline-flex items-center justify-center cursor-pointer transition-opacity hover:opacity-90 border-0"
             style={{
               backgroundColor: 'var(--accent-fill)',
               color: 'var(--accent-on-fill)',
@@ -87,7 +87,7 @@ export function RoomsSidebar({
         <button
           type="button"
           onClick={onOpenCommandPalette}
-          className="w-full h-10 md:h-9 px-3 rounded-[8px] border flex items-center justify-between gap-2 text-xs cursor-pointer transition-colors hover:bg-[var(--hover)]"
+          className="w-full h-9 px-3 rounded-[8px] border flex items-center justify-between gap-2 text-xs cursor-pointer transition-colors hover:bg-[var(--hover)]"
           style={{
             backgroundColor: 'var(--bg)',
             borderColor: 'var(--border)',
@@ -98,7 +98,7 @@ export function RoomsSidebar({
             <Search className="w-3.5 h-3.5 shrink-0" />
             <span className="truncate">Search rooms and actions</span>
           </span>
-          <span className="hidden md:inline font-mono text-[10px] shrink-0 opacity-85">Ctrl K</span>
+          <span className="font-mono text-[10px] shrink-0 opacity-85">Ctrl K</span>
         </button>
       </div>
 

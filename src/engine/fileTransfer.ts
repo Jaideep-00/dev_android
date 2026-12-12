@@ -12,7 +12,6 @@ import {
 import { isValidEcP256PublicJwk } from './keyExchange';
 import type { LanWirePacket } from './lanChannel';
 import { sanitizeWindowsFilename } from './safety';
-import { isAndroidRuntime, saveNativeFileSaf } from './tauriBridge';
 import {
   FILE_CHUNK_CONCURRENCY,
   FILE_CHUNK_PIPELINE_LOW_WATER,
@@ -1564,27 +1563,45 @@ interface SaveFilePickerWindow {
  * (`showSaveFilePicker` streamed in bounded slices when supported, else zero-copy `<a download>`).
  * Never automatically opens or executes received files.
  */
+/** Headroom kept free above the incoming file size. */
+const DISK_FREE_HEADROOM_BYTES = 64 * 1024 * 1024;
+
+/**
+ * True when the device reports enough free storage for `sizeBytes` plus
+ * headroom. Fails open (returns true) when the storage-estimate API is
+ * unavailable, so capability differences between webviews never block a save.
+ */
+export async function hasEnoughStorageFor(sizeBytes: number): Promise<boolean> {
+  if (typeof navigator === 'undefined' || !navigator.storage?.estimate) {
+    return true;
+  }
+  try {
+    const estimate = await navigator.storage.estimate();
+    if (estimate.quota === undefined) return true;
+    const usage = estimate.usage ?? 0;
+    const free = estimate.quota - usage;
+    return free >= sizeBytes + DISK_FREE_HEADROOM_BYTES;
+  } catch {
+    return true;
+  }
+}
+
 export async function saveVerifiedFileWithPicker(params: {
   bytes: Uint8Array;
   sanitizedFileName: string;
   mimeType?: string;
-}): Promise<{ saved: boolean; cancelled?: boolean; fileName: string }> {
+}): Promise<{ saved: boolean; cancelled?: boolean; fileName: string; error?: string }> {
   const safeName = sanitizeWindowsFilename(params.sanitizedFileName);
   const safeMime = normalizeMimeType(params.mimeType);
 
-  if (isAndroidRuntime()) {
-    const safRes = await saveNativeFileSaf({
-      filename: safeName,
-      mimeType: safeMime,
-      bytesBase64: fastBytesToBase64(params.bytes),
-    });
-    if (!safRes.ok) {
-      throw new Error(safRes.error);
-    }
+  // Refuse writes that would exceed the device's free space (with a small
+  // headroom margin). Fail open when the API is unavailable so constrained
+  // webviews without the storage estimate never block legitimate saves.
+  if (!(await hasEnoughStorageFor(params.bytes.byteLength))) {
     return {
-      saved: safRes.saved,
-      ...(safRes.saved ? {} : { cancelled: true }),
+      saved: false,
       fileName: safeName,
+      error: 'Not enough free disk space for this file.',
     };
   }
 
@@ -1640,17 +1657,4 @@ export async function saveVerifiedFileWithPicker(params: {
   } finally {
     window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
-}
-
-export async function saveTextExportWithPicker(params: {
-  text: string;
-  fileName: string;
-  mimeType: string;
-}): Promise<{ saved: boolean; cancelled?: boolean; fileName: string }> {
-  const bytes = new TextEncoder().encode(params.text);
-  return saveVerifiedFileWithPicker({
-    bytes,
-    sanitizedFileName: params.fileName,
-    mimeType: params.mimeType,
-  });
 }

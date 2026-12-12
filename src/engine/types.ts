@@ -145,6 +145,12 @@ export interface DiagnosticsCounters {
   droppedRemovedAuthor: number;
   droppedOversized: number;
   droppedOther: number;
+  /** Relay reported the frame reached the final recipient's transport. */
+  relayReceiptsForwarded?: number;
+  /** Relay queued the frame because the recipient was unreachable. */
+  relayReceiptsQueued?: number;
+  /** Relay exhausted retries or TTL for the frame. */
+  relayReceiptsFailed?: number;
 }
 
 export interface EpochKeyRecord {
@@ -273,7 +279,6 @@ export interface NetworkInterfaceCandidate {
   ipv6?: string | null;
   isUp: boolean;
   isLoopback: boolean;
-  hasInternet?: boolean | null;
 }
 
 export type DiscoveryStage = 'mdns' | 'udp_broadcast' | 'manual';

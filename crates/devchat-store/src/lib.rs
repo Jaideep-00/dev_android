@@ -187,9 +187,8 @@ impl LocalStore {
 
         let tx = self.conn.transaction()?;
         if has_legacy_index {
-            let mut stmt = tx.prepare(
-                "SELECT message_id, room_id, author_name, body FROM message_index",
-            )?;
+            let mut stmt =
+                tx.prepare("SELECT message_id, room_id, author_name, body FROM message_index")?;
             let rows = stmt.query_map([], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
@@ -271,7 +270,9 @@ impl LocalStore {
     /// inside an ACID SQLite transaction so interrupted writes roll back safely.
     pub fn save_workspace_json(&self, workspace_json: &str, now_ms: i64) -> Result<(), StoreError> {
         if workspace_json.is_empty() || workspace_json.len() > MAX_WORKSPACE_JSON_BYTES {
-            return Err(StoreError::InvalidInput("workspace JSON length out of bounds"));
+            return Err(StoreError::InvalidInput(
+                "workspace JSON length out of bounds",
+            ));
         }
         let protected = self.vault.protect(workspace_json.as_bytes())?;
         let tx = self.conn.unchecked_transaction()?;
@@ -327,7 +328,9 @@ impl LocalStore {
             return Err(StoreError::InvalidInput("author name length out of bounds"));
         }
         if body.len() > MAX_INDEX_BODY_BYTES {
-            return Err(StoreError::InvalidInput("message body exceeds index ceiling"));
+            return Err(StoreError::InvalidInput(
+                "message body exceeds index ceiling",
+            ));
         }
         let payload_bytes = encode_protected_payload(author_name, body)?;
         let protected = self.vault.protect(&payload_bytes)?;
@@ -464,7 +467,10 @@ mod tests {
         assert_eq!(hits[0].body, "Compiled Rust SQLite FTS5 index cleanly");
 
         store.delete_room_messages("room-1").unwrap();
-        assert!(store.search_room_fts("room-1", "SQLite", 10).unwrap().is_empty());
+        assert!(store
+            .search_room_fts("room-1", "SQLite", 10)
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
@@ -613,7 +619,10 @@ mod tests {
         let exact_max = format!("{prefix}{large_pad}{suffix}");
         assert_eq!(exact_max.len(), MAX_WORKSPACE_JSON_BYTES);
         store.save_workspace_json(&exact_max, 2_000).unwrap();
-        assert_eq!(store.load_workspace_json().unwrap().as_deref(), Some(exact_max.as_str()));
+        assert_eq!(
+            store.load_workspace_json().unwrap().as_deref(),
+            Some(exact_max.as_str())
+        );
 
         // Restore small baseline then attempt > MAX_WORKSPACE_JSON_BYTES save
         store.save_workspace_json(original, 3_000).unwrap();
@@ -624,7 +633,10 @@ mod tests {
             Err(StoreError::InvalidInput(_))
         ));
         // Previously saved workspace remains intact and readable
-        assert_eq!(store.load_workspace_json().unwrap().as_deref(), Some(original));
+        assert_eq!(
+            store.load_workspace_json().unwrap().as_deref(),
+            Some(original)
+        );
     }
 
     #[test]
@@ -633,7 +645,12 @@ mod tests {
 
         // Room A has Unicode, hyphenated filenames, code syntax, and a max-length valid message body
         store
-            .index_message("a:1", "room-a", "Jürgen", "Café résumé naïve — 日本語 🚀 dev-chat.rs")
+            .index_message(
+                "a:1",
+                "room-a",
+                "Jürgen",
+                "Café résumé naïve — 日本語 🚀 dev-chat.rs",
+            )
             .unwrap();
         let long_body = format!("{} needle-token-end", "b".repeat(28 * 1024 - 32));
         store
@@ -646,14 +663,38 @@ mod tests {
             .unwrap();
 
         // Unicode, punctuation, and unmatched quotes must succeed without FTS5 syntax errors
-        assert_eq!(store.search_room_fts("room-a", "Café", 10).unwrap().len(), 1);
-        assert_eq!(store.search_room_fts("room-a", "日本語", 10).unwrap().len(), 1);
-        assert_eq!(store.search_room_fts("room-a", "dev-chat.rs", 10).unwrap().len(), 1);
-        assert_eq!(store.search_room_fts("room-a", "needle-token-end", 10).unwrap().len(), 1);
-        assert!(store.search_room_fts("room-a", "\"unclosed", 10).unwrap().is_empty());
+        assert_eq!(
+            store.search_room_fts("room-a", "Café", 10).unwrap().len(),
+            1
+        );
+        assert_eq!(
+            store.search_room_fts("room-a", "日本語", 10).unwrap().len(),
+            1
+        );
+        assert_eq!(
+            store
+                .search_room_fts("room-a", "dev-chat.rs", 10)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            store
+                .search_room_fts("room-a", "needle-token-end", 10)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(store
+            .search_room_fts("room-a", "\"unclosed", 10)
+            .unwrap()
+            .is_empty());
 
         // Empty query returns empty safely
-        assert!(store.search_room_fts("room-a", "   ", 10).unwrap().is_empty());
+        assert!(store
+            .search_room_fts("room-a", "   ", 10)
+            .unwrap()
+            .is_empty());
 
         // Maximum allowed query length passes cleanly; 1 byte over fails cleanly without hurting index
         let max_q = "a".repeat(MAX_FTS_QUERY_BYTES);
@@ -670,8 +711,14 @@ mod tests {
 
         // Deleting room-a removes room-a hits while preserving room-b
         store.delete_room_messages("room-a").unwrap();
-        assert!(store.search_room_fts("room-a", "Café", 10).unwrap().is_empty());
-        assert_eq!(store.search_room_fts("room-b", "Café", 10).unwrap().len(), 1);
+        assert!(store
+            .search_room_fts("room-a", "Café", 10)
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            store.search_room_fts("room-b", "Café", 10).unwrap().len(),
+            1
+        );
     }
 
     #[test]
@@ -699,7 +746,10 @@ mod tests {
         // Reopen from disk after simulated crash and verify original committed state survived.
         {
             let reopened = LocalStore::open(&db_path).unwrap();
-            assert_eq!(reopened.load_workspace_json().unwrap().as_deref(), Some(original));
+            assert_eq!(
+                reopened.load_workspace_json().unwrap().as_deref(),
+                Some(original)
+            );
         }
 
         let _ = std::fs::remove_file(&db_path);

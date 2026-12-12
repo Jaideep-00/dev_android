@@ -17,7 +17,6 @@ import {
   Users,
 } from 'lucide-react';
 import { formatPublicKeyFingerprint } from '../engine/crypto';
-import { saveTextExportWithPicker } from '../engine/fileTransfer';
 import type { JoinRequestPacket } from '../engine/keyExchangePackets';
 import { createRoomInviteUri, createSignedRoomInviteUri } from '../engine/qrInvite';
 import { getActiveMemberCount, getConnectedPeerCount, getOrderedMessages } from '../engine/sync';
@@ -111,28 +110,11 @@ export function RoomSettingsScreen({
     Object.values(room.members).find((m) => m.id !== selfId && m.status === 'active')?.id ?? '',
   );
 
-  const fallbackInvitePayload = useMemo(() => {
-    if (!hostFingerprint || !room.inviteActive) return null;
-    try {
-      return createRoomInviteUri({
-        joinCode: room.joinCode,
-        hostFingerprint,
-        roomName: room.name,
-        hostAddr: hostListenAddr,
-        hostEndpointId: hostEndpointId ?? undefined,
-        hostRelayUrl: hostRelayUrl ?? undefined,
-      });
-    } catch {
-      return null;
-    }
-  }, [hostFingerprint, room.inviteActive, room.joinCode, room.name, hostListenAddr, hostEndpointId, hostRelayUrl]);
-
-  const [signedInvitePayload, setSignedInvitePayload] = useState<typeof fallbackInvitePayload>(null);
-
+  const [signedQrUri, setSignedQrUri] = useState<string | null>(null);
   useEffect(() => {
     let cancelled = false;
-    if (!room.inviteActive || !hostFingerprint || !selfIdentity) {
-      setSignedInvitePayload(null);
+    if (!hostFingerprint || !room.inviteActive || !selfIdentity) {
+      setSignedQrUri(null);
       return;
     }
     void createSignedRoomInviteUri({
@@ -141,29 +123,26 @@ export function RoomSettingsScreen({
       hostPublicKeyJwk: selfIdentity.publicKeyJwk,
       hostPrivateKeyJwk: selfIdentity.privateKeyJwk,
       inviterName: selfIdentity.displayName,
-      expiresAtMs:
-        inviteSecondsRemaining > 0
-          ? Date.now() + Math.max(60_000, inviteSecondsRemaining * 1000)
-          : undefined,
+      expiresAtMs: Date.now() + Math.max(60_000, inviteSecondsRemaining * 1000),
       roomName: room.name,
       hostAddr: hostListenAddr,
       hostEndpointId: hostEndpointId ?? undefined,
       hostRelayUrl: hostRelayUrl ?? undefined,
     })
       .then((res) => {
-        if (!cancelled) setSignedInvitePayload(res);
+        if (!cancelled) setSignedQrUri(res.uri);
       })
       .catch(() => {
-        if (!cancelled) setSignedInvitePayload(null);
+        if (!cancelled) setSignedQrUri(null);
       });
     return () => {
       cancelled = true;
     };
   }, [
+    hostFingerprint,
     room.inviteActive,
     room.joinCode,
     room.name,
-    hostFingerprint,
     selfIdentity,
     hostListenAddr,
     hostEndpointId,
@@ -171,7 +150,31 @@ export function RoomSettingsScreen({
     inviteSecondsRemaining,
   ]);
 
-  const inviteQrPayload = signedInvitePayload ?? fallbackInvitePayload;
+  const inviteQrPayload = useMemo(() => {
+    if (!hostFingerprint || !room.inviteActive) return null;
+    try {
+      const base = createRoomInviteUri({
+        joinCode: room.joinCode,
+        hostFingerprint,
+        roomName: room.name,
+        hostAddr: hostListenAddr,
+        hostEndpointId: hostEndpointId ?? undefined,
+        hostRelayUrl: hostRelayUrl ?? undefined,
+      });
+      return signedQrUri ? { ...base, uri: signedQrUri } : base;
+    } catch {
+      return null;
+    }
+  }, [
+    hostFingerprint,
+    room.inviteActive,
+    room.joinCode,
+    room.name,
+    hostListenAddr,
+    hostEndpointId,
+    hostRelayUrl,
+    signedQrUri,
+  ]);
 
   const isOwner = room.ownerId === selfId;
   const members = Object.values(room.members);
@@ -209,11 +212,13 @@ export function RoomSettingsScreen({
         signatureHex: m.signatureHex,
       })),
     };
-    void saveTextExportWithPicker({
-      text: JSON.stringify(payload, null, 2),
-      fileName: `${room.name}-archive.json`,
-      mimeType: 'application/json',
-    });
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${room.name}-archive.json`;
+    a.click();
+    URL.revokeObjectURL(url);
   }
 
   function renderPresenceBadge(m: Member) {

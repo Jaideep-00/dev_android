@@ -117,7 +117,6 @@ export function RightContextPanel({
 }: RightContextPanelProps) {
   const members = Object.values(room.members);
   const activeMembersList = members.filter((m) => m.status === 'active');
-
   const [signedQrUri, setSignedQrUri] = useState<string | null>(null);
   useEffect(() => {
     let cancelled = false;
@@ -483,7 +482,7 @@ export function RightContextPanel({
   return (
     <aside
       aria-label="Room details panel"
-      className="w-full max-w-[340px] md:w-[316px] shrink-0 h-full min-h-0 border-l flex flex-col overflow-hidden"
+      className="w-[316px] shrink-0 min-h-0 border-l flex flex-col overflow-hidden"
       style={{ backgroundColor: 'var(--surface)', borderColor: 'var(--border)' }}
     >
       {/* Tab Header */}
@@ -638,7 +637,7 @@ export function RightContextPanel({
                         }).uri;
                       return (
                         <div className="flex justify-center pt-1">
-                          <InviteQrCode value={qrUri} sizePx={136} />
+                          <InviteQrCode value={qrUri} sizePx={128} />
                         </div>
                       );
                     } catch {

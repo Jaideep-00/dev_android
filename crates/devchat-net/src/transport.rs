@@ -102,7 +102,10 @@ impl ConnectionRegistry {
         }
 
         let prev_active = map.get(author_id).and_then(|e| e.active_path);
-        let prev_attempts = map.get(author_id).map(|e| e.reconnect_attempts).unwrap_or(0);
+        let prev_attempts = map
+            .get(author_id)
+            .map(|e| e.reconnect_attempts)
+            .unwrap_or(0);
         let chosen = select_best_path(prev_active, candidates, now_ms);
         let next_active = chosen.map(|kind| {
             let switched_at = match prev_active {

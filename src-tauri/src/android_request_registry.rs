@@ -32,7 +32,11 @@ impl QrScanRegistry {
     }
 
     pub fn complete(&self, request_id: &str, outcome: Result<Option<String>, String>) -> bool {
-        let tx = self.pending.lock().ok().and_then(|mut m| m.remove(request_id));
+        let tx = self
+            .pending
+            .lock()
+            .ok()
+            .and_then(|mut m| m.remove(request_id));
         if let Some(sender) = tx {
             let _ = sender.send(outcome);
             true
@@ -92,7 +96,10 @@ impl SafExportRegistry {
     }
 
     pub fn take_payload(&self, request_id: &str) -> Option<Vec<u8>> {
-        self.payloads.lock().ok().and_then(|mut m| m.remove(request_id))
+        self.payloads
+            .lock()
+            .ok()
+            .and_then(|mut m| m.remove(request_id))
     }
 
     pub fn purge_payload(&self, request_id: &str) -> bool {
@@ -107,7 +114,11 @@ impl SafExportRegistry {
 
     pub fn complete(&self, request_id: &str, outcome: Result<bool, String>) -> bool {
         self.purge_payload(request_id);
-        let tx = self.saves.lock().ok().and_then(|mut m| m.remove(request_id));
+        let tx = self
+            .saves
+            .lock()
+            .ok()
+            .and_then(|mut m| m.remove(request_id));
         if let Some(sender) = tx {
             let _ = sender.send(outcome);
             true
@@ -152,7 +163,10 @@ mod tests {
         reg.insert("qr_1".to_string(), tx1).unwrap();
         assert!(reg.complete("qr_1", Ok(Some("devchat://join?x=1".to_string()))));
         assert!(!reg.complete("qr_1", Ok(None)));
-        assert_eq!(rx1.await.unwrap().unwrap().as_deref(), Some("devchat://join?x=1"));
+        assert_eq!(
+            rx1.await.unwrap().unwrap().as_deref(),
+            Some("devchat://join?x=1")
+        );
 
         let (tx2, _rx2) = oneshot::channel();
         reg.insert("qr_timeout".to_string(), tx2).unwrap();
@@ -164,7 +178,8 @@ mod tests {
     async fn saf_registry_takes_and_cleans_up_expired_payloads() {
         let reg = SafExportRegistry::new();
         let (tx1, rx1) = oneshot::channel();
-        reg.register("saf_1".to_string(), vec![1, 2, 3, 4], tx1).unwrap();
+        reg.register("saf_1".to_string(), vec![1, 2, 3, 4], tx1)
+            .unwrap();
         let taken = reg.take_payload("saf_1").expect("payload present");
         assert_eq!(taken, vec![1, 2, 3, 4]);
         assert!(reg.take_payload("saf_1").is_none());
@@ -172,7 +187,8 @@ mod tests {
         assert_eq!(rx1.await.unwrap().unwrap(), true);
 
         let (tx2, _rx2) = oneshot::channel();
-        reg.register("saf_expired".to_string(), vec![9, 9, 9], tx2).unwrap();
+        reg.register("saf_expired".to_string(), vec![9, 9, 9], tx2)
+            .unwrap();
         assert_eq!(reg.cleanup_expired("saf_expired"), (true, true));
         assert_eq!(reg.cleanup_expired("saf_expired"), (false, false));
     }

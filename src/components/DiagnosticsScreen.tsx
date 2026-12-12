@@ -28,7 +28,6 @@ import {
   isVirtualAdapter,
   selectLanInterface,
 } from '../engine/safety';
-import { saveTextExportWithPicker } from '../engine/fileTransfer';
 import {
   getNativeRuntimeInfo,
   listNativeWindowsAdapters,
@@ -41,6 +40,7 @@ import {
   type PeerTransportSnapshot,
   type ResourceProfile,
 } from '../engine/transport';
+import { validateCustomCaPemInput } from '../engine/rendezvous';
 import type {
   DiagnosticsCounters,
   DiscoveryStage,
@@ -70,16 +70,20 @@ interface DiagnosticsScreenProps {
   allPeersOffline: boolean;
   resourceProfile?: ResourceProfile;
   peerSnapshots?: PeerTransportSnapshot[];
+  relayConfig?: RelayConfig;
   rendezvousServer?: string;
-  rendezvousCaPem?: string;
+  rendezvousCustomCaPem?: string;
   rendezvousStatus?: string | null;
   onChangeResourceProfile?: (next: ResourceProfile) => void;
   onConfigureRelay?: (cfg: RelayConfig) => Promise<string | null>;
   onConfigureRendezvous?: (
-    serverEndpoint: string,
+    serverHostPort: string,
     customCaPem?: string,
   ) => Promise<{ ok: boolean; error?: string }>;
-  onRefreshRendezvousNow?: () => Promise<void>;
+  onCheckRendezvousHealth?: (
+    serverHostPort: string,
+    customCaPem?: string,
+  ) => Promise<{ ok: boolean; error?: string }>;
   onBack: () => void;
   onRestoreIdentity: (identity: LocalIdentity) => void;
   onCycleDiscoveryStage: () => void;
@@ -102,13 +106,14 @@ export function DiagnosticsScreen({
   allPeersOffline,
   resourceProfile = 'good_network',
   peerSnapshots = [],
+  relayConfig,
   rendezvousServer = '',
-  rendezvousCaPem = '',
+  rendezvousCustomCaPem = '',
   rendezvousStatus = null,
   onChangeResourceProfile,
   onConfigureRelay,
   onConfigureRendezvous,
-  onRefreshRendezvousNow,
+  onCheckRendezvousHealth,
   onRestoreIdentity,
   onCycleDiscoveryStage,
   onToggleAllPeersOffline,
@@ -130,8 +135,8 @@ export function DiagnosticsScreen({
   const [relayModeInput, setRelayModeInput] = useState<RelayConfigMode>('default_public');
   const [savingRelay, setSavingRelay] = useState(false);
   const [rendezvousInput, setRendezvousInput] = useState(rendezvousServer);
-  const [customCaInput, setCustomCaInput] = useState(rendezvousCaPem);
-  const [showCustomCa, setShowCustomCa] = useState(Boolean(rendezvousCaPem));
+  const [customCaPemInput, setCustomCaPemInput] = useState(rendezvousCustomCaPem);
+  const [showCustomCaField, setShowCustomCaField] = useState(Boolean(rendezvousCustomCaPem));
   const [savingRendezvous, setSavingRendezvous] = useState(false);
   const backupFileRef = useRef<HTMLInputElement>(null);
 
@@ -140,9 +145,19 @@ export function DiagnosticsScreen({
   }, [rendezvousServer]);
 
   useEffect(() => {
-    setCustomCaInput(rendezvousCaPem);
-    if (rendezvousCaPem) setShowCustomCa(true);
-  }, [rendezvousCaPem]);
+    setCustomCaPemInput(rendezvousCustomCaPem);
+    if (rendezvousCustomCaPem) {
+      setShowCustomCaField(true);
+    }
+  }, [rendezvousCustomCaPem]);
+
+  useEffect(() => {
+    if (!relayConfig) return;
+    setRelayModeInput(relayConfig.mode);
+    if (relayConfig.customRelayUrls[0]) {
+      setCustomRelayUrl(relayConfig.customRelayUrls[0]);
+    }
+  }, [relayConfig]);
 
   useEffect(() => {
     let cancelled = false;
@@ -229,24 +244,18 @@ export function DiagnosticsScreen({
       return;
     }
     const backup = await exportEncryptedIdentityBackup(identity, exportPassphrase);
-    try {
-      const saveRes = await saveTextExportWithPicker({
-        text: JSON.stringify(backup, null, 2),
-        fileName: `devchat-identity-${identity.authorId.slice(0, 8)}.devchat-key.json`,
-        mimeType: 'application/json',
-      });
-      if (saveRes.cancelled) return;
-      setExportPassphrase('');
-      setLastNotice({
-        kind: 'ok',
-        text: 'Encrypted identity backup exported. Keep your passphrase offline and safe.',
-      });
-    } catch (err) {
-      setLastNotice({
-        kind: 'err',
-        text: err instanceof Error ? err.message : 'Unable to save encrypted backup.',
-      });
-    }
+    const blob = new Blob([JSON.stringify(backup, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `devchat-identity-${identity.authorId.slice(0, 8)}.devchat-key.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+    setExportPassphrase('');
+    setLastNotice({
+      kind: 'ok',
+      text: 'Encrypted identity backup downloaded. Keep your passphrase offline and safe.',
+    });
   }
 
   async function handleImportBackup(e: React.ChangeEvent<HTMLInputElement>) {
@@ -288,7 +297,7 @@ export function DiagnosticsScreen({
       ignoredAdapters: adapters.filter((a) => isVirtualAdapter(a.name, a.description)),
       nativeRuntime: nativeInfo,
       firewallStatus: nativeInfo
-        ? `Rust UDP/${nativeInfo.udpPort} (${nativeInfo.vaultBackend ?? (nativeInfo.dpapiEnabled ? 'DPAPI' : 'vault')} ${nativeInfo.osVaultEnabled ?? nativeInfo.dpapiEnabled ? 'active' : 'off'})`
+        ? `Rust UDP/${nativeInfo.udpPort} (DPAPI ${nativeInfo.dpapiEnabled ? 'active' : 'off'})`
         : 'Allowed (Private & Public WiFi UDP/41739)',
       discoveryStage,
       peersSeen: peerRows.length,
@@ -300,17 +309,13 @@ export function DiagnosticsScreen({
         rotatingToken: tokens[r.roomId] ?? 'pending',
       })),
     };
-    void saveTextExportWithPicker({
-      text: JSON.stringify(bundle, null, 2),
-      fileName: 'devchat-diagnostics-sanitized.json',
-      mimeType: 'application/json',
-    }).then((res) => {
-      if (!res.cancelled) {
-        setLastNotice({ kind: 'ok', text: 'Sanitized diagnostics bundle exported.' });
-      }
-    }).catch(() => {
-      setLastNotice({ kind: 'err', text: 'Failed to export diagnostics bundle.' });
-    });
+    const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'devchat-diagnostics-sanitized.json';
+    a.click();
+    URL.revokeObjectURL(url);
     setLastNotice({
       kind: 'ok',
       text: 'Exported sanitized diagnostics bundle (zero message text or keys included).',
@@ -730,18 +735,11 @@ export function DiagnosticsScreen({
                   </div>
                   <div className="flex items-center justify-between gap-3">
                     <dt style={{ color: 'var(--muted)' }}>Local vault</dt>
-                    <dd
-                      className="m-0 font-medium text-right"
-                      style={{ color: nativeInfo?.vaultError ? 'var(--danger)' : 'inherit' }}
-                    >
+                    <dd className="m-0 font-medium text-right">
                       {nativeInfo
-                        ? nativeInfo.vaultError
-                          ? nativeInfo.vaultError
-                          : nativeInfo.vaultBackend === 'android-keystore' || nativeInfo.platform === 'android'
-                            ? 'Android Keystore sealed'
-                            : nativeInfo.osVaultEnabled || nativeInfo.dpapiEnabled
-                              ? 'Windows DPAPI sealed'
-                              : 'SQLite local store'
+                        ? nativeInfo.dpapiEnabled
+                          ? 'Windows DPAPI sealed'
+                          : 'SQLite local store'
                         : 'Browser AES-GCM vault'}
                     </dd>
                   </div>
@@ -809,11 +807,25 @@ export function DiagnosticsScreen({
                           };
                           void onConfigureRelay(cfg)
                             .then((eid) => {
+                              setLastNotice(
+                                eid
+                                  ? {
+                                      kind: 'ok',
+                                      text: `Updated P2P relay mode (${relayModeInput}).`,
+                                    }
+                                  : {
+                                      kind: 'err',
+                                      text: `Failed to apply P2P relay mode (${relayModeInput}). Check custom HTTPS relay URL.`,
+                                    },
+                              );
+                            })
+                            .catch((err) => {
                               setLastNotice({
-                                kind: 'ok',
-                                text: eid
-                                  ? `Updated P2P relay mode (${relayModeInput}).`
-                                  : `Relay mode updated (${relayModeInput}).`,
+                                kind: 'err',
+                                text:
+                                  err instanceof Error
+                                    ? err.message
+                                    : 'Failed to configure P2P relay.',
                               });
                             })
                             .finally(() => setSavingRelay(false));
@@ -825,17 +837,22 @@ export function DiagnosticsScreen({
                       </button>
                     </div>
                   )}
+                  {nativeInfo?.p2pError && (
+                    <div className="text-[11px]" style={{ color: 'var(--danger)' }}>
+                      P2P error: {nativeInfo.p2pError}
+                    </div>
+                  )}
                   {nativeInfo?.directAddrs && nativeInfo.directAddrs.length > 0 && (
                     <div className="text-[11px] font-mono break-all" style={{ color: 'var(--muted)' }}>
                       Direct endpoints: {nativeInfo.directAddrs.join(', ')}
                     </div>
                   )}
                   {onConfigureRendezvous && (
-                    <div className="space-y-2 pt-1">
+                    <div className="space-y-1.5 pt-1">
                       <div className="flex flex-wrap items-center gap-2">
                         <input
                           type="text"
-                          aria-label="Rendezvous TLS endpoint"
+                          aria-label="Rendezvous server TLS host:port"
                           value={rendezvousInput}
                           onChange={(e) => setRendezvousInput(e.target.value)}
                           placeholder="https://rendezvous.example.com or host:8443"
@@ -846,23 +863,25 @@ export function DiagnosticsScreen({
                           type="button"
                           disabled={savingRendezvous}
                           onClick={() => {
+                            const caCheck = validateCustomCaPemInput(customCaPemInput);
+                            if (!caCheck.ok) {
+                              setLastNotice({ kind: 'err', text: caCheck.error });
+                              return;
+                            }
                             setSavingRendezvous(true);
-                            void onConfigureRendezvous(
-                              rendezvousInput.trim(),
-                              customCaInput.trim() || undefined,
-                            )
+                            void onConfigureRendezvous(rendezvousInput.trim(), caCheck.pem)
                               .then((res) => {
                                 setLastNotice(
                                   res.ok
                                     ? {
                                         kind: 'ok',
                                         text: rendezvousInput.trim()
-                                          ? `TLS rendezvous configured (${rendezvousInput.trim()}).`
+                                          ? `TLS rendezvous directory configured (${rendezvousInput.trim()}).`
                                           : 'Cleared rendezvous directory address.',
                                       }
                                     : {
                                         kind: 'err',
-                                        text: res.error ?? 'Invalid TLS rendezvous endpoint.',
+                                        text: res.error ?? 'Invalid TLS rendezvous host:port.',
                                       },
                                 );
                               })
@@ -873,45 +892,75 @@ export function DiagnosticsScreen({
                         >
                           {savingRendezvous ? 'Saving…' : 'Save directory'}
                         </button>
-                        {onRefreshRendezvousNow && rendezvousServer && (
+                        {onCheckRendezvousHealth && (
                           <button
                             type="button"
-                            onClick={() => void onRefreshRendezvousNow()}
-                            className="h-8 px-2.5 rounded-[6px] border text-xs cursor-pointer hover:bg-[var(--hover)]"
+                            disabled={savingRendezvous || !rendezvousInput.trim()}
+                            onClick={() => {
+                              const caCheck = validateCustomCaPemInput(customCaPemInput);
+                              if (!caCheck.ok) {
+                                setLastNotice({ kind: 'err', text: caCheck.error });
+                                return;
+                              }
+                              setSavingRendezvous(true);
+                              void onCheckRendezvousHealth(rendezvousInput.trim(), caCheck.pem)
+                                .then((res) => {
+                                  setLastNotice(
+                                    res.ok
+                                      ? {
+                                          kind: 'ok',
+                                          text: `Verified TLS 1.2/1.3 rendezvous certificate and health endpoint at ${rendezvousInput.trim()}.`,
+                                        }
+                                      : {
+                                          kind: 'err',
+                                          text: res.error ?? 'TLS rendezvous health check failed.',
+                                        },
+                                  );
+                                })
+                                .finally(() => setSavingRendezvous(false));
+                            }}
+                            className="h-8 px-3 rounded-[6px] border text-xs font-semibold cursor-pointer hover:bg-[var(--hover)]"
                             style={{ backgroundColor: 'var(--bg)', borderColor: 'var(--border)', color: 'var(--text)' }}
                           >
-                            Refresh now
+                            Verify TLS
                           </button>
                         )}
                       </div>
-                      <div>
+                      <div className="space-y-1">
                         <button
                           type="button"
-                          onClick={() => setShowCustomCa((v) => !v)}
-                          className="text-[11px] underline cursor-pointer"
+                          onClick={() => setShowCustomCaField((prev) => !prev)}
+                          className="text-[11px] font-semibold underline cursor-pointer"
                           style={{ color: 'var(--muted)' }}
                         >
-                          {showCustomCa ? 'Hide Custom Root CA PEM' : 'Custom Root CA PEM (optional for self-hosted TLS)'}
+                          {showCustomCaField
+                            ? 'Hide custom Root CA PEM'
+                            : 'Configure optional private Root CA PEM (self-hosted TLS)'}
                         </button>
-                        {showCustomCa && (
+                        {showCustomCaField && (
                           <textarea
-                            aria-label="Custom Root CA PEM"
+                            aria-label="Optional custom Root CA PEM"
+                            value={customCaPemInput}
+                            onChange={(e) => setCustomCaPemInput(e.target.value)}
                             rows={3}
-                            value={customCaInput}
-                            onChange={(e) => setCustomCaInput(e.target.value)}
-                            placeholder="-----BEGIN CERTIFICATE----- ..."
-                            className="mt-1.5 w-full p-2 rounded-[6px] border font-mono text-[11px]"
+                            placeholder="-----BEGIN CERTIFICATE-----&#10;...&#10;-----END CERTIFICATE-----"
+                            className="w-full p-2 rounded-[6px] border font-mono text-[11px]"
                             style={{ backgroundColor: 'var(--bg)', borderColor: 'var(--border)', color: 'var(--text)' }}
                           />
                         )}
                       </div>
+                      <div className="text-[11px]" style={{ color: 'var(--muted)' }}>
+                        Uses TLS 1.2/1.3 with strict certificate and hostname validation. Only blinded room tags and signed endpoint hints are shared; optional for LAN.
+                      </div>
                     </div>
                   )}
-                  {rendezvousStatus && (
-                    <div className="text-[11px]" style={{ color: 'var(--muted)' }}>
-                      Rendezvous (TLS): {rendezvousStatus}
-                    </div>
-                  )}
+                  <div className="text-[11px]" style={{ color: 'var(--muted)' }}>
+                    Rendezvous:{' '}
+                    {rendezvousStatus ??
+                      (rendezvousServer
+                        ? `Configured (${rendezvousServer}) — awaiting next signed announce`
+                        : 'Not configured (LAN messaging and QR direct P2P active)')}
+                  </div>
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2 pt-1">
@@ -1195,7 +1244,7 @@ export function DiagnosticsScreen({
             )}
 
             <div className="pt-3 border-t space-y-2" style={{ borderColor: 'var(--border)' }}>
-              <div className="text-xs font-semibold">Network adapter filter audit</div>
+              <div className="text-xs font-semibold">Windows adapter filter audit</div>
               <div className="overflow-x-auto">
                 <table className="w-full text-left border-collapse text-xs">
                   <thead>

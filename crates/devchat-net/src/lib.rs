@@ -5,9 +5,11 @@ pub mod signaling;
 pub mod transport;
 
 use devchat_core::safety::select_lan_interface;
-pub use devchat_core::types::MAX_UDP_PACKET_BYTES;
 use devchat_core::types::NetworkInterfaceCandidate;
-pub use interface::{cached_android_interfaces, enumerate_lan_interfaces, update_android_interfaces};
+pub use devchat_core::types::MAX_UDP_PACKET_BYTES;
+pub use interface::{
+    cached_android_interfaces, enumerate_lan_interfaces, update_android_interfaces,
+};
 pub use p2p::{
     build_endpoint_addr, collect_valid_direct_addrs, validate_external_direct_addr,
     EndpointAddressSnapshot, IncomingP2pPacket, IrohMeshHandle, P2pError, RelayConfig,
@@ -18,7 +20,6 @@ pub use signaling::{
     parse_rendezvous_endpoint, RendezvousClient, RendezvousDirectory, RendezvousEndpoint,
     RendezvousServerHandle, SignalingError, SignedPeerAnnouncement,
 };
-pub use transport::{ConnectionRegistry, TransportEnvelopeMeta};
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -27,6 +28,7 @@ use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader, BufWriter};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex, Semaphore};
+pub use transport::{ConnectionRegistry, TransportEnvelopeMeta};
 
 pub const DEVCHAT_LAN_UDP_PORT: u16 = 41739;
 pub const DEVCHAT_BULK_TCP_PORT: u16 = 41740;
@@ -135,7 +137,8 @@ impl BulkTcpHandle {
                         .await;
                         match read_body {
                             Ok(Ok(_)) => {
-                                if let Some((json_str, _)) = validate_bulk_tcp_frame_with_type(&payload)
+                                if let Some((json_str, _)) =
+                                    validate_bulk_tcp_frame_with_type(&payload)
                                 {
                                     cb(json_str, src);
                                 }
@@ -166,14 +169,15 @@ impl BulkTcpHandle {
             }
         }
 
-        let stream = tokio::time::timeout(BULK_TCP_CONNECT_TIMEOUT, TcpStream::connect(target_addr))
-            .await
-            .map_err(|_| {
-                NetError::Io(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "Bulk TCP connect timed out",
-                ))
-            })??;
+        let stream =
+            tokio::time::timeout(BULK_TCP_CONNECT_TIMEOUT, TcpStream::connect(target_addr))
+                .await
+                .map_err(|_| {
+                    NetError::Io(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "Bulk TCP connect timed out",
+                    ))
+                })??;
         let _ = stream.set_nodelay(true);
 
         let (tx, mut rx) = mpsc::channel::<BulkOutboundJob>(64);
@@ -368,7 +372,11 @@ enum OutboundUdpTarget {
     Unicast(SocketAddr),
 }
 
-type OutboundPacket = (Vec<u8>, OutboundUdpTarget, oneshot::Sender<Result<(), NetError>>);
+type OutboundPacket = (
+    Vec<u8>,
+    OutboundUdpTarget,
+    oneshot::Sender<Result<(), NetError>>,
+);
 
 #[derive(Clone)]
 pub struct LanMeshHandle {
@@ -407,12 +415,15 @@ impl LanMeshHandle {
                 let outcome = match dest {
                     OutboundUdpTarget::Broadcast => {
                         let bcast_res = send_sock.send_to(&payload, &broadcast_target).await;
-                        let loop_ok =
-                            if bcast_res.as_ref().err().is_some_and(is_message_too_large_error) {
-                                false
-                            } else {
-                                send_sock.send_to(&payload, &loopback_target).await.is_ok()
-                            };
+                        let loop_ok = if bcast_res
+                            .as_ref()
+                            .err()
+                            .is_some_and(is_message_too_large_error)
+                        {
+                            false
+                        } else {
+                            send_sock.send_to(&payload, &loopback_target).await.is_ok()
+                        };
                         match bcast_res {
                             Ok(_) => Ok(()),
                             Err(err) => {
@@ -466,7 +477,8 @@ impl LanMeshHandle {
                 if !limiter.allow(now) {
                     continue;
                 }
-                if let Some((json_str, pkt_type)) = validate_inbound_udp_frame_with_type(&buf[..len])
+                if let Some((json_str, pkt_type)) =
+                    validate_inbound_udp_frame_with_type(&buf[..len])
                 {
                     if pkt_type == "join_request" && !join_limiter.allow(src.ip(), now) {
                         continue;
@@ -528,8 +540,14 @@ mod tests {
             "a".repeat(MAX_UDP_PACKET_BYTES - r#"{"type":"hello","pad":""}"#.len())
         );
         assert_eq!(exact_max.len(), MAX_UDP_PACKET_BYTES);
-        assert_eq!(validate_inbound_udp_frame(exact_max.as_bytes()), Some(exact_max));
-        assert_eq!(validate_inbound_udp_frame(&[b'{'; MAX_UDP_PACKET_BYTES + 1]), None);
+        assert_eq!(
+            validate_inbound_udp_frame(exact_max.as_bytes()),
+            Some(exact_max)
+        );
+        assert_eq!(
+            validate_inbound_udp_frame(&[b'{'; MAX_UDP_PACKET_BYTES + 1]),
+            None
+        );
         assert_eq!(
             validate_inbound_udp_frame(br#"  {"type":"hello"}  "#),
             Some(r#"{"type":"hello"}"#.to_string())
@@ -541,7 +559,10 @@ mod tests {
         let handle = LanMeshHandle::start(|_, _| {})
             .await
             .expect("UDP handle should bind in test");
-        let oversized = format!(r#"{{"type":"hello","pad":"{}"}}"#, "x".repeat(MAX_UDP_PACKET_BYTES));
+        let oversized = format!(
+            r#"{{"type":"hello","pad":"{}"}}"#,
+            "x".repeat(MAX_UDP_PACKET_BYTES)
+        );
         assert!(oversized.len() > MAX_UDP_PACKET_BYTES);
         let err = handle
             .broadcast_json(oversized)
@@ -593,7 +614,9 @@ mod tests {
 
     #[test]
     fn validates_bulk_tcp_frame_allowlist_and_bounds() {
-        assert!(validate_bulk_tcp_frame_with_type(br#"{"type":"file_chunk","chunkIndex":0}"#).is_some());
+        assert!(
+            validate_bulk_tcp_frame_with_type(br#"{"type":"file_chunk","chunkIndex":0}"#).is_some()
+        );
         assert!(validate_bulk_tcp_frame_with_type(br#"{"type":"file_chunk_req"}"#).is_some());
         assert!(validate_bulk_tcp_frame_with_type(br#"{"type":"file_accept"}"#).is_some());
         assert!(validate_bulk_tcp_frame_with_type(br#"{"type":"file_cancel"}"#).is_some());
@@ -645,6 +668,9 @@ mod tests {
             .await
             .expect("all 32 x 128KiB frames arrive within 5s")
             .unwrap();
-        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), total_frames);
+        assert_eq!(
+            count.load(std::sync::atomic::Ordering::SeqCst),
+            total_frames
+        );
     }
 }

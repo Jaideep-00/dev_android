@@ -1,9 +1,156 @@
+import { deriveBlindedJoinCodeTag, parseJoinCode } from './joinCode';
 import { validateSafeEndpointId, validateSafeRelayUrl } from './qrInvite';
 import type { SignedPeerAnnouncement } from './tauriBridge';
 
 export const MAX_DIRECT_ADDRS = 8;
+export const MAX_RENDEZVOUS_ROOM_TAGS = 16;
 export const RENDEZVOUS_REFRESH_LEAD_MS = 45_000;
 export const RENDEZVOUS_DEFAULT_TTL_MS = 180_000;
+export const MAX_CUSTOM_CA_PEM_BYTES = 64 * 1024;
+
+/**
+ * Validates an optional custom Root CA PEM bundle for self-hosted TLS rendezvous
+ * deployments without weakening X.509 chain or SAN hostname verification.
+ */
+export function validateCustomCaPemInput(
+  raw: string,
+): { ok: true; pem: string } | { ok: false; error: string } {
+  const trimmed = raw.trim();
+  if (!trimmed) return { ok: true, pem: '' };
+  if (new TextEncoder().encode(trimmed).byteLength > MAX_CUSTOM_CA_PEM_BYTES) {
+    return { ok: false, error: 'Custom root CA PEM exceeds 64 KiB limit.' };
+  }
+  const hasBegin = trimmed.includes('-----BEGIN CERTIFICATE-----');
+  const hasEnd = trimmed.includes('-----END CERTIFICATE-----');
+  if (!hasBegin || !hasEnd) {
+    return {
+      ok: false,
+      error: 'Custom root CA must contain PEM-encoded X.509 certificate(s).',
+    };
+  }
+  return { ok: true, pem: trimmed };
+}
+
+/**
+ * Selects a bounded discovery batch per tick, always prioritizing the active
+ * room first and round-robin rotating through any additional active rooms so
+ * rooms beyond index 4 never starve.
+ */
+export function selectRoomsForRendezvousDiscovery<T extends { roomId: string }>(
+  activeRooms: ReadonlyArray<T>,
+  activeRoomId: string | null,
+  cursor: number,
+  maxRooms: number = 6,
+): { batch: T[]; nextCursor: number } {
+  if (activeRooms.length === 0 || maxRooms <= 0) {
+    return { batch: [], nextCursor: 0 };
+  }
+  if (activeRooms.length <= maxRooms) {
+    const activeIdx = activeRoomId
+      ? activeRooms.findIndex((r) => r.roomId === activeRoomId)
+      : -1;
+    if (activeIdx <= 0) {
+      return { batch: [...activeRooms], nextCursor: 0 };
+    }
+    const active = activeRooms[activeIdx];
+    const rest = activeRooms.filter((_, idx) => idx !== activeIdx);
+    return { batch: [active, ...rest], nextCursor: 0 };
+  }
+
+  const batch: T[] = [];
+  const included = new Set<string>();
+  const active = activeRoomId ? activeRooms.find((r) => r.roomId === activeRoomId) : undefined;
+  if (active) {
+    batch.push(active);
+    included.add(active.roomId);
+  }
+  const remaining = activeRooms.filter((r) => !included.has(r.roomId));
+  const safeCursor = remaining.length > 0 ? Math.abs(cursor) % remaining.length : 0;
+  const slotsLeft = maxRooms - batch.length;
+  for (let i = 0; i < Math.min(slotsLeft, remaining.length); i += 1) {
+    batch.push(remaining[(safeCursor + i) % remaining.length]);
+  }
+  const nextCursor = remaining.length > 0 ? (safeCursor + slotsLeft) % remaining.length : 0;
+  return { batch, nextCursor };
+}
+
+export interface RendezvousRoomSummary {
+  roomId: string;
+  ownerId: string;
+  joinCode: string;
+  inviteActive?: boolean;
+  inviteExpiresAtMs?: number | null;
+}
+
+/**
+ * Builds the bounded list of blinded tags a host announces: a join-code tag for
+ * every owned room with an open invite (so a joiner holding the typed code can
+ * locate the host), followed by the ordinary per-room tags. The server accepts
+ * at most `MAX_RENDEZVOUS_ROOM_TAGS` tags, so code tags are prioritized.
+ */
+export async function buildRendezvousRoomTags(params: {
+  rooms: ReadonlyArray<RendezvousRoomSummary>;
+  selfAuthorId: string;
+  nowMs?: number;
+  maxTags?: number;
+}): Promise<string[]> {
+  const nowMs = params.nowMs ?? Date.now();
+  const maxTags = Math.max(1, params.maxTags ?? MAX_RENDEZVOUS_ROOM_TAGS);
+  const codeTags: string[] = [];
+  for (const room of params.rooms) {
+    if (room.ownerId !== params.selfAuthorId) continue;
+    if (!room.inviteActive) continue;
+    if (room.inviteExpiresAtMs != null && room.inviteExpiresAtMs <= nowMs) continue;
+    const parsed = parseJoinCode(room.joinCode);
+    if (!parsed.ok) continue;
+    codeTags.push(await deriveBlindedJoinCodeTag(parsed.canonical));
+  }
+  const roomTags = await Promise.all(params.rooms.map((room) => deriveBlindedRoomTag(room.roomId)));
+  return Array.from(new Set([...codeTags, ...roomTags])).slice(0, maxTags);
+}
+
+/**
+ * Delivery policy for a host's `join_accept`. A request that originated over
+ * P2P (cross-network) must be answered over P2P; a LAN request may be answered
+ * over either transport. A LAN broadcast "success" is never treated as proof
+ * that a different-network joiner received the reply.
+ */
+export function isJoinAcceptDelivered(params: {
+  isRemote: boolean;
+  lanOk: boolean;
+  p2pDelivered: number;
+}): boolean {
+  if (params.p2pDelivered > 0) return true;
+  return !params.isRemote && params.lanOk;
+}
+
+/**
+ * Picks the freshest valid host announcement returned by a join-code tag lookup.
+ * The native client already verifies each Ed25519 announcement signature; this
+ * additionally rejects expired, self, and malformed endpoint entries.
+ */
+export function selectHostAnnouncement(params: {
+  announcements: ReadonlyArray<SignedPeerAnnouncement>;
+  selfAuthorId: string;
+  nowMs?: number;
+}): SignedPeerAnnouncement | null {
+  const nowMs = params.nowMs ?? Date.now();
+  const candidates = params.announcements
+    .filter((ann) => {
+      if (!ann || typeof ann !== 'object') return false;
+      if (!ann.authorId || ann.authorId === params.selfAuthorId) return false;
+      if (
+        typeof ann.endpointId !== 'string' ||
+        validateSafeEndpointId(ann.endpointId) !== ann.endpointId
+      ) {
+        return false;
+      }
+      if (!Number.isSafeInteger(ann.expiresAtMs) || ann.expiresAtMs <= nowMs) return false;
+      return true;
+    })
+    .sort((a, b) => (b.issuedAtMs ?? 0) - (a.issuedAtMs ?? 0));
+  return candidates[0] ?? null;
+}
 
 export interface PeerP2pCandidate {
   authorId: string;
@@ -13,6 +160,8 @@ export interface PeerP2pCandidate {
   roomIds: string[];
   source: 'hello' | 'invite' | 'rendezvous';
   updatedAtMs: number;
+  lastIssuedAtMs?: number;
+  lastNonce?: string;
   expiresAtMs?: number;
 }
 
@@ -74,7 +223,6 @@ function classifyIpAndNormalize(raw: string): { normalized: string; isPublic: bo
   if (!Number.isSafeInteger(port) || port < 1024 || port > 65_535) return null;
 
   if (trimmed.startsWith('[')) {
-    // Strip optional zone index not expected on peer-routable direct candidates
     if (host.includes('%')) return null;
     const lower = host.toLowerCase();
     if (!/^[0-9a-f:]+$/.test(lower) || !lower.includes(':')) return null;
@@ -143,76 +291,98 @@ export function sanitizeDirectSocketAddrs(
   return [...publicAddrs, ...privateAddrs].slice(0, maxCount);
 }
 
-/** Validates an explicit rendezvous TLS endpoint (`https://host[:port]` or `host:port`) matching Rust SSRF/TLS bounds. */
+/**
+ * Validates an explicit TLS rendezvous endpoint (`https://host[:port]` defaulting to 443,
+ * or `host:port` / `[ipv6]:port`), rejecting `http://`, paths, query strings, credentials,
+ * unspecified/multicast IPs, and invalid ports.
+ */
 export function validateRendezvousServerHostPort(raw: string): string | null {
-  const trimmed = raw.trim();
+  let trimmed = raw.trim();
   if (!trimmed || trimmed.length > 255) return null;
   if (/[\s\x00-\x1f\x7f\\?#@]/.test(trimmed)) {
     return null;
   }
 
-  let authority = trimmed;
-  const isHttpsUrl = trimmed.startsWith('https://');
-  if (isHttpsUrl) {
-    authority = trimmed.slice('https://'.length);
-    if (!authority || authority.includes('/') || authority.includes('://')) return null;
-  } else if (trimmed.includes('://') || trimmed.includes('/')) {
+  let hadHttps = false;
+  if (trimmed.startsWith('https://')) {
+    hadHttps = true;
+    trimmed = trimmed.slice('https://'.length).replace(/\/+$/, '');
+  } else if (trimmed.includes('://')) {
     return null;
   }
 
-  if (authority.startsWith('[')) {
-    const closeIdx = authority.indexOf(']');
+  if (!trimmed || trimmed.includes('/')) return null;
+
+  let host = '';
+  let portStr = '';
+  if (trimmed.startsWith('[')) {
+    const closeIdx = trimmed.indexOf(']');
     if (closeIdx <= 1) return null;
-    const host = authority.slice(1, closeIdx);
-    const rest = authority.slice(closeIdx + 1);
-    if (!host) return null;
-    if (!rest) return isHttpsUrl ? trimmed : null;
-    if (!rest.startsWith(':')) return null;
-    const portStr = rest.slice(1);
-    if (!/^\d{1,5}$/.test(portStr)) return null;
-    const port = Number(portStr);
-    if (!Number.isSafeInteger(port) || port <= 0 || port > 65_535) return null;
-    return trimmed;
+    host = trimmed.slice(1, closeIdx);
+    const rest = trimmed.slice(closeIdx + 1);
+    if (!rest) {
+      if (!hadHttps) return null;
+      portStr = '443';
+    } else if (rest.startsWith(':')) {
+      portStr = rest.slice(1);
+    } else {
+      return null;
+    }
+    if (!host || host.includes('%')) return null;
+    const lower = host.toLowerCase();
+    if (lower === '::' || /^0+:0+:0+:0+:0+:0+:0+:0+$/.test(lower) || /^ff[0-9a-f]{2}:/i.test(lower)) {
+      return null;
+    }
+  } else {
+    const colonIdx = trimmed.lastIndexOf(':');
+    if (colonIdx === -1) {
+      if (!hadHttps) return null;
+      host = trimmed;
+      portStr = '443';
+    } else {
+      if (colonIdx === 0 || colonIdx === trimmed.length - 1 || trimmed.indexOf(':') !== colonIdx) {
+        return null;
+      }
+      host = trimmed.slice(0, colonIdx);
+      portStr = trimmed.slice(colonIdx + 1);
+    }
+    if (host === '0.0.0.0' || host.startsWith('224.') || host.startsWith('239.')) {
+      return null;
+    }
   }
 
-  const colonIdx = authority.lastIndexOf(':');
-  if (colonIdx === -1) {
-    return isHttpsUrl && authority.length > 0 ? trimmed : null;
-  }
-  if (colonIdx === 0 || colonIdx === authority.length - 1) return null;
-  const host = authority.slice(0, colonIdx);
-  const portStr = authority.slice(colonIdx + 1);
-  if (!host || host.includes(':') || !/^\d{1,5}$/.test(portStr)) return null;
+  if (!host || !/^\d{1,5}$/.test(portStr)) return null;
   const port = Number(portStr);
   if (!Number.isSafeInteger(port) || port <= 0 || port > 65_535) return null;
-  return trimmed;
+  return host.includes(':') ? `[${host}]:${port}` : `${host}:${port}`;
 }
 
-/** Validates an optional custom Root CA X.509 PEM bundle for self-hosted TLS rendezvous servers. */
-export function validateCustomCaPem(raw: string): string | null {
-  const trimmed = raw.trim();
-  if (!trimmed) return null;
-  if (trimmed.length > 32 * 1024) return null;
-  if (
-    !trimmed.includes('-----BEGIN CERTIFICATE-----') ||
-    !trimmed.includes('-----END CERTIFICATE-----')
-  ) {
-    return null;
-  }
-  return trimmed;
+/** Reads an explicit build-time rendezvous endpoint if supplied (never invents localhost/default). */
+export function getConfiguredDefaultRendezvousEndpoint(): string {
+  const raw =
+    typeof import.meta !== 'undefined' && import.meta.env
+      ? (import.meta.env.VITE_DEVCHAT_RENDEZVOUS_SERVER as string | undefined)
+      : undefined;
+  if (!raw) return '';
+  return validateRendezvousServerHostPort(raw) ?? '';
 }
-
-const MAX_TRACKED_NONCES = 2048;
 
 /**
  * In-memory directory merging peer P2P endpoint metadata from verified LAN `hello`,
- * signed room invites / `join_accept`, and signed rendezvous announcements while rejecting
- * replayed nonces, stale/expired entries, and mismatched endpoint identities.
+ * signed room invites / `join_accept`, and signed rendezvous announcements without letting
+ * empty address lists clobber valid direct candidates or mismatched endpoints spoof peers.
  */
 export class PeerEndpointDirectory {
   private readonly peers = new Map<string, PeerP2pCandidate>();
-  private readonly seenNonces = new Set<string>();
-  private readonly nonceQueue: string[] = [];
+  private readonly seenNonces = new Map<string, { issuedAtMs: number; expiresAtMs: number }>();
+
+  private pruneNonces(nowMs: number): void {
+    for (const [key, meta] of this.seenNonces.entries()) {
+      if (meta.expiresAtMs <= nowMs) {
+        this.seenNonces.delete(key);
+      }
+    }
+  }
 
   upsertDirectPeer(input: {
     authorId: string;
@@ -275,6 +445,9 @@ export class PeerEndpointDirectory {
     if (!Number.isSafeInteger(ann.expiresAtMs) || ann.expiresAtMs <= nowMs) {
       return { accepted: false, reason: 'expired' };
     }
+    if (!Number.isSafeInteger(ann.issuedAtMs) || !ann.nonce || ann.nonce.length > 64) {
+      return { accepted: false, reason: 'invalid_metadata' };
+    }
     if (params.authorizedAuthors && !params.authorizedAuthors.has(ann.authorId)) {
       return { accepted: false, reason: 'unauthorized_member' };
     }
@@ -288,6 +461,28 @@ export class PeerEndpointDirectory {
       return { accepted: false, reason: 'invalid_relay_url' };
     }
 
+    this.pruneNonces(nowMs);
+    const existing = this.peers.get(ann.authorId);
+    if (
+      existing &&
+      existing.lastIssuedAtMs !== undefined &&
+      existing.endpointId === endpointId &&
+      ann.issuedAtMs < existing.lastIssuedAtMs
+    ) {
+      return { accepted: false, reason: 'stale_announcement' };
+    }
+
+    const nonceKey = `${endpointId}:${ann.nonce}`;
+    const priorNonce = this.seenNonces.get(nonceKey);
+    const isExactCachedLookup =
+      existing &&
+      existing.endpointId === endpointId &&
+      existing.lastIssuedAtMs === ann.issuedAtMs &&
+      existing.lastNonce === ann.nonce;
+    if (priorNonce && !isExactCachedLookup) {
+      return { accepted: false, reason: 'replayed_nonce' };
+    }
+
     const directAddrs = sanitizeDirectSocketAddrs(ann.directAddrs);
     const resolvedRoomIds: string[] = [];
     if (params.roomTagToRoomId && Array.isArray(ann.roomTags)) {
@@ -297,55 +492,26 @@ export class PeerEndpointDirectory {
       }
     }
 
-    const existing = this.peers.get(ann.authorId);
-    // Reject stale announcements older than what we already verified from rendezvous.
-    if (
-      existing &&
-      existing.source === 'rendezvous' &&
-      ann.issuedAtMs < existing.updatedAtMs &&
-      existing.endpointId === endpointId
-    ) {
-      return { accepted: false, reason: 'stale_announcement' };
-    }
-
-    const nonceKey = `${endpointId}:${ann.nonce}`;
-    if (ann.nonce && this.seenNonces.has(nonceKey)) {
-      return { accepted: false, reason: 'replayed_nonce' };
-    }
-    if (ann.nonce) {
-      if (this.seenNonces.size >= MAX_TRACKED_NONCES) {
-        const dropCount = Math.floor(MAX_TRACKED_NONCES / 2);
-        const removed = this.nonceQueue.splice(0, dropCount);
-        for (const k of removed) {
-          this.seenNonces.delete(k);
-        }
-      }
-      this.seenNonces.add(nonceKey);
-      this.nonceQueue.push(nonceKey);
-    }
-
     const sameEndpoint = existing?.endpointId === endpointId;
-    const isNewerRendezvous =
-      existing?.source === 'rendezvous' && ann.issuedAtMs > existing.updatedAtMs;
-    const mergedAddrs =
-      directAddrs.length > 0
-        ? directAddrs
-        : isNewerRendezvous
-          ? []
-          : sameEndpoint && (!existing.expiresAtMs || existing.expiresAtMs > nowMs)
-            ? existing.directAddrs
-            : [];
+    const mergedAddrs = directAddrs;
+
+    this.seenNonces.set(nonceKey, {
+      issuedAtMs: ann.issuedAtMs,
+      expiresAtMs: ann.expiresAtMs,
+    });
 
     const candidate: PeerP2pCandidate = {
       authorId: ann.authorId,
       endpointId,
-      relayUrl: relayUrl ?? (!isNewerRendezvous && sameEndpoint ? existing?.relayUrl : undefined),
+      relayUrl: relayUrl ?? (sameEndpoint ? existing?.relayUrl : undefined),
       directAddrs: mergedAddrs,
       roomIds: Array.from(
         new Set([...(sameEndpoint ? existing?.roomIds ?? [] : []), ...resolvedRoomIds]),
       ),
       source: 'rendezvous',
       updatedAtMs: Math.max(nowMs, ann.issuedAtMs),
+      lastIssuedAtMs: ann.issuedAtMs,
+      lastNonce: ann.nonce,
       expiresAtMs: ann.expiresAtMs,
     };
     this.peers.set(ann.authorId, candidate);
@@ -374,15 +540,19 @@ export class PeerEndpointDirectory {
     return false;
   }
 
-  pruneExpired(nowMs: number = Date.now()): number {
-    let removed = 0;
+  pruneExpiredAuthors(nowMs: number = Date.now()): string[] {
+    const removed: string[] = [];
     for (const [authorId, entry] of this.peers.entries()) {
       if (entry.expiresAtMs !== undefined && entry.expiresAtMs <= nowMs) {
         this.peers.delete(authorId);
-        removed += 1;
+        removed.push(authorId);
       }
     }
     return removed;
+  }
+
+  pruneExpired(nowMs: number = Date.now()): number {
+    return this.pruneExpiredAuthors(nowMs).length;
   }
 
   delete(authorId: string): void {

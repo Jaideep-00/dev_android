@@ -337,7 +337,7 @@ describe('Phase 4 - Secure Member Removal and Room-Key Rotation', () => {
     expect(getCatchUpPacketsForPeer(hostRoom, mallory.authorId, 1)).toEqual([]);
 
     // Mallory cannot rejoin even if she somehow learns the new join code.
-    const rejoinReq = await createJoinRequest({
+    const rejoinReq = await createJoinRequest({ includeProof: true,
       identity: mallory,
       canonicalCode: epoch2Code,
       requestId: 'mallory-rejoin',
@@ -351,7 +351,7 @@ describe('Phase 4 - Secure Member Removal and Room-Key Rotation', () => {
       displayName: rejoinReq.displayName,
       requestId: rejoinReq.requestId,
       timestampMs: rejoinReq.timestampMs,
-      proofHex: rejoinReq.proofHex,
+      proofHex: rejoinReq.proofHex!,
       nowMs: NOW,
     });
     expect(rejoinMatch.status).toBe('removed');

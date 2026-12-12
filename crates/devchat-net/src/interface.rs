@@ -1,8 +1,8 @@
 use devchat_core::safety::{is_usable_global_ipv6, is_usable_lan_ipv4};
 use devchat_core::types::NetworkInterfaceCandidate;
-use std::collections::HashSet;
 #[cfg(not(target_os = "android"))]
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::sync::{OnceLock, RwLock};
 
 const MAX_ANDROID_INTERFACE_CANDIDATES: usize = 32;
