@@ -482,7 +482,7 @@ export function RightContextPanel({
   return (
     <aside
       aria-label="Room details panel"
-      className="w-[316px] shrink-0 min-h-0 border-l flex flex-col overflow-hidden"
+      className="w-full md:w-[316px] shrink-0 min-h-0 border-l flex flex-col overflow-hidden safe-top"
       style={{ backgroundColor: 'var(--surface)', borderColor: 'var(--border)' }}
     >
       {/* Tab Header */}

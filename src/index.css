@@ -92,6 +92,34 @@
   font-variant-numeric: tabular-nums;
 }
 
+/*
+ * Android edge-to-edge helpers. The Android host renders edge-to-edge
+ * (enableEdgeToEdge), so the WebView can overlap the status/navigation bars.
+ * These classes consume the safe-area insets and evaluate to 0px on desktop
+ * browsers, which keeps the Windows build pixel-identical.
+ */
+.safe-top {
+  padding-top: env(safe-area-inset-top, 0px);
+}
+
+.safe-bottom {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+@media (max-width: 767px) {
+  html,
+  body {
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  /* Keep dialogs usable above the keyboard and inside the visible viewport. */
+  input,
+  select,
+  textarea {
+    max-width: 100%;
+  }
+}
+
 /* Custom thin scrollbars */
 ::-webkit-scrollbar {
   width: 6px;

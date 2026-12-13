@@ -5,6 +5,7 @@ import {
   Clock,
   Code2,
   GraduationCap,
+  LayoutDashboard,
   Lock,
   Megaphone,
   PanelRight,
@@ -12,6 +13,7 @@ import {
   Plus,
   Send,
   Upload,
+  Users,
 } from 'lucide-react';
 import { formatHlcTime } from '../engine/clock';
 import type { TransferProgressView } from '../engine/fileTransfer';
@@ -82,6 +84,8 @@ export function LabModeScreen({
   const [selectedAssignmentId, setSelectedAssignmentId] = useState<string | null>(null);
   const [submissionFilter, setSubmissionFilter] = useState<'all' | 'to_review'>('all');
   const [rightOpen, setRightOpen] = useState(true);
+  // Phone-only pane selector; the md: classes keep the desktop three-pane layout.
+  const [mobileTab, setMobileTab] = useState<'workspace' | 'rooms' | 'members'>('workspace');
   const [newAnnOpen, setNewAnnOpen] = useState(false);
   const [annTitle, setAnnTitle] = useState('');
   const [annAssignmentId, setAnnAssignmentId] = useState('LAB-01');
@@ -170,9 +174,9 @@ export function LabModeScreen({
 
   if (!currentRoom) {
     return (
-      <div className="flex h-full overflow-hidden">
+      <div className="flex flex-col md:flex-row h-full overflow-hidden">
         <aside
-          className="w-[264px] shrink-0 border-r p-4 flex flex-col"
+          className="w-full md:w-[264px] shrink-0 border-b md:border-b-0 md:border-r p-4 flex flex-col"
           style={{ backgroundColor: 'var(--surface)', borderColor: 'var(--border)' }}
         >
           <h2 className="text-[18px] font-semibold m-0">Lab</h2>
@@ -269,11 +273,52 @@ export function LabModeScreen({
   }
 
   return (
-    <div className="flex flex-1 min-h-0 min-w-0 overflow-hidden">
+    <div className="flex flex-col md:flex-row flex-1 min-h-0 min-w-0 overflow-hidden">
+      {/* Phone pane switcher (hidden on desktop) */}
+      <div
+        className="md:hidden shrink-0 border-b px-2 py-2 flex items-center gap-1.5"
+        style={{ borderColor: 'var(--border)', backgroundColor: 'var(--bg)' }}
+        role="tablist"
+        aria-label="Lab panes"
+      >
+        {(
+          [
+            { id: 'workspace', label: 'Workspace', icon: LayoutDashboard },
+            { id: 'rooms', label: 'Rooms', icon: GraduationCap },
+            { id: 'members', label: 'Members', icon: Users },
+          ] as const
+        ).map((tab) => {
+          const Icon = tab.icon;
+          const active = mobileTab === tab.id;
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              role="tab"
+              aria-selected={active}
+              onClick={() => setMobileTab(tab.id)}
+              className="flex-1 h-9 rounded-full inline-flex items-center justify-center gap-1.5 text-xs font-medium cursor-pointer border"
+              style={{
+                backgroundColor: active ? 'var(--raised)' : 'transparent',
+                borderColor: active ? 'var(--accent-fill)' : 'var(--border)',
+                color: active ? 'var(--text)' : 'var(--muted)',
+              }}
+            >
+              <Icon className="w-3.5 h-3.5" />
+              <span className="truncate">{tab.label}</span>
+            </button>
+          );
+        })}
+      </div>
+
       {/* Column A: Lab Rooms & Assignments Sidebar */}
       <aside
         aria-label="Lab rooms and assignments"
-        className="w-[264px] shrink-0 border-r flex flex-col min-h-0 overflow-y-auto overscroll-contain"
+        className={
+          mobileTab === 'rooms'
+            ? 'flex w-full md:w-[264px] shrink-0 border-b md:border-b-0 md:border-r flex-col min-h-0 overflow-y-auto overscroll-contain'
+            : 'hidden md:flex w-full md:w-[264px] shrink-0 border-b md:border-b-0 md:border-r flex-col min-h-0 overflow-y-auto overscroll-contain'
+        }
         style={{ backgroundColor: 'var(--surface)', borderColor: 'var(--border)' }}
       >
         <div className="p-3 flex flex-col gap-4">
@@ -385,7 +430,13 @@ export function LabModeScreen({
       </aside>
 
       {/* Column B: Main Lab Workspace */}
-      <div className="flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden">
+      <div
+        className={
+          mobileTab === 'workspace'
+            ? 'flex flex-1 min-w-0 min-h-0 flex-col overflow-hidden'
+            : 'hidden md:flex flex-1 min-w-0 min-h-0 flex-col overflow-hidden'
+        }
+      >
         {/* Room Header */}
         <header
           className="h-[58px] px-5 border-b flex items-center justify-between gap-3 shrink-0"
@@ -438,7 +489,7 @@ export function LabModeScreen({
               type="button"
               onClick={() => setRightOpen((v) => !v)}
               title="Toggle Lab panel"
-              className="w-8 h-8 rounded-[7px] border inline-flex items-center justify-center cursor-pointer"
+              className="hidden md:inline-flex w-8 h-8 rounded-[7px] border items-center justify-center cursor-pointer"
               style={{
                 backgroundColor: rightOpen ? 'var(--raised)' : 'transparent',
                 borderColor: rightOpen ? 'var(--accent-fill)' : 'var(--border)',
@@ -604,7 +655,7 @@ export function LabModeScreen({
                     >
                       <div className="flex items-center gap-3 min-w-0 flex-1">
                         <PeerAvatar id={sub.authorId} name={sub.authorName} size="md" />
-                        <div className="min-w-[110px]">
+                        <div className="min-w-0 md:min-w-[110px]">
                           <div className="text-[13px] font-semibold truncate">{sub.authorName}</div>
                           <div className="font-mono text-[11px]" style={{ color: 'var(--muted)' }}>
                             {formatHlcTime(sub.hlc)}
@@ -794,10 +845,14 @@ export function LabModeScreen({
       </div>
 
       {/* Column C: Right Lab Role & Quick Submit Panel */}
-      {rightOpen && (
+      {(rightOpen || mobileTab === 'members') && (
         <aside
           aria-label="Lab mode controls"
-          className="w-[308px] shrink-0 border-l flex flex-col min-h-0 overflow-y-auto overscroll-contain"
+          className={
+            mobileTab === 'members'
+              ? 'flex w-full md:w-[308px] shrink-0 border-t md:border-t-0 md:border-l flex-col min-h-0 overflow-y-auto overscroll-contain'
+              : 'hidden md:flex w-full md:w-[308px] shrink-0 border-t md:border-t-0 md:border-l flex-col min-h-0 overflow-y-auto overscroll-contain'
+          }
           style={{ backgroundColor: 'var(--surface)', borderColor: 'var(--border)' }}
         >
           <div className="p-4 flex flex-col gap-5">

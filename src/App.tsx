@@ -4,6 +4,7 @@ import {
   Bell,
   BellOff,
   ChevronDown,
+  ChevronLeft,
   ChevronUp,
   Code2,
   ExternalLink,
@@ -28,6 +29,7 @@ import { FirstRunScreen } from './components/FirstRunScreen';
 import { JoinRoomModal, type PendingHostVerification } from './components/JoinRoomModal';
 import { LabModeScreen } from './components/LabModeScreen';
 import { MessageLine } from './components/MessageLine';
+import { MobileNav } from './components/MobileNav';
 import { NavRail, type NavRailSection } from './components/NavRail';
 import { PeerAvatar } from './components/PeerAvatar';
 import { RightContextPanel } from './components/RightContextPanel';
@@ -530,6 +532,10 @@ export default function App() {
   const [windowWidth, setWindowWidth] = useState(() =>
     typeof window !== 'undefined' ? window.innerWidth : 1280,
   );
+  // Phone layout state (viewport < 768px). The desktop multi-column layout is
+  // untouched: these only drive the mobile room-list / drawer flow.
+  const [mobileRoomListOpen, setMobileRoomListOpen] = useState(true);
+  const [mobilePanelOpen, setMobilePanelOpen] = useState(false);
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
@@ -4048,6 +4054,7 @@ export default function App() {
         });
         setActiveRoomId(targetRoom.roomId);
         setScreen('room');
+        setMobileRoomListOpen(false);
         setPendingOutgoingFile({
           ...validated,
           roomId: targetRoom.roomId,
@@ -4178,6 +4185,8 @@ export default function App() {
   function selectRoom(roomId: RoomId) {
     setActiveRoomId(roomId);
     setScreen('room');
+    setMobileRoomListOpen(false);
+    setMobilePanelOpen(false);
     setSearchOpen(false);
     setSearchQuery('');
     setRoomHeaderMenuOpen(false);
@@ -4331,6 +4340,7 @@ export default function App() {
     });
     setActiveRoomId(joinedRoom.roomId);
     setScreen('room');
+    setMobileRoomListOpen(false);
     pulseSync(joinedRoom.roomId);
     const resolver = pendingJoinResolversRef.current.get(packet.requestId);
     pendingJoinResolversRef.current.delete(packet.requestId);
@@ -4424,6 +4434,7 @@ export default function App() {
     }
     setPendingHostVerification(null);
     setScreen('room');
+    setMobileRoomListOpen(true);
   }
 
   async function handleApproveJoinRequest(requestId: string) {
@@ -4914,6 +4925,7 @@ export default function App() {
       setRooms((prev) => ({ ...prev, [joinedRoom.roomId]: joinedRoom }));
       setActiveRoomId(joinedRoom.roomId);
       setScreen('room');
+      setMobileRoomListOpen(false);
       pulseSync(joinedRoom.roomId);
       return { ok: true, roomId: joinedRoom.roomId };
     }
@@ -6093,6 +6105,7 @@ export default function App() {
     const remaining = Object.keys(rooms).filter((id) => id !== roomId);
     setActiveRoomId(remaining[0] ?? null);
     setScreen('room');
+    setMobileRoomListOpen(remaining.length === 0);
   }
 
   function handleToggleMute(roomId: RoomId) {
@@ -6321,6 +6334,7 @@ export default function App() {
     setDiagnostics(INITIAL_DIAGNOSTICS);
     setReady(true);
     setScreen('room');
+    setMobileRoomListOpen(true);
   }
 
   async function handleDestructiveRecoveryReset() {
@@ -6366,6 +6380,7 @@ export default function App() {
     setDiagnostics(INITIAL_DIAGNOSTICS);
     setAllPeersOffline(false);
     setScreen('room');
+    setMobileRoomListOpen(true);
   }
 
   if (ready && storageRecovery) {
@@ -6450,13 +6465,22 @@ export default function App() {
     );
   }
 
+  /**
+   * Phone breakpoint. Below 768px the fixed 64px nav rail + 264px rooms column
+   * cannot coexist with the content pane, so the app switches to a single-pane
+   * layout with a bottom navigation bar. At >= 768px the desktop layout is
+   * rendered exactly as before.
+   */
+  const isMobile = windowWidth < 768;
   const showRoomsSidebar =
     screen === 'room' ||
     screen === 'create' ||
     screen === 'join' ||
     screen === 'room-settings';
   const showRightPanel =
-    rightPanelOpen && windowWidth >= 960 && screen === 'room' && activeRoom !== null;
+    !isMobile && rightPanelOpen && windowWidth >= 960 && screen === 'room' && activeRoom !== null;
+  const showMobilePanel = isMobile && mobilePanelOpen && screen === 'room' && activeRoom !== null;
+  const mobileRoomListVisible = isMobile && screen === 'room' && mobileRoomListOpen;
   const activeMembers = activeRoom ? Object.values(activeRoom.members) : [];
   const activeCount = activeRoom ? getActiveMemberCount(activeRoom) : 0;
   const connectedPeers = activeRoom
@@ -6490,6 +6514,15 @@ export default function App() {
 
   const handleSelectNavSection = (section: NavRailSection) => {
     setRoomHeaderMenuOpen(false);
+    if (isMobile) {
+      setMobilePanelOpen(false);
+      if (section === 'rooms') {
+        // On phones the Rooms tab always returns to the full-width room list.
+        setMobileRoomListOpen(true);
+        setScreen('room');
+        return;
+      }
+    }
     if (section === 'rooms') setScreen('room');
     else if (section === 'lab') setScreen('lab');
     else if (section === 'security') setScreen('diagnostics');
@@ -6497,21 +6530,26 @@ export default function App() {
   };
 
   return (
-    <div className="flex h-dvh w-full overflow-hidden" style={{ backgroundColor: 'var(--bg)' }}>
-      {/* Column 1: Compact Left Navigation Rail */}
-      <NavRail
-        activeSection={activeNavSection}
-        totalUnread={totalUnread}
-        labRoomCount={labRooms.length}
-        securityAlertCount={securityAlertCount}
-        lanConnected={!allPeersOffline}
-        identityName={identity.displayName}
-        identityId={identity.authorId}
-        onSelectSection={handleSelectNavSection}
-      />
+    <div
+      className="flex h-dvh w-full overflow-hidden flex-col md:flex-row safe-top"
+      style={{ backgroundColor: 'var(--bg)' }}
+    >
+      {/* Column 1: Compact Left Navigation Rail (desktop only) */}
+      {!isMobile && (
+        <NavRail
+          activeSection={activeNavSection}
+          totalUnread={totalUnread}
+          labRoomCount={labRooms.length}
+          securityAlertCount={securityAlertCount}
+          lanConnected={!allPeersOffline}
+          identityName={identity.displayName}
+          identityId={identity.authorId}
+          onSelectSection={handleSelectNavSection}
+        />
+      )}
 
-      {/* Column 2: Rooms & Conversations Sidebar */}
-      {showRoomsSidebar && (
+      {/* Column 2: Rooms & Conversations Sidebar (desktop only) */}
+      {!isMobile && showRoomsSidebar && (
         <RoomsSidebar
           rooms={sortedRoomList}
           pinnedRoomIds={pinnedRoomIds}
@@ -6548,6 +6586,31 @@ export default function App() {
           }
         }}
       >
+        {/* Phone room list: full-width single pane (replaces the desktop sidebar) */}
+        {mobileRoomListVisible && (
+          <RoomsSidebar
+            variant="mobile"
+            rooms={sortedRoomList}
+            pinnedRoomIds={pinnedRoomIds}
+            pinnedRoomCount={pinnedRoomCount}
+            activeRoomId={activeRoomId}
+            isRoomScreen={screen === 'room'}
+            selfId={identity.authorId}
+            allPeersOffline={allPeersOffline}
+            getRoomSyncState={getRoomSyncState}
+            onSelectRoom={(roomId) => {
+              selectRoom(roomId);
+              setMobileRoomListOpen(false);
+            }}
+            onOpenCommandPalette={() => setCommandPaletteOpen(true)}
+            onCreateRoom={() => setScreen('create')}
+            onJoinRoom={() => setScreen('join')}
+            identityName={identity.displayName}
+            identityId={identity.authorId}
+            onOpenProfile={() => setScreen('settings')}
+          />
+        )}
+
         {persistenceError && (
           <div
             role="alert"
@@ -6759,7 +6822,7 @@ export default function App() {
         )}
 
         {screen === 'first-run' && (
-          <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain px-4">
+          <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain px-0 md:px-4">
             <FirstRunScreen
               initialName={identity?.displayName ?? ''}
               onComplete={handleFirstRunComplete}
@@ -6769,7 +6832,7 @@ export default function App() {
         )}
 
         {screen === 'create' && (
-          <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain px-4">
+          <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain px-0 md:px-4">
             <CreateRoomModal
               listenAddr={lanReachability.primaryAddr ?? ''}
               alternateAddrs={lanReachability.allAddrs.slice(1)}
@@ -6782,7 +6845,7 @@ export default function App() {
         )}
 
         {screen === 'join' && (
-          <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain px-4">
+          <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain px-0 md:px-4">
             <JoinRoomModal
               existingRoomIds={Object.keys(rooms)}
               pendingHostVerification={pendingHostVerification}
@@ -7013,6 +7076,7 @@ export default function App() {
                   setActiveRoomId(roomId);
                   setPendingSecretMessage({ roomId, kind, body, scan });
                   setScreen('room');
+                  setMobileRoomListOpen(false);
                   return false;
                 }
                 const result = await appendLocalMessage(roomId, kind, body);
@@ -7020,6 +7084,7 @@ export default function App() {
               }}
               onAttachFile={(file) => {
                 setScreen('room');
+                setMobileRoomListOpen(false);
                 void handleFileOffer(file);
               }}
               onFetchFile={(msg) => void handleFetchFile(msg)}
@@ -7032,26 +7097,38 @@ export default function App() {
           </div>
         )}
 
-        {screen === 'room' && activeRoom && (
+        {screen === 'room' && activeRoom && !mobileRoomListVisible && (
           <>
             {/* Room Header */}
             <header
-              className="h-[58px] px-5 border-b flex items-center justify-between gap-3 shrink-0 relative"
+              className="h-[58px] px-3 md:px-5 border-b flex items-center justify-between gap-2 md:gap-3 shrink-0 relative"
               style={{ borderColor: 'var(--border)', backgroundColor: 'var(--bg)' }}
             >
-              <div className="flex items-center gap-3 min-w-0">
+              <div className="flex items-center gap-2 md:gap-3 min-w-0">
+                {isMobile && (
+                  <button
+                    type="button"
+                    onClick={() => setMobileRoomListOpen(true)}
+                    title="Back to rooms"
+                    aria-label="Back to rooms"
+                    className="w-8 h-8 -ml-1 rounded-[7px] inline-flex items-center justify-center cursor-pointer shrink-0"
+                    style={{ color: 'var(--muted)' }}
+                  >
+                    <ChevronLeft className="w-5 h-5" />
+                  </button>
+                )}
                 <RoomSigil roomId={activeRoom.roomId} name={activeRoom.name} size="md" />
                 <div className="min-w-0">
                   <h1 className="text-[16px] font-semibold m-0 leading-tight truncate">
                     {activeRoom.name}
                   </h1>
                   <div
-                    className="flex items-center gap-2 text-[11px] truncate mt-0.5"
+                    className="flex flex-wrap items-center gap-x-2 gap-y-0 text-[11px] mt-0.5"
                     style={{ color: 'var(--muted)' }}
                   >
-                    <span className="inline-flex items-center gap-1">
+                    <span className="inline-flex items-center gap-1 shrink-0">
                       <span
-                        className="w-1.5 h-1.5 rounded-full"
+                        className="w-1.5 h-1.5 rounded-full shrink-0"
                         style={{
                           backgroundColor: syncingRooms[activeRoom.roomId]
                             ? 'var(--warning)'
@@ -7068,10 +7145,10 @@ export default function App() {
                             : `${connectedPeers} peer${connectedPeers === 1 ? '' : 's'} connected`}
                       </span>
                     </span>
-                    <span>·</span>
-                    <span className="tabular-nums">{activeCount} member{activeCount === 1 ? '' : 's'}</span>
-                    <span>·</span>
-                    <span className="inline-flex items-center gap-1">
+                    <span className="hidden sm:inline">·</span>
+                    <span className="hidden sm:inline tabular-nums">{activeCount} member{activeCount === 1 ? '' : 's'}</span>
+                    <span className="hidden sm:inline">·</span>
+                    <span className="hidden sm:inline-flex items-center gap-1">
                       <Lock className="w-3 h-3" />
                       <span>Encrypted, epoch {activeRoom.currentEpoch}</span>
                     </span>
@@ -7127,7 +7204,7 @@ export default function App() {
                   onClick={() => handleToggleMute(activeRoom.roomId)}
                   title={activeRoom.muted ? 'Unmute room' : 'Mute room notifications'}
                   aria-label={activeRoom.muted ? 'Unmute room' : 'Mute room'}
-                  className="w-8 h-8 rounded-[7px] inline-flex items-center justify-center cursor-pointer transition-colors hover:bg-[var(--hover)]"
+                  className="hidden sm:inline-flex w-8 h-8 rounded-[7px] items-center justify-center cursor-pointer transition-colors hover:bg-[var(--hover)]"
                   style={{ color: activeRoom.muted ? 'var(--warning)' : 'var(--muted)' }}
                 >
                   {activeRoom.muted ? <BellOff className="w-4 h-4" /> : <Bell className="w-4 h-4" />}
@@ -7249,14 +7326,17 @@ export default function App() {
 
                 <button
                   type="button"
-                  onClick={() => setRightPanelOpen((v) => !v)}
-                  title={showRightPanel ? 'Hide room panel' : 'Show room panel'}
-                  aria-label="Toggle room details panel"
-                  className="w-8 h-8 rounded-[7px] border inline-flex items-center justify-center cursor-pointer transition-colors hover:bg-[var(--hover)]"
+                  onClick={() => {
+                    if (isMobile) setMobilePanelOpen(true);
+                    else setRightPanelOpen((v) => !v);
+                  }}
+                  title={showRightPanel || showMobilePanel ? 'Hide room panel' : 'Show room panel'}
+                  aria-label="Room info, pins and files"
+                  className="w-8 h-8 rounded-[7px] border inline-flex items-center justify-center cursor-pointer transition-colors hover:bg-[var(--hover)] shrink-0"
                   style={{
-                    backgroundColor: showRightPanel ? 'var(--raised)' : 'transparent',
-                    borderColor: showRightPanel ? 'var(--accent-fill)' : 'var(--border)',
-                    color: showRightPanel ? 'var(--accent-text)' : 'var(--muted)',
+                    backgroundColor: showRightPanel || showMobilePanel ? 'var(--raised)' : 'transparent',
+                    borderColor: showRightPanel || showMobilePanel ? 'var(--accent-fill)' : 'var(--border)',
+                    color: showRightPanel || showMobilePanel ? 'var(--accent-text)' : 'var(--muted)',
                   }}
                 >
                   <PanelRight className="w-4 h-4" />
@@ -7903,7 +7983,7 @@ export default function App() {
           </>
         )}
 
-        {screen === 'room' && !activeRoom && (
+        {screen === 'room' && !activeRoom && !mobileRoomListVisible && (
           <div className="flex-1 flex flex-col items-center justify-center p-8 text-center space-y-3">
             <h1 className="text-[20px] font-semibold m-0">No room selected</h1>
             <p className="text-sm max-w-[380px] m-0" style={{ color: 'var(--muted)' }}>
@@ -7932,7 +8012,14 @@ export default function App() {
       </main>
 
       {/* Collapsible Right Contextual Panel (Info | Pins | Files; auto-closes below 960px wide) */}
-      {showRightPanel && activeRoom && (
+      {(showRightPanel || showMobilePanel) && activeRoom && (
+        <div
+          className={isMobile ? 'fixed inset-0 z-40 flex justify-end safe-bottom' : 'contents'}
+          style={isMobile ? { backgroundColor: 'rgba(4, 6, 12, 0.62)' } : undefined}
+          onClick={(e) => {
+            if (isMobile && e.target === e.currentTarget) setMobilePanelOpen(false);
+          }}
+        >
         <RightContextPanel
           tab={rightPanelTab}
           room={activeRoom}
@@ -7954,7 +8041,10 @@ export default function App() {
           secretScanPrefs={secretScanPrefs}
           inspectFileBytes={(fileId) => fileTransferManagerRef.current.getInspectableFileBytes(fileId)}
           onChangeTab={setRightPanelTab}
-          onClose={() => setRightPanelOpen(false)}
+          onClose={() => {
+            setRightPanelOpen(false);
+            setMobilePanelOpen(false);
+          }}
           onOpenRoomSettings={() => setScreen('room-settings')}
           onOpenGitHubUrl={(url) => {
             if (!isValidGitHubRepoUrl(url)) return;
@@ -7992,6 +8082,19 @@ export default function App() {
           onFetchOrSaveFile={(msg) => void handleFetchFile(msg)}
           onCancelFile={(msg) => void handleCancelFileTransfer(msg)}
           onResumeFile={(msg) => void handleResumeFileTransfer(msg)}
+        />
+        </div>
+      )}
+
+      {/* Phone bottom navigation (never rendered at >= 768px) */}
+      {isMobile && (
+        <MobileNav
+          activeSection={activeNavSection}
+          totalUnread={totalUnread}
+          labRoomCount={labRooms.length}
+          securityAlertCount={securityAlertCount}
+          lanConnected={!allPeersOffline}
+          onSelectSection={handleSelectNavSection}
         />
       )}
 

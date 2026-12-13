@@ -205,32 +205,33 @@ export function SettingsScreen({
   ];
 
   return (
-    <div className="flex flex-1 min-h-0 min-w-0 overflow-hidden">
-      {/* Settings Inner Sidebar matching Image 6 */}
+    <div className="flex flex-col md:flex-row flex-1 min-h-0 min-w-0 overflow-hidden">
+      {/* Settings Inner Sidebar matching Image 6 (horizontal tab strip on phones) */}
       <aside
         aria-label="Settings sections"
-        className="w-[248px] shrink-0 border-r flex flex-col min-h-0 overflow-y-auto overscroll-contain"
+        className="w-full md:w-[248px] shrink-0 border-b md:border-b-0 md:border-r flex flex-col min-h-0 overflow-hidden md:overflow-y-auto overscroll-contain"
         style={{ backgroundColor: 'var(--surface)', borderColor: 'var(--border)' }}
       >
-        <div className="p-3 flex flex-col flex-1">
-          <div className="px-2 pt-1 pb-3">
+        <div className="p-2 md:p-3 flex flex-col md:flex-1 min-w-0">
+          <div className="hidden md:block px-2 pt-1 pb-3">
             <h2 className="text-[18px] font-semibold m-0 leading-tight">Settings</h2>
             <p className="text-xs m-0 mt-0.5" style={{ color: 'var(--muted)' }}>
               Stored on this device
             </p>
           </div>
 
-          <ul className="m-0 p-0 list-none space-y-1 flex-1">
+          <ul className="m-0 p-0 list-none flex md:flex-col gap-1.5 md:gap-0 md:space-y-1 flex-1 min-w-0 overflow-x-auto md:overflow-visible">
             {navItems.map((item) => {
               const active = activeNav === item.id;
               return (
-                <li key={item.id}>
+                <li key={item.id} className="shrink-0 md:shrink">
                   <button
                     type="button"
                     onClick={() => scrollToSection(item.id)}
-                    className="w-full h-9 px-3 rounded-[8px] flex items-center gap-2.5 text-xs font-medium cursor-pointer transition-colors text-left border-0"
+                    className="w-auto md:w-full h-9 px-3 rounded-full md:rounded-[8px] flex items-center gap-2 md:gap-2.5 text-xs font-medium cursor-pointer transition-colors text-left border md:border-0 whitespace-nowrap"
                     style={{
                       backgroundColor: active ? 'var(--raised)' : 'transparent',
+                      borderColor: 'var(--border)',
                       color: active ? 'var(--text)' : 'var(--muted)',
                     }}
                   >
@@ -244,18 +245,18 @@ export function SettingsScreen({
             })}
 
             {onOpenShortcuts && (
-              <li className="pt-2 mt-2 border-t" style={{ borderColor: 'var(--border)' }}>
+              <li className="shrink-0 md:shrink md:pt-2 md:mt-2 md:border-t" style={{ borderColor: 'var(--border)' }}>
                 <button
                   type="button"
                   onClick={onOpenShortcuts}
-                  className="w-full h-9 px-3 rounded-[8px] flex items-center justify-between gap-2 text-xs font-medium cursor-pointer transition-colors hover:bg-[var(--hover)] text-left border-0"
-                  style={{ backgroundColor: 'transparent', color: 'var(--muted)' }}
+                  className="w-auto md:w-full h-9 px-3 rounded-full md:rounded-[8px] flex items-center justify-between gap-2 text-xs font-medium cursor-pointer transition-colors hover:bg-[var(--hover)] text-left border md:border-0 whitespace-nowrap"
+                  style={{ backgroundColor: 'transparent', borderColor: 'var(--border)', color: 'var(--muted)' }}
                 >
-                  <span className="inline-flex items-center gap-2.5">
+                  <span className="inline-flex items-center gap-2 md:gap-2.5">
                     <Keyboard className="w-4 h-4" />
                     <span>Keyboard shortcuts</span>
                   </span>
-                  <span className="font-mono text-[10px]">Ctrl /</span>
+                  <span className="hidden md:inline font-mono text-[10px]">Ctrl /</span>
                 </button>
               </li>
             )}
@@ -265,7 +266,7 @@ export function SettingsScreen({
 
       {/* Main Bento Settings Content */}
       <div className="flex-1 min-h-0 min-w-0 overflow-y-auto overscroll-contain">
-        <div className="px-7 py-6">
+        <div className="px-4 py-4 md:px-7 md:py-6">
           <div className="max-w-[1060px] mx-auto space-y-5">
           <div>
             <h1 className="text-[18px] font-semibold m-0">Settings</h1>

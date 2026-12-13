@@ -335,9 +335,10 @@ export function DiagnosticsScreen({
         key={id}
         type="button"
         onClick={() => scrollToSection(id)}
-        className="w-full h-9 px-3 rounded-[8px] flex items-center justify-between gap-2 text-xs font-medium cursor-pointer transition-colors text-left border-0"
+        className="w-auto md:w-full h-9 px-3 rounded-full md:rounded-[8px] flex items-center justify-between gap-2 text-xs font-medium cursor-pointer transition-colors text-left border md:border-0 whitespace-nowrap shrink-0 md:shrink"
         style={{
           backgroundColor: active ? 'var(--raised)' : 'transparent',
+          borderColor: 'var(--border)',
           color: active ? 'var(--text)' : 'var(--muted)',
         }}
       >
@@ -358,32 +359,32 @@ export function DiagnosticsScreen({
   };
 
   return (
-    <div className="flex flex-1 min-h-0 min-w-0 overflow-hidden">
-      {/* Left Inner Sub-Sidebar matching Image 4 */}
+    <div className="flex flex-col md:flex-row flex-1 min-h-0 min-w-0 overflow-hidden">
+      {/* Left Inner Sub-Sidebar matching Image 4 (horizontal tab strip on phones) */}
       <aside
         aria-label="Security sections"
-        className="w-[248px] shrink-0 border-r flex flex-col min-h-0 overflow-y-auto overscroll-contain"
+        className="w-full md:w-[248px] shrink-0 border-b md:border-b-0 md:border-r flex flex-col min-h-0 overflow-hidden md:overflow-y-auto overscroll-contain"
         style={{ backgroundColor: 'var(--surface)', borderColor: 'var(--border)' }}
       >
-        <div className="p-3 flex flex-col">
-          <div className="px-2 pt-1 pb-4">
+        <div className="p-2 md:p-3 flex flex-col min-w-0">
+          <div className="hidden md:block px-2 pt-1 pb-4">
             <h2 className="text-[18px] font-semibold m-0 leading-tight">Security</h2>
             <p className="text-xs m-0 mt-0.5" style={{ color: 'var(--muted)' }}>
               Identity, keys and network
             </p>
           </div>
 
-          <div className="space-y-4">
-            <div className="space-y-1">
-              <div className="px-3 text-[10px] font-semibold tracking-wider uppercase" style={{ color: 'var(--muted)' }}>
+          <div className="flex md:block items-center gap-1.5 md:space-y-4 overflow-x-auto md:overflow-visible">
+            <div className="contents md:block md:space-y-1">
+              <div className="hidden md:block px-3 text-[10px] font-semibold tracking-wider uppercase" style={{ color: 'var(--muted)' }}>
                 You
               </div>
               {navBtn('identity', 'Identity', <Fingerprint className="w-4 h-4" />)}
               {navBtn('backup', 'Backup & recovery', <HardDrive className="w-4 h-4" />)}
             </div>
 
-            <div className="space-y-1">
-              <div className="px-3 text-[10px] font-semibold tracking-wider uppercase" style={{ color: 'var(--muted)' }}>
+            <div className="contents md:block md:space-y-1">
+              <div className="hidden md:block px-3 text-[10px] font-semibold tracking-wider uppercase" style={{ color: 'var(--muted)' }}>
                 Network
               </div>
               {navBtn('peers', 'Peers', <Users className="w-4 h-4" />, peerRows.length)}
@@ -397,7 +398,7 @@ export function DiagnosticsScreen({
 
       {/* Main Security & Diagnostics Canvas */}
       <div className="flex-1 min-h-0 min-w-0 overflow-y-auto overscroll-contain">
-        <div className="px-7 py-6">
+        <div className="px-4 py-4 md:px-7 md:py-6">
           <div className="max-w-[1120px] mx-auto space-y-5">
           {/* Header Row */}
           <div className="flex flex-wrap items-center justify-between gap-3">

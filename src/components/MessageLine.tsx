@@ -105,7 +105,7 @@ export function MessageLine({
 
   if (isSystem) {
     return (
-      <div id={`message-${msg.id}`} className="px-6 py-2 flex flex-col items-center">
+      <div id={`message-${msg.id}`} className="px-3 md:px-6 py-2 flex flex-col items-center">
         <button
           type="button"
           onClick={() => setInspectOpen((v) => !v)}
@@ -220,7 +220,7 @@ export function MessageLine({
       return (
         <div
           onClick={() => onSelectFile?.(msg)}
-          className={`flex flex-col gap-2.5 p-3 rounded-[10px] border min-w-[290px] max-w-[440px] ${
+          className={`flex flex-col gap-2.5 p-3 rounded-[10px] border min-w-0 sm:min-w-[290px] max-w-[440px] ${
             onSelectFile ? 'cursor-pointer' : ''
           }`}
           style={{
@@ -661,7 +661,7 @@ export function MessageLine({
       {isSelf ? (
         <article
           id={`message-${msg.id}`}
-          className="group px-6 py-1.5 flex flex-col items-end"
+          className="group px-3 md:px-6 py-1.5 flex flex-col items-end"
         >
           <div className="flex items-center gap-2 max-w-[78%]">
             {renderActionButtons()}
@@ -704,7 +704,7 @@ export function MessageLine({
       ) : (
         <article
           id={`message-${msg.id}`}
-          className="group px-6 py-1.5 flex items-start gap-3"
+          className="group px-3 md:px-6 py-1.5 flex items-start gap-3"
         >
           <div className="pt-0.5">
             <PeerAvatar id={msg.authorId} name={msg.authorName} size="md" />

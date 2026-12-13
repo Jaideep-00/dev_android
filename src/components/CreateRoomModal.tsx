@@ -68,9 +68,9 @@ export function CreateRoomModal({
   }
 
   return (
-    <div className="max-w-[520px] mx-auto my-8 px-4">
+    <div className="max-w-[520px] mx-auto my-4 md:my-8 px-3 md:px-4">
       <div
-        className="p-6 rounded-[12px] border space-y-5"
+        className="p-4 md:p-6 rounded-[12px] border space-y-5"
         style={{ backgroundColor: 'var(--surface)', borderColor: 'var(--border)' }}
       >
         {!created ? (

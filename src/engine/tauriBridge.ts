@@ -58,6 +58,24 @@ export async function getNativeRuntimeInfo(): Promise<NativeRuntimeInfo | null> 
   }
 }
 
+/**
+ * Opens the Android camera QR scanner activity. Resolves to the decoded text,
+ * or null when the user cancels/times out. Rejects on non-Android platforms.
+ */
+export async function scanNativeQrCode(): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  return await invoke<string | null>('scan_qr_code');
+}
+
+/** True when the native Android camera scanner can be used. */
+export function canScanQrWithCamera(): boolean {
+  return (
+    isTauriRuntime() &&
+    typeof navigator !== 'undefined' &&
+    /Android/i.test(navigator.userAgent)
+  );
+}
+
 export async function listNativeWindowsAdapters(): Promise<NetworkInterfaceCandidate[] | null> {
   if (!isTauriRuntime()) return null;
   try {

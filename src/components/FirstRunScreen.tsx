@@ -41,7 +41,7 @@ export function FirstRunScreen({ initialName = '', onComplete, onCancel }: First
   return (
     <div className="min-h-full flex items-center justify-center px-4 py-8">
       <div
-        className="max-w-[540px] w-full p-6 rounded-[12px] border space-y-5"
+        className="max-w-[540px] w-full p-4 md:p-6 rounded-[12px] border space-y-5"
         style={{ backgroundColor: 'var(--surface)', borderColor: 'var(--border)' }}
       >
         <div className="flex items-start gap-3">

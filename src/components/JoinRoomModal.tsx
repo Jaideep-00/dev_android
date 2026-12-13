@@ -1,5 +1,5 @@
 import { useRef, useState } from 'react';
-import { ArrowLeft, QrCode, ShieldCheck } from 'lucide-react';
+import { ArrowLeft, Camera, Loader2, QrCode, ShieldCheck } from 'lucide-react';
 import {
   formatPublicKeyFingerprint,
   parsePublicKeyFingerprint,
@@ -7,6 +7,7 @@ import {
 import { parseJoinCode } from '../engine/joinCode';
 import { verifyAndParseRoomInviteInput } from '../engine/qrInvite';
 import { DISCOVERABLE_LAN_ROOMS } from '../engine/seed';
+import { canScanQrWithCamera, scanNativeQrCode } from '../engine/tauriBridge';
 
 interface BarcodeDetectorLike {
   detect(source: ImageBitmapSource): Promise<Array<{ rawValue?: string }>>;
@@ -55,12 +56,17 @@ export function JoinRoomModal({
   const [warnDetail, setWarnDetail] = useState<string | null>(null);
   const [qrInput, setQrInput] = useState('');
   const [qrStatus, setQrStatus] = useState<string | null>(null);
+  const [cameraScanning, setCameraScanning] = useState(false);
   const [p2pHint, setP2pHint] = useState<{ endpointId?: string; relayUrl?: string } | null>(null);
   const qrFileRef = useRef<HTMLInputElement>(null);
 
   const hasPlatformBarcodeScanner =
     typeof window !== 'undefined' &&
     'BarcodeDetector' in window;
+
+  // Android WebView has no BarcodeDetector, so it uses the native Tauri
+  // camera activity (identical QR/invite protocol, just a native decoder).
+  const hasNativeCameraScanner = canScanQrWithCamera();
 
   async function applyInviteInput(rawText: string) {
     setError(null);
@@ -123,6 +129,31 @@ export function JoinRoomModal({
     }
   }
 
+  async function handleCameraScan() {
+    setError(null);
+    setQrStatus(null);
+    setCameraScanning(true);
+    try {
+      const rawValue = await scanNativeQrCode();
+      if (!rawValue || !rawValue.trim()) {
+        setQrStatus('Camera scan cancelled.');
+        return;
+      }
+      setQrInput(rawValue);
+      await applyInviteInput(rawValue);
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : typeof err === 'string'
+            ? err
+            : 'Could not open the camera QR scanner.',
+      );
+    } finally {
+      setCameraScanning(false);
+    }
+  }
+
   const availableHints = DISCOVERABLE_LAN_ROOMS.filter(
     (r) => !existingRoomIds.includes(r.roomId),
   );
@@ -173,9 +204,9 @@ export function JoinRoomModal({
   }
 
   return (
-    <div className="max-w-[540px] mx-auto my-8 px-4">
+    <div className="max-w-[540px] mx-auto my-4 md:my-8 px-3 md:px-4">
       <div
-        className="p-6 rounded-[12px] border"
+        className="p-4 md:p-6 rounded-[12px] border"
         style={{ backgroundColor: 'var(--surface)', borderColor: 'var(--border)' }}
       >
         <form onSubmit={handleSubmit} className="space-y-4">
@@ -205,30 +236,48 @@ export function JoinRoomModal({
             className="p-3.5 rounded-[10px] border space-y-2.5 text-xs"
             style={{ backgroundColor: 'var(--bg)', borderColor: 'var(--border)' }}
           >
-            <div className="flex items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="inline-flex items-center gap-1.5 font-semibold">
                 <QrCode className="w-3.5 h-3.5" style={{ color: 'var(--accent-text)' }} />
                 <span>Import or scan invite QR</span>
               </span>
-              {hasPlatformBarcodeScanner && (
-                <>
-                  <input
-                    ref={qrFileRef}
-                    type="file"
-                    accept="image/*"
-                    className="hidden"
-                    onChange={(e) => void handleQrImageSelected(e)}
-                  />
+              <div className="flex flex-wrap items-center gap-1.5">
+                {hasNativeCameraScanner && (
                   <button
                     type="button"
-                    onClick={() => qrFileRef.current?.click()}
-                    className="px-2.5 py-1 rounded-[6px] border text-xs font-semibold cursor-pointer hover:bg-[var(--hover)]"
+                    onClick={() => void handleCameraScan()}
+                    disabled={cameraScanning || searching}
+                    className="px-2.5 py-1 rounded-[6px] border text-xs font-semibold cursor-pointer inline-flex items-center gap-1.5 disabled:opacity-60 hover:bg-[var(--hover)]"
                     style={{ borderColor: 'var(--border)', color: 'var(--accent-text)' }}
                   >
-                    Scan QR image
+                    {cameraScanning ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Camera className="w-3.5 h-3.5" />
+                    )}
+                    <span>{cameraScanning ? 'Scanning...' : 'Scan with camera'}</span>
                   </button>
-                </>
-              )}
+                )}
+                {hasPlatformBarcodeScanner && (
+                  <>
+                    <input
+                      ref={qrFileRef}
+                      type="file"
+                      accept="image/*"
+                      className="hidden"
+                      onChange={(e) => void handleQrImageSelected(e)}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => qrFileRef.current?.click()}
+                      className="px-2.5 py-1 rounded-[6px] border text-xs font-semibold cursor-pointer hover:bg-[var(--hover)]"
+                      style={{ borderColor: 'var(--border)', color: 'var(--accent-text)' }}
+                    >
+                      Scan QR image
+                    </button>
+                  </>
+                )}
+              </div>
             </div>
             <div className="flex items-center gap-2">
               <input

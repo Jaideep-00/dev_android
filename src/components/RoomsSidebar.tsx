@@ -17,6 +17,21 @@ interface RoomsSidebarProps {
   onOpenCommandPalette: () => void;
   onCreateRoom: () => void;
   onJoinRoom: () => void;
+  /**
+   * "mobile" turns the sidebar into the full-width phone room list and adds the
+   * profile entry point that the desktop NavRail would otherwise provide.
+   */
+  variant?: 'desktop' | 'mobile';
+  identityName?: string;
+  identityId?: string;
+  onOpenProfile?: () => void;
+}
+
+function getInitials(name: string): string {
+  const parts = name.trim().split(/\s+/).filter(Boolean);
+  if (parts.length === 0) return '?';
+  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
+  return `${parts[0][0]}${parts[parts.length - 1][0]}`.toUpperCase();
 }
 
 function formatShortTime(tsMs: number): string {
@@ -37,21 +52,61 @@ export function RoomsSidebar({
   onOpenCommandPalette,
   onCreateRoom,
   onJoinRoom,
+  variant = 'desktop',
+  identityName = '',
+  identityId = '',
+  onOpenProfile,
 }: RoomsSidebarProps) {
   const pinnedSet = new Set(pinnedRoomIds);
+  const isMobile = variant === 'mobile';
 
   return (
     <aside
       aria-label="Rooms and conversations"
-      className="w-[264px] shrink-0 h-full min-h-0 flex flex-col border-r overflow-hidden"
-      style={{ backgroundColor: 'var(--surface)', borderColor: 'var(--border)' }}
+      className={
+        isMobile
+          ? 'w-full flex-1 h-full min-h-0 flex flex-col overflow-hidden'
+          : 'w-[264px] shrink-0 h-full min-h-0 flex flex-col border-r overflow-hidden'
+      }
+      style={{ backgroundColor: isMobile ? 'var(--bg)' : 'var(--surface)', borderColor: 'var(--border)' }}
     >
       {/* Header */}
-      <div className="px-4 pt-3.5 pb-2.5 flex items-center justify-between gap-2 shrink-0">
-        <h2 className="text-[18px] font-semibold tracking-tight m-0" style={{ color: 'var(--text)' }}>
+      <div
+        className={
+          isMobile
+            ? 'px-3 pt-3 pb-2 flex items-center justify-between gap-2 shrink-0'
+            : 'px-4 pt-3.5 pb-2.5 flex items-center justify-between gap-2 shrink-0'
+        }
+      >
+        <h2 className="text-[18px] font-semibold tracking-tight m-0 truncate" style={{ color: 'var(--text)' }}>
           Rooms
         </h2>
-        <div className="flex items-center gap-1.5">
+        <div className="flex items-center gap-1.5 shrink-0">
+          {isMobile && onOpenProfile && (
+            <button
+              type="button"
+              onClick={onOpenProfile}
+              title={`${identityName || 'Profile'} — open settings`}
+              aria-label="Open profile and settings"
+              className="h-8 pl-1 pr-2 rounded-full border inline-flex items-center gap-1.5 cursor-pointer transition-colors hover:bg-[var(--hover)] min-w-0"
+              style={{
+                backgroundColor: 'var(--bg)',
+                borderColor: 'var(--border)',
+                color: 'var(--text)',
+              }}
+            >
+              <span
+                className="w-6 h-6 rounded-full inline-flex items-center justify-center text-[10px] font-semibold shrink-0"
+                style={{ backgroundColor: 'var(--accent-fill)', color: 'var(--accent-on-fill)' }}
+                aria-hidden="true"
+              >
+                {getInitials(identityName)}
+              </span>
+              <span className="text-[11px] font-medium truncate max-w-[84px]">
+                {identityName.split(' ')[0] || 'Profile'}
+              </span>
+            </button>
+          )}
           <button
             type="button"
             onClick={onJoinRoom}
@@ -82,8 +137,27 @@ export function RoomsSidebar({
         </div>
       </div>
 
+      {/* Mobile identity strip: shows the active identity id (desktop shows it in the rail) */}
+      {isMobile && identityId && (
+        <div className="px-3 pb-2 shrink-0">
+          <div
+            className="h-8 px-2.5 rounded-[7px] border flex items-center justify-between gap-2 text-[10px] font-mono"
+            style={{ backgroundColor: 'var(--bg)', borderColor: 'var(--border)', color: 'var(--muted)' }}
+          >
+            <span className="truncate">{identityId}</span>
+            <span className="shrink-0 inline-flex items-center gap-1">
+              <span
+                className="w-1.5 h-1.5 rounded-full"
+                style={{ backgroundColor: allPeersOffline ? 'var(--warning)' : 'var(--success)' }}
+              />
+              {allPeersOffline ? 'Offline' : 'LAN'}
+            </span>
+          </div>
+        </div>
+      )}
+
       {/* Search / Command trigger */}
-      <div className="px-3 pb-2.5 shrink-0">
+      <div className={isMobile ? 'px-3 pb-2 shrink-0' : 'px-3 pb-2.5 shrink-0'}>
         <button
           type="button"
           onClick={onOpenCommandPalette}
@@ -98,7 +172,7 @@ export function RoomsSidebar({
             <Search className="w-3.5 h-3.5 shrink-0" />
             <span className="truncate">Search rooms and actions</span>
           </span>
-          <span className="font-mono text-[10px] shrink-0 opacity-85">Ctrl K</span>
+          {!isMobile && <span className="font-mono text-[10px] shrink-0 opacity-85">Ctrl K</span>}
         </button>
       </div>
 
@@ -176,7 +250,11 @@ export function RoomsSidebar({
                 role="option"
                 aria-selected={selected}
                 onClick={() => onSelectRoom(room.roomId)}
-                className="w-full px-2.5 py-2.5 rounded-[8px] flex items-center gap-3 text-left cursor-pointer transition-colors border"
+                className={
+                  isMobile
+                    ? 'w-full px-3 py-3 rounded-[10px] flex items-center gap-3 text-left cursor-pointer transition-colors border'
+                    : 'w-full px-2.5 py-2.5 rounded-[8px] flex items-center gap-3 text-left cursor-pointer transition-colors border'
+                }
                 style={{
                   backgroundColor: selected ? 'var(--raised)' : 'transparent',
                   borderColor: selected ? 'var(--border)' : 'transparent',
@@ -252,7 +330,28 @@ export function RoomsSidebar({
         {rooms.length === 0 && (
           <li className="px-3 py-6 text-xs text-center space-y-2" style={{ color: 'var(--muted)' }}>
             <div>No rooms joined yet.</div>
-            <div>Use + above to create a room or join with an invite code.</div>
+            {isMobile ? (
+              <div className="pt-2 space-y-2">
+                <button
+                  type="button"
+                  onClick={onCreateRoom}
+                  className="w-full h-10 rounded-[8px] border-0 text-[13px] font-medium cursor-pointer"
+                  style={{ backgroundColor: 'var(--accent-fill)', color: 'var(--accent-on-fill)' }}
+                >
+                  Create a room
+                </button>
+                <button
+                  type="button"
+                  onClick={onJoinRoom}
+                  className="w-full h-10 rounded-[8px] border text-[13px] font-medium cursor-pointer"
+                  style={{ backgroundColor: 'var(--bg)', borderColor: 'var(--border)', color: 'var(--text)' }}
+                >
+                  Join with invite code
+                </button>
+              </div>
+            ) : (
+              <div>Use + above to create a room or join with an invite code.</div>
+            )}
           </li>
         )}
       </ul>
