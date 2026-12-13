@@ -576,23 +576,118 @@ export async function importEncryptedIdentityBackup(
   }
 
   const id = parsed as Partial<LocalIdentity>;
+  const integrity = await validateLocalIdentityIntegrity(id);
+  if (!integrity.ok) {
+    throw new Error(integrity.message);
+  }
+  return integrity.identity;
+}
+
+export type LocalIdentityIntegrityResult =
+  | { ok: true; identity: LocalIdentity }
+  | {
+      ok: false;
+      reason: 'invalid_structure' | 'key_mismatch' | 'author_id_mismatch' | 'sign_verify_failed';
+      message: string;
+    };
+
+/**
+ * Verifies full cryptographic consistency of a device-local identity:
+ * 1. Valid displayName, EC P-256 public key (no `d`), and matching EC P-256 private key (`x`, `y`, `d`).
+ * 2. Derived authorId matches `SHA-256(publicKeyJwk)[:32]`.
+ * 3. Live ECDSA P-256 sign/verify roundtrip confirms keypair correspondence.
+ */
+export async function validateLocalIdentityIntegrity(
+  candidate: unknown,
+): Promise<LocalIdentityIntegrityResult> {
+  if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate)) {
+    return {
+      ok: false,
+      reason: 'invalid_structure',
+      message: 'Identity record is missing or malformed.',
+    };
+  }
+  const id = candidate as Partial<LocalIdentity>;
   if (
     typeof id.authorId !== 'string' ||
+    id.authorId.trim().length === 0 ||
     typeof id.displayName !== 'string' ||
     id.displayName.trim().length === 0 ||
+    id.displayName.trim().length > 128 ||
     !id.publicKeyJwk ||
     !id.privateKeyJwk ||
+    id.publicKeyJwk.kty !== 'EC' ||
+    id.publicKeyJwk.crv !== 'P-256' ||
+    typeof id.publicKeyJwk.x !== 'string' ||
+    id.publicKeyJwk.x.length === 0 ||
+    typeof id.publicKeyJwk.y !== 'string' ||
+    id.publicKeyJwk.y.length === 0 ||
+    typeof id.publicKeyJwk.d === 'string' ||
+    id.privateKeyJwk.kty !== 'EC' ||
+    id.privateKeyJwk.crv !== 'P-256' ||
+    typeof id.privateKeyJwk.x !== 'string' ||
+    typeof id.privateKeyJwk.y !== 'string' ||
     typeof id.privateKeyJwk.d !== 'string' ||
     id.privateKeyJwk.d.length === 0
   ) {
-    throw new Error('Decrypted backup is missing required identity key material.');
+    return {
+      ok: false,
+      reason: 'invalid_structure',
+      message: 'Identity record is missing required EC P-256 key material or display name.',
+    };
   }
 
-  const derived = await deriveAuthorId(id.publicKeyJwk);
-  if (derived !== id.authorId) {
-    throw new Error('Decrypted backup authorId does not match its public key.');
+  if (
+    id.privateKeyJwk.x !== id.publicKeyJwk.x ||
+    id.privateKeyJwk.y !== id.publicKeyJwk.y
+  ) {
+    return {
+      ok: false,
+      reason: 'key_mismatch',
+      message: 'Identity private key coordinates do not match its public key.',
+    };
   }
-  return id as LocalIdentity;
+
+  let derived: AuthorId;
+  try {
+    derived = await deriveAuthorId(id.publicKeyJwk);
+  } catch {
+    return {
+      ok: false,
+      reason: 'invalid_structure',
+      message: 'Identity public key could not be hashed to an Author ID.',
+    };
+  }
+  if (derived !== id.authorId) {
+    return {
+      ok: false,
+      reason: 'author_id_mismatch',
+      message: 'Identity authorId does not match its EC P-256 public key.',
+    };
+  }
+
+  try {
+    const probeBytes = new Uint8Array(16);
+    crypto.getRandomValues(probeBytes);
+    const probe = `devchat:identity-check:v1:${bytesToHex(probeBytes)}`;
+    const sig = await signPayload(id.privateKeyJwk, probe);
+    const verified = await verifyPayload(id.publicKeyJwk, probe, sig);
+    if (!verified) {
+      return {
+        ok: false,
+        reason: 'sign_verify_failed',
+        message: 'Identity private key could not produce a valid signature for its public key.',
+      };
+    }
+  } catch {
+    return {
+      ok: false,
+      reason: 'sign_verify_failed',
+      message: 'Identity keypair failed cryptographic verification.',
+    };
+  }
+
+  return { ok: true, identity: id as LocalIdentity };
 }
 
 export async function sha256Hex(buffer: ArrayBuffer): Promise<string> {

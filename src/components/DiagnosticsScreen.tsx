@@ -85,7 +85,7 @@ interface DiagnosticsScreenProps {
     customCaPem?: string,
   ) => Promise<{ ok: boolean; error?: string }>;
   onBack: () => void;
-  onRestoreIdentity: (identity: LocalIdentity) => void;
+  onRestoreIdentity: (identity: LocalIdentity) => Promise<void> | void;
   onCycleDiscoveryStage: () => void;
   onToggleAllPeersOffline: () => void;
   onUpdateSimNet: (patch: Partial<SimNetSettings>) => void;
@@ -273,16 +273,22 @@ export function DiagnosticsScreen({
       const text = await file.text();
       const parsed = JSON.parse(text) as EncryptedIdentityBackup;
       const restored = await importEncryptedIdentityBackup(parsed, importPassphrase);
-      onRestoreIdentity(restored);
+      const switched = restored.authorId !== identity.authorId;
+      await onRestoreIdentity(restored);
       setImportPassphrase('');
       setLastNotice({
         kind: 'ok',
-        text: `Restored identity "${restored.displayName}" (${restored.authorId.slice(0, 12)}).`,
+        text: switched
+          ? `Restored identity "${restored.displayName}" (${restored.authorId.slice(0, 12)}). Previous account rooms and sessions were cleared for isolation.`
+          : `Restored identity "${restored.displayName}" (${restored.authorId.slice(0, 12)}).`,
       });
-    } catch {
+    } catch (err) {
       setLastNotice({
         kind: 'err',
-        text: 'Could not decrypt backup. Existing identity was left unchanged.',
+        text:
+          err instanceof Error && err.message
+            ? `${err.message} Existing identity was left unchanged.`
+            : 'Could not decrypt backup. Existing identity was left unchanged.',
       });
     } finally {
       e.target.value = '';

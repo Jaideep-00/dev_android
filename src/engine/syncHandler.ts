@@ -313,10 +313,11 @@ export async function verifyRosterSyncPacket(params: {
   };
 }
 
-/** Merges verified roster sync state without downgrading presence/roles or resurrecting removed peers. */
+/** Merges verified roster sync state without downgrading presence/roles, altering local self, or resurrecting removed peers. */
 export function applyVerifiedRosterSyncToRoom(
   room: RoomData,
   verified: VerifiedRosterSyncResult,
+  localAuthorId?: AuthorId,
 ): { room: RoomData; addedMemberIds: AuthorId[]; changed: boolean } {
   const nextMembers = { ...room.members };
   const nextLogs = { ...room.logs };
@@ -326,7 +327,7 @@ export function applyVerifiedRosterSyncToRoom(
 
   for (const [id, candidate] of Object.entries(verified.members)) {
     const existing = nextMembers[id];
-    if (existing?.status === 'removed' || id === room.ownerId) {
+    if (existing?.status === 'removed' || id === room.ownerId || (localAuthorId && id === localAuthorId)) {
       continue;
     }
     if (!existing) {

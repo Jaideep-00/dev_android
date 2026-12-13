@@ -43,7 +43,7 @@ interface SettingsScreenProps {
   onChangeTheme: (theme: 'dark' | 'light') => void;
   onChangeNotificationPrefs: (next: NotificationPreferences) => void;
   onChangeSecretScanPrefs: (next: SecretScanPreferences) => void;
-  onRestoreIdentity: (identity: LocalIdentity) => void;
+  onRestoreIdentity: (identity: LocalIdentity) => Promise<void> | void;
   onOpenFirstRun: () => void;
   onOpenShortcuts?: () => void;
   onResetWorkspace: () => void;
@@ -174,17 +174,23 @@ export function SettingsScreen({
       const text = await file.text();
       const parsed = JSON.parse(text) as EncryptedIdentityBackup;
       const restored = await importEncryptedIdentityBackup(parsed, importPassphrase);
-      onRestoreIdentity(restored);
+      const switched = restored.authorId !== identity.authorId;
+      await onRestoreIdentity(restored);
       setNameInput(restored.displayName);
       setImportPassphrase('');
       setStatusMsg({
         kind: 'ok',
-        text: `Restored identity "${restored.displayName}" (${restored.authorId.slice(0, 12)}).`,
+        text: switched
+          ? `Restored identity "${restored.displayName}" (${restored.authorId.slice(0, 12)}). Previous account rooms and sessions were cleared for isolation.`
+          : `Restored identity "${restored.displayName}" (${restored.authorId.slice(0, 12)}).`,
       });
-    } catch {
+    } catch (err) {
       setStatusMsg({
         kind: 'err',
-        text: 'Could not decrypt backup. Verify the passphrase and file format.',
+        text:
+          err instanceof Error && err.message
+            ? `${err.message} Existing identity was left unchanged.`
+            : 'Could not decrypt backup. Verify the passphrase and file format.',
       });
     } finally {
       e.target.value = '';

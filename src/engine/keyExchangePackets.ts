@@ -1269,7 +1269,20 @@ export async function verifyAndUnwrapJoinAccept(params: {
         createdAtMs: now,
       },
     },
-    members: { ...packet.roomMeta.members },
+    members: {
+      ...packet.roomMeta.members,
+      [identity.authorId]: {
+        ...self,
+        displayName: identity.displayName,
+        role:
+          packet.roomMeta.ownerId === identity.authorId
+            ? 'owner'
+            : self.role === 'owner'
+              ? 'member'
+              : self.role,
+        publicKeyJwk: identity.publicKeyJwk,
+      },
+    },
     ...(packet.roomMeta.adminDelegations
       ? { adminDelegations: { ...packet.roomMeta.adminDelegations } }
       : {}),

@@ -177,8 +177,45 @@ fn validate_workspace_payload(workspace_json: &str) -> Result<(), String> {
     }
     let parsed: serde_json::Value = serde_json::from_str(trimmed)
         .map_err(|_| "Workspace payload is not valid JSON.".to_string())?;
-    if !parsed.is_object() {
+    let Some(obj) = parsed.as_object() else {
         return Err("Workspace payload must deserialize to a JSON object.".to_string());
+    };
+    if let Some(identity_val) = obj.get("identity") {
+        let Some(identity_obj) = identity_val.as_object() else {
+            return Err("Workspace identity must be a JSON object.".to_string());
+        };
+        let author_id = identity_obj
+            .get("authorId")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("");
+        let display_name = identity_obj
+            .get("displayName")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("");
+        if author_id.is_empty() || author_id.len() > MAX_IDENTIFIER_BYTES {
+            return Err("Workspace identity authorId is missing or out of bounds.".to_string());
+        }
+        if display_name.is_empty() || display_name.len() > MAX_AUTHOR_NAME_BYTES {
+            return Err("Workspace identity displayName is missing or out of bounds.".to_string());
+        }
+        let pub_jwk = identity_obj
+            .get("publicKeyJwk")
+            .and_then(|v| v.as_object())
+            .ok_or_else(|| "Workspace identity publicKeyJwk is missing.".to_string())?;
+        let priv_jwk = identity_obj
+            .get("privateKeyJwk")
+            .and_then(|v| v.as_object())
+            .ok_or_else(|| "Workspace identity privateKeyJwk is missing.".to_string())?;
+        let pub_x = pub_jwk.get("x").and_then(|v| v.as_str()).unwrap_or("");
+        let pub_y = pub_jwk.get("y").and_then(|v| v.as_str()).unwrap_or("");
+        let priv_x = priv_jwk.get("x").and_then(|v| v.as_str()).unwrap_or("");
+        let priv_y = priv_jwk.get("y").and_then(|v| v.as_str()).unwrap_or("");
+        let priv_d = priv_jwk.get("d").and_then(|v| v.as_str()).unwrap_or("");
+        if pub_x.is_empty() || pub_y.is_empty() || priv_d.is_empty() || pub_x != priv_x || pub_y != priv_y {
+            return Err("Workspace identity keypair is malformed or mismatched.".to_string());
+        }
     }
     Ok(())
 }
@@ -621,26 +658,9 @@ async fn retry_vault_unlock(
 
 #[tauri::command]
 async fn clear_workspace(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<(), String> {
-    let store_ok = state
-        .store
-        .lock()
-        .map_err(|_| "Local store lock error.".to_string())?
-        .is_ok();
-    let key_ok = state
-        .p2p_secret_key
-        .lock()
-        .map_err(|_| "P2P key lock error.".to_string())?
-        .is_some();
-
-    if store_ok && key_ok {
-        let guard = state
-            .store
-            .lock()
-            .map_err(|_| "Local store lock error.".to_string())?;
-        if let Ok(store) = guard.as_ref() {
-            return store.clear_workspace().map_err(|e| e.to_string());
-        }
-    }
+    // Always perform full database, Android Keystore DEK, and P2P transport key
+    // teardown + regeneration on reset/account replacement so a new or restored
+    // local identity never inherits the previous account's SQLite state or P2P EndpointId.
 
     let path = {
         let existing = state
@@ -1510,6 +1530,14 @@ mod tests {
             "x".repeat(MAX_WORKSPACE_JSON_BYTES + 1)
         );
         assert!(validate_workspace_payload(&oversized).is_err());
+        assert!(validate_workspace_payload(
+            r#"{"identity":{"authorId":"a","displayName":"Alice","publicKeyJwk":{"kty":"EC","crv":"P-256","x":"x1","y":"y1"},"privateKeyJwk":{"kty":"EC","crv":"P-256","x":"x1","y":"y1","d":"d1"}}}"#
+        )
+        .is_ok());
+        assert!(validate_workspace_payload(
+            r#"{"identity":{"authorId":"a","displayName":"Alice","publicKeyJwk":{"x":"x1","y":"y1"},"privateKeyJwk":{"x":"x2","y":"y1","d":"d1"}}}"#
+        )
+        .is_err());
     }
 
     #[test]

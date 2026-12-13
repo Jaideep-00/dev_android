@@ -1,3 +1,4 @@
+import { validateLocalIdentityIntegrity } from './crypto';
 import type { NativeLoadResult, NativeSaveResult } from './tauriBridge';
 
 const IDB_DB_NAME = 'devchat-keystore-v1';
@@ -27,6 +28,7 @@ export type WorkspaceLoadReason =
   | 'missing_browser_key'
   | 'indexeddb_unavailable'
   | 'corrupted_workspace'
+  | 'identity_mismatch'
   | 'migration_failed'
   | 'native_storage_error';
 
@@ -233,6 +235,47 @@ export interface WorkspacePersistenceAdapters {
   loadNative: () => Promise<NativeLoadResult>;
   saveNative: (json: string) => Promise<NativeSaveResult>;
   keyProvider?: DeviceWrapKeyProvider;
+  verifyIdentity?: boolean;
+}
+
+const IDENTITY_RECOVERY_MESSAGE =
+  'Your saved DevChat identity could not be verified. Your existing data has not been replaced. Restore your original identity or create a new account.';
+
+async function validateWorkspaceIdentityIfRequested(
+  rawJson: string,
+  verifyIdentity?: boolean,
+): Promise<WorkspaceLoadResult | null> {
+  if (!verifyIdentity) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawJson);
+  } catch {
+    return {
+      status: 'recovery_required',
+      reason: 'corrupted_workspace',
+      message: 'Stored workspace data is not valid JSON. Your stored data has been preserved.',
+      dataPreserved: true,
+    };
+  }
+  if (!isLegacyWorkspaceObject(parsed)) {
+    return {
+      status: 'recovery_required',
+      reason: 'corrupted_workspace',
+      message: 'Stored workspace data is missing required identity or room fields. Your existing data has been preserved.',
+      dataPreserved: true,
+    };
+  }
+  const identity = (parsed as { identity: unknown }).identity;
+  const check = await validateLocalIdentityIntegrity(identity);
+  if (!check.ok) {
+    return {
+      status: 'recovery_required',
+      reason: 'identity_mismatch',
+      message: IDENTITY_RECOVERY_MESSAGE,
+      dataPreserved: true,
+    };
+  }
+  return null;
 }
 
 async function unsealBrowserEnvelopeResult(
@@ -317,6 +360,11 @@ export async function loadProtectedWorkspace(
           dataPreserved: true,
         };
       }
+      const identityErr = await validateWorkspaceIdentityIfRequested(
+        nativeRes.data,
+        adapters.verifyIdentity,
+      );
+      if (identityErr) return identityErr;
       if (browserRaw !== null) {
         // Safe to scrub redundant localStorage duplicate because DPAPI SQLite already holds valid data.
         adapters.storage.removeItem(adapters.storageKey);
@@ -352,6 +400,12 @@ export async function loadProtectedWorkspace(
           dataPreserved: true,
         };
       }
+
+      const identityErr = await validateWorkspaceIdentityIfRequested(
+        unsealed,
+        adapters.verifyIdentity,
+      );
+      if (identityErr) return identityErr;
 
       const saveRes = await adapters.saveNative(unsealed);
       if (!saveRes.ok) {
@@ -401,10 +455,18 @@ export async function loadProtectedWorkspace(
   }
 
   if (isSealedWorkspaceEnvelope(parsed)) {
-    return unsealBrowserEnvelopeResult(parsed, keyProvider);
+    const res = await unsealBrowserEnvelopeResult(parsed, keyProvider);
+    if (res.status !== 'ok') return res;
+    const identityErr = await validateWorkspaceIdentityIfRequested(
+      res.workspaceJson,
+      adapters.verifyIdentity,
+    );
+    return identityErr ?? res;
   }
 
   if (isLegacyWorkspaceObject(parsed)) {
+    const identityErr = await validateWorkspaceIdentityIfRequested(raw, adapters.verifyIdentity);
+    if (identityErr) return identityErr;
     // Task 2: Must migrate and verify encrypted persistence before running.
     // Never fall back to operating with unencrypted legacy plaintext data.
     try {

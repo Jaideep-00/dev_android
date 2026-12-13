@@ -51,12 +51,19 @@ import {
   formatPublicKeyFingerprint,
   generateIdentityKeypair,
   generateRoomKeyBase64,
+  importEncryptedIdentityBackup,
   parsePublicKeyFingerprint,
   randomRoomId,
   sha256Hex,
   signPeerRelayEnvelope,
+  validateLocalIdentityIntegrity,
   verifyPeerRelayEnvelope,
+  type EncryptedIdentityBackup,
 } from './engine/crypto';
+import {
+  isolateWorkspaceForRestoredIdentity,
+  sanitizeSelfMemberInRoom,
+} from './engine/identityIsolation';
 import { deriveBlindedJoinCodeTag, generateJoinCode } from './engine/joinCode';
 import { isValidEcP256PublicJwk, sameEcPublicKey } from './engine/keyExchange';
 import { signMessage, verifyMessage } from './engine/messageAuth';
@@ -365,6 +372,9 @@ export default function App() {
   } | null>(null);
   const [persistenceError, setPersistenceError] = useState<string | null>(null);
   const [confirmResetChecked, setConfirmResetChecked] = useState(false);
+  const [recoveryPassphrase, setRecoveryPassphrase] = useState('');
+  const [recoveryError, setRecoveryError] = useState<string | null>(null);
+  const recoveryFileInputRef = useRef<HTMLInputElement>(null);
   const [theme, setTheme] = useState<'dark' | 'light'>('dark');
   const [notificationPrefs, setNotificationPrefs] = useState<NotificationPreferences>(
     DEFAULT_NOTIFICATION_PREFS,
@@ -858,22 +868,37 @@ export default function App() {
         storage: localStorage,
         loadNative: loadNativeWorkspaceResult,
         saveNative: saveNativeWorkspaceResult,
+        verifyIdentity: true,
       });
       if (isCancelled?.()) return;
 
       if (result.status === 'ok') {
         const parsed = JSON.parse(result.workspaceJson) as PersistedWorkspace;
         if (parsed.identity && parsed.rooms) {
+          const identityCheck = await validateLocalIdentityIntegrity(parsed.identity);
+          if (isCancelled?.()) return;
+          if (!identityCheck.ok) {
+            setStorageRecovery({
+              reason: 'identity_mismatch',
+              message:
+                'Your saved DevChat identity could not be verified. Your existing data has not been replaced. Restore your original identity or create a new account.',
+              dataPreserved: true,
+            });
+            setIdentity(null);
+            setReady(true);
+            return;
+          }
+          const verifiedIdentity = identityCheck.identity;
           const reconciled = reconcileWorkspaceOnRestart(
             parsed,
-            parsed.identity.authorId,
+            verifiedIdentity.authorId,
             Date.now(),
           );
           const reconciledRooms: Record<RoomId, RoomData> = {};
           for (const [rId, room] of Object.entries(reconciled.workspace.rooms)) {
-            reconciledRooms[rId] = reconcileRoomCollaborationOnRestart(
-              room,
-              parsed.identity.authorId,
+            reconciledRooms[rId] = sanitizeSelfMemberInRoom(
+              reconcileRoomCollaborationOnRestart(room, verifiedIdentity.authorId),
+              verifiedIdentity,
             );
           }
 
@@ -3801,7 +3826,7 @@ export default function App() {
             setRooms((prev) => {
               const target = prev[pkt.roomId];
               if (!target) return prev;
-              const applied = applyVerifiedRosterSyncToRoom(target, verified);
+              const applied = applyVerifiedRosterSyncToRoom(target, verified, me.authorId);
               if (!applied.changed) return prev;
               newlyAddedIds = applied.addedMemberIds;
               return { ...prev, [pkt.roomId]: applied.room };
@@ -6735,11 +6760,60 @@ export default function App() {
     });
   }
 
+  async function clearPerAccountRuntimeState() {
+    await persistQueueRef.current;
+    localStorage.removeItem(STORAGE_KEY);
+    localStorage.removeItem('devchat-pinned-messages-v1');
+    localStorage.removeItem('devchat-pinned-tasks-v1');
+    localStorage.removeItem('devchat-pinned-rooms-v1');
+    localStorage.removeItem('devchat:consumed_qr_invites');
+    setPinnedRoomIds([]);
+    setConsumedInviteTokens(new Set());
+    consumedInviteTokensRef.current = new Set();
+    heldGapMessagesRef.current = {};
+    pendingCollabWireRef.current = {};
+    nextCollabSeqRef.current = {};
+    collabPublishQueueRef.current.clear();
+    retryingMessagesRef.current.clear();
+    removingRoomsRef.current.clear();
+    rotationRetryCountRef.current.clear();
+    pendingJoinResolversRef.current.clear();
+    for (const meta of pendingJoinMetaRef.current.values()) {
+      meta.cancelTimeout?.();
+    }
+    pendingJoinMetaRef.current.clear();
+    pendingJoinChallengesRef.current.clear();
+    approvedJoinRequestIdsRef.current.clear();
+    setPendingJoinApprovals([]);
+    setPendingHostVerification(null);
+    peerP2pEndpointsRef.current = {};
+    peerBulkTcpAddrsRef.current = {};
+    pendingJoinEndpointHintsRef.current = {};
+    peerEndpointDirectoryRef.current = new PeerEndpointDirectory();
+    pendingControlQueueRef.current = new PendingControlQueue();
+    relayedFramesRef.current.clear();
+    proactiveDialAtByAuthorRef.current.clear();
+    peerHintRefreshAtRef.current = {};
+    relayForwarderRef.current = new PeerRelayForwarder();
+    syncCoordinatorRef.current = new PeerSyncCoordinator();
+    fileTransferManagerRef.current = new FileTransferManager();
+    failedJoinAttemptsRef.current = 0;
+    failedJoinCooldownUntilRef.current = 0;
+    joinRateLimiterRef.current = new JoinAttemptRateLimiter();
+    authenticatedReplayCacheRef.current = new AuthenticatedReplayCache();
+  }
+
   async function handleFirstRunComplete(newName: string) {
     if (storageRecovery) {
       throw new Error(
         'Cannot create a new workspace while existing local storage is awaiting recovery or reset.',
       );
+    }
+    if (stateRef.current.identity) {
+      await clearPerAccountRuntimeState();
+      if (isTauriRuntime()) {
+        await clearNativeWorkspace();
+      }
     }
     const fresh = await createInitialWorkspace(newName, lanReachability.primaryAddr ?? '');
     const initialPayload: PersistedWorkspace = {
@@ -6770,19 +6844,134 @@ export default function App() {
     setMobileRoomListOpen(true);
   }
 
+  async function handleRestoreIdentity(restored: LocalIdentity) {
+    const isolated = await isolateWorkspaceForRestoredIdentity({
+      previousIdentity: stateRef.current.identity,
+      previousRooms: stateRef.current.rooms,
+      previousActiveRoomId: stateRef.current.activeRoomId,
+      restoredIdentity: restored,
+    });
+    if (isolated.switchedAccount) {
+      await clearPerAccountRuntimeState();
+      if (isTauriRuntime()) {
+        await clearNativeWorkspace();
+      }
+      const nextPayload: PersistedWorkspace = {
+        theme,
+        identity: isolated.identity,
+        rooms: isolated.rooms,
+        activeRoomId: isolated.activeRoomId,
+        diagnostics: INITIAL_DIAGNOSTICS,
+        notificationPrefs,
+        secretScanPrefs,
+        relayConfig: relayConfigState,
+      };
+      const saveRes = await saveProtectedWorkspace(JSON.stringify(nextPayload), {
+        isTauri: isTauriRuntime(),
+        storageKey: STORAGE_KEY,
+        storage: localStorage,
+        loadNative: loadNativeWorkspaceResult,
+        saveNative: saveNativeWorkspaceResult,
+      });
+      if (!saveRes.ok) {
+        throw new Error(saveRes.error ?? 'Failed to save restored identity securely.');
+      }
+      setDiagnostics(INITIAL_DIAGNOSTICS);
+      setAllPeersOffline(false);
+    }
+    setStorageRecovery(null);
+    setConfirmResetChecked(false);
+    setRecoveryError(null);
+    setRecoveryPassphrase('');
+    setRooms(isolated.rooms);
+    setActiveRoomId(isolated.activeRoomId);
+    setIdentity(isolated.identity);
+    setScreen('room');
+    setReady(true);
+  }
+
+  async function handleRecoveryBackupImport(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    if (!recoveryPassphrase) {
+      setRecoveryError('Enter the backup passphrase before selecting your backup file.');
+      e.target.value = '';
+      return;
+    }
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text) as EncryptedIdentityBackup;
+      const restored = await importEncryptedIdentityBackup(parsed, recoveryPassphrase);
+      let recoveredRooms: Record<RoomId, RoomData> = {};
+      let recoveredActiveRoomId: RoomId | null = null;
+      if (storageRecovery?.reason === 'identity_mismatch') {
+        const nativeRes = isTauriRuntime() ? await loadNativeWorkspaceResult() : { ok: true as const, data: null };
+        const candidateJson = nativeRes.ok ? nativeRes.data : null;
+        if (candidateJson) {
+          try {
+            const rawWs = JSON.parse(candidateJson) as Partial<PersistedWorkspace>;
+            if (rawWs.identity?.authorId === restored.authorId && rawWs.rooms) {
+              recoveredRooms = rawWs.rooms;
+              recoveredActiveRoomId = rawWs.activeRoomId ?? null;
+            }
+          } catch {
+            // Preserve clean room isolation if stored JSON is unreadable
+          }
+        }
+      }
+      if (Object.keys(recoveredRooms).length > 0) {
+        const nextPayload: PersistedWorkspace = {
+          theme,
+          identity: restored,
+          rooms: recoveredRooms,
+          activeRoomId: recoveredActiveRoomId,
+          diagnostics,
+          notificationPrefs,
+          secretScanPrefs,
+          relayConfig: relayConfigState,
+        };
+        const saveRes = await saveProtectedWorkspace(JSON.stringify(nextPayload), {
+          isTauri: isTauriRuntime(),
+          storageKey: STORAGE_KEY,
+          storage: localStorage,
+          loadNative: loadNativeWorkspaceResult,
+          saveNative: saveNativeWorkspaceResult,
+        });
+        if (!saveRes.ok) {
+          throw new Error(saveRes.error ?? 'Failed to persist recovered identity.');
+        }
+        setStorageRecovery(null);
+        setRecoveryError(null);
+        setRecoveryPassphrase('');
+        setRooms(recoveredRooms);
+        setActiveRoomId(recoveredActiveRoomId);
+        setIdentity(restored);
+        setScreen('room');
+        setReady(true);
+      } else {
+        await handleRestoreIdentity(restored);
+      }
+    } catch (err) {
+      setRecoveryError(
+        err instanceof Error
+          ? `${err.message} Your existing local data has not been replaced.`
+          : 'Could not decrypt identity backup. Your existing local data has not been replaced.',
+      );
+    } finally {
+      e.target.value = '';
+    }
+  }
+
   async function handleDestructiveRecoveryReset() {
     if (!confirmResetChecked) return;
-    await persistQueueRef.current;
-    localStorage.removeItem(STORAGE_KEY);
-    localStorage.removeItem('devchat-pinned-messages-v1');
-    localStorage.removeItem('devchat-pinned-tasks-v1');
-    pendingCollabWireRef.current = {};
-    nextCollabSeqRef.current = {};
+    await clearPerAccountRuntimeState();
     if (isTauriRuntime()) {
       await clearNativeWorkspace();
     }
     setStorageRecovery(null);
     setConfirmResetChecked(false);
+    setRecoveryError(null);
+    setRecoveryPassphrase('');
     setIdentity(null);
     setRooms({});
     setActiveRoomId(null);
@@ -6792,28 +6981,19 @@ export default function App() {
   }
 
   async function handleResetWorkspace() {
-    await persistQueueRef.current;
-    localStorage.removeItem(STORAGE_KEY);
-    localStorage.removeItem('devchat-pinned-messages-v1');
-    localStorage.removeItem('devchat-pinned-tasks-v1');
+    await clearPerAccountRuntimeState();
     if (isTauriRuntime()) {
       await clearNativeWorkspace();
     }
-    heldGapMessagesRef.current = {};
-    pendingCollabWireRef.current = {};
-    nextCollabSeqRef.current = {};
-    failedJoinAttemptsRef.current = 0;
-    failedJoinCooldownUntilRef.current = 0;
-    joinRateLimiterRef.current = new JoinAttemptRateLimiter();
-    authenticatedReplayCacheRef.current = new AuthenticatedReplayCache();
-    const seeded = await createInitialWorkspace('Jaideep', lanReachability.primaryAddr ?? '');
-    setIdentity(seeded.identity);
-    setRooms(seeded.rooms);
-    setActiveRoomId(seeded.activeRoomId);
+    setStorageRecovery(null);
+    setConfirmResetChecked(false);
+    setIdentity(null);
+    setRooms({});
+    setActiveRoomId(null);
     setDiagnostics(INITIAL_DIAGNOSTICS);
     setAllPeersOffline(false);
-    setScreen('room');
-    setMobileRoomListOpen(true);
+    setScreen('first-run');
+    setReady(true);
   }
 
   if (ready && storageRecovery) {
@@ -6845,6 +7025,52 @@ export default function App() {
             >
               Retry recovery
             </button>
+          </div>
+
+          <div
+            className="p-4 rounded-[4px] border space-y-3"
+            style={{ backgroundColor: 'var(--bg)', borderColor: 'var(--border)' }}
+          >
+            <h2 className="text-sm font-semibold m-0" style={{ color: 'var(--text)' }}>
+              Restore identity from backup (.devchat-key.json)
+            </h2>
+            <p className="text-xs m-0" style={{ color: 'var(--muted)' }}>
+              Enter the passphrase for your exported encrypted backup file to verify and restore your identity cleanly.
+            </p>
+            <div className="flex flex-wrap items-center gap-2">
+              <input
+                type="password"
+                value={recoveryPassphrase}
+                onChange={(e) => setRecoveryPassphrase(e.target.value)}
+                placeholder="Backup passphrase"
+                className="flex-1 min-w-[180px] h-9 px-3 rounded-[4px] border text-xs"
+                style={{
+                  backgroundColor: 'var(--surface)',
+                  borderColor: 'var(--border)',
+                  color: 'var(--text)',
+                }}
+              />
+              <input
+                ref={recoveryFileInputRef}
+                type="file"
+                accept=".json"
+                onChange={(e) => void handleRecoveryBackupImport(e)}
+                className="hidden"
+              />
+              <button
+                type="button"
+                onClick={() => recoveryFileInputRef.current?.click()}
+                className="px-3.5 h-9 text-xs font-semibold rounded-[4px] border cursor-pointer"
+                style={{ borderColor: 'var(--accent-fill)', color: 'var(--accent-text)' }}
+              >
+                Restore backup file
+              </button>
+            </div>
+            {recoveryError && (
+              <p role="alert" className="text-xs m-0" style={{ color: 'var(--danger)' }}>
+                {recoveryError}
+              </p>
+            )}
           </div>
 
           <div
@@ -7257,7 +7483,7 @@ export default function App() {
         {screen === 'first-run' && (
           <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain px-0 md:px-4">
             <FirstRunScreen
-              initialName={identity?.displayName ?? ''}
+              initialName=""
               onComplete={handleFirstRunComplete}
               onCancel={() => setScreen('room')}
             />
@@ -7436,7 +7662,7 @@ export default function App() {
                 return { ok: true };
               }}
               onBack={() => setScreen('room')}
-              onRestoreIdentity={(restored) => setIdentity(restored)}
+              onRestoreIdentity={(restored) => handleRestoreIdentity(restored)}
               onCycleDiscoveryStage={() =>
                 setDiscoveryStage((curr) =>
                   curr === 'manual' ? 'mdns' : nextDiscoveryStage(curr, 10, 0),
@@ -7463,7 +7689,7 @@ export default function App() {
               onChangeTheme={setTheme}
               onChangeNotificationPrefs={setNotificationPrefs}
               onChangeSecretScanPrefs={setSecretScanPrefs}
-              onRestoreIdentity={(restored) => setIdentity(restored)}
+              onRestoreIdentity={(restored) => handleRestoreIdentity(restored)}
               onOpenFirstRun={() => setScreen('first-run')}
               onOpenShortcuts={() => setShortcutsOpen(true)}
               onResetWorkspace={() => void handleResetWorkspace()}

@@ -54,7 +54,7 @@ export function FirstRunScreen({ initialName = '', onComplete, onCancel }: First
           <div className="space-y-1">
             <h1 className="text-[18px] font-semibold m-0">Welcome to DevChat</h1>
             <p className="text-xs m-0 leading-relaxed" style={{ color: 'var(--muted)' }}>
-              Your identity is an ECDSA P-256 cryptographic keypair stored locally on this PC. There is no central server, no account signup, and no cloud sync.
+              Your identity is an ECDSA P-256 cryptographic keypair stored locally on this device. There is no central server, no account signup, and no cloud sync.
             </p>
           </div>
         </div>
