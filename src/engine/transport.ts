@@ -15,7 +15,8 @@ export type PeerConnectionState =
   | 'peer_relay'
   | 'external_relay'
   | 'reconnecting'
-  | 'offline';
+  | 'offline'
+  | 'unreachable';
 
 export type TrafficLane = 'control' | 'bulk';
 
@@ -161,5 +162,7 @@ export function formatConnectionStateLabel(snapshot?: PeerTransportSnapshot | nu
       return 'Reconnecting';
     case 'offline':
       return snapshot.lastError ? `Offline (${snapshot.lastError})` : 'Offline';
+    case 'unreachable':
+      return snapshot.lastError ? `Unreachable (${snapshot.lastError})` : 'Unreachable';
   }
 }

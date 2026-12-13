@@ -20,10 +20,10 @@ impl TransportPathKind {
     pub const fn priority_rank(self) -> u8 {
         match self {
             Self::LanDirect => 0,
-            Self::DirectIpv6 => 1,
-            Self::DirectIpv4 => 2,
-            Self::PeerRelay => 3,
-            Self::ExternalRelay => 4,
+            Self::DirectIpv4 => 1,
+            Self::DirectIpv6 => 2,
+            Self::ExternalRelay => 3,
+            Self::PeerRelay => 4,
         }
     }
 
@@ -47,6 +47,7 @@ pub enum PeerConnectionState {
     ExternalRelay,
     Reconnecting,
     Offline,
+    Unreachable,
 }
 
 impl PeerConnectionState {
@@ -399,7 +400,9 @@ impl ConnectionRegistry {
             _ => state,
         };
         let reconnect_attempts = match next_state {
-            PeerConnectionState::Reconnecting => prev_attempts.saturating_add(1),
+            PeerConnectionState::Reconnecting | PeerConnectionState::Unreachable => {
+                prev_attempts.saturating_add(1)
+            }
             PeerConnectionState::DirectConnection
             | PeerConnectionState::PeerRelay
             | PeerConnectionState::ExternalRelay => 0,

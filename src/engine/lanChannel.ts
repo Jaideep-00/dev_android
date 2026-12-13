@@ -7,6 +7,7 @@ import {
   MAX_MEMBERS_PER_ROOM,
   MAX_TEXT_MESSAGE_BYTES,
   MAX_UDP_PACKET_BYTES,
+  type AdminDelegation,
   type AuthorId,
   type CollaborationSyncEvent,
   type Epoch,
@@ -24,6 +25,7 @@ import {
   isValidSpake2HostNonce,
   isValidSpake2ShareHex,
 } from './spake2';
+import type { MemberJoinedPacket } from './keyExchangePackets';
 import type { TrafficLane, TransportPathKind } from './transport';
 import {
   broadcastNativeLanPacket,
@@ -68,6 +70,8 @@ export interface RoomJoinMetadata {
   currentEpoch: Epoch;
   createdAtMs: number;
   members: Record<AuthorId, Member>;
+  adminDelegations?: Record<AuthorId, AdminDelegation>;
+  revokedDelegationVersions?: Record<AuthorId, number>;
 }
 
 /**
@@ -335,8 +339,12 @@ export type LanWirePacket =
       /** Host SPAKE2 share (compressed P-256 point, hex). */
       pakeShareBHex: string;
       timestampMs: number;
-      /** Signature over the canonical challenge payload by the room owner. */
+      /** Signature over the canonical challenge payload by the room owner or delegated Admin. */
       signatureHex: string;
+      /** When an Admin answers a join_challenge, attach the Host-signed delegation proof. */
+      ownerId?: AuthorId;
+      ownerPublicKeyJwk?: JsonWebKey;
+      adminDelegation?: AdminDelegation;
     }
   | {
       type: 'join_auth';
@@ -551,6 +559,61 @@ export type LanWirePacket =
       submissionMsgId?: string;
       status?: 'submitted' | 'reviewed';
       epoch: Epoch;
+      signatureHex: string;
+    }
+  | {
+      type: 'admin_delegation';
+      senderId: AuthorId;
+      roomId: RoomId;
+      /** Admin's author ID. */
+      adminId: AuthorId;
+      /** Permissions granted by the Owner (empty array when revoking). */
+      permissions: string[];
+      /** Grant or revoke lifecycle action (defaults to 'grant'). */
+      action?: 'grant' | 'revoke';
+      /** Monotonically increasing delegation version for anti-rollback. */
+      version?: number;
+      /** Unix ms when delegation was issued. */
+      issuedAtMs: number;
+      /** Unix ms when delegation expires (0 = no expiry). */
+      expiresAtMs: number;
+      /** Owner's signature over the canonical delegation payload. */
+      signatureHex: string;
+      epoch: Epoch;
+    }
+  | {
+      type: 'admin_action';
+      senderId: AuthorId;
+      roomId: RoomId;
+      /** The action being performed. */
+      action: 'approve_join' | 'reject_join' | 'promote_member' | 'demote_admin' | 'remove_member' | 'rotate_keys';
+      /** Target member for the action. */
+      targetMemberId: AuthorId;
+      /** Optional join request ID for approve/reject actions. */
+      joinRequestId?: string;
+      /** For promote_member: the role to promote to (only 'admin'). */
+      targetRole?: 'admin';
+      /** Epoch of the room when action was taken. */
+      epoch: Epoch;
+      /** Signature over the canonical action payload by the admin. */
+      signatureHex: string;
+    }
+  | {
+      type: 'roster_sync';
+      senderId: AuthorId;
+      roomId: RoomId;
+      /** Current room members with their public keys and roles. */
+      members: Record<AuthorId, {
+        member: Member;
+        announcement?: MemberJoinedPacket;
+      }>;
+      /** Active owner-signed Admin delegations. */
+      delegations?: Record<AuthorId, AdminDelegation>;
+      /** Monotonic revoked delegation versions per member. */
+      revokedDelegationVersions?: Record<AuthorId, number>;
+      /** Current room epoch. */
+      epoch: Epoch;
+      /** Signature over the canonical roster payload by the sender. */
       signatureHex: string;
     }
   | {
@@ -1097,7 +1160,17 @@ export function validateLanWirePacket(
         hasValidEndpointHintFields(pkt)
       );
     }
-    case 'join_challenge':
+    case 'join_challenge': {
+      const hasDelegation =
+        pkt.ownerId !== undefined ||
+        pkt.ownerPublicKeyJwk !== undefined ||
+        pkt.adminDelegation !== undefined;
+      const delegationFieldsOk = !hasDelegation || (
+        isBoundedNonEmptyString(pkt.ownerId, MAX_ID_LENGTH) &&
+        isValidEcP256PublicJwk(pkt.ownerPublicKeyJwk) &&
+        isValidAdminDelegationEntry(pkt.adminDelegation) &&
+        pkt.adminDelegation.adminId === pkt.senderId
+      );
       return (
         isBoundedNonEmptyString(pkt.senderId, MAX_ID_LENGTH) &&
         isValidEcP256PublicJwk(pkt.senderPublicKeyJwk) &&
@@ -1110,8 +1183,10 @@ export function validateLanWirePacket(
         isValidSpake2ShareHex(pkt.pakeShareBHex) &&
         Number.isSafeInteger(pkt.timestampMs) &&
         pkt.timestampMs > 0 &&
-        isValidEcdsaSignatureHex(pkt.signatureHex)
+        isValidEcdsaSignatureHex(pkt.signatureHex) &&
+        delegationFieldsOk
       );
+    }
     case 'join_auth':
       return (
         isBoundedNonEmptyString(pkt.senderId, MAX_ID_LENGTH) &&
@@ -1443,9 +1518,146 @@ export function validateLanWirePacket(
         pkt.timestampMs > 0 &&
         isValidEcdsaSignatureHex(pkt.signatureHex)
       );
+    case 'admin_delegation':
+      return (
+        isBoundedNonEmptyString(pkt.senderId, MAX_ID_LENGTH) &&
+        isBoundedNonEmptyString(pkt.roomId, MAX_ID_LENGTH) &&
+        isBoundedNonEmptyString(pkt.adminId, MAX_ID_LENGTH) &&
+        pkt.senderId !== pkt.adminId &&
+        Array.isArray(pkt.permissions) &&
+        pkt.permissions.length <= 16 &&
+        pkt.permissions.every(isValidAdminPermissionName) &&
+        (pkt.action === undefined || pkt.action === 'grant' || pkt.action === 'revoke') &&
+        (pkt.version === undefined ||
+          (Number.isSafeInteger(pkt.version) && pkt.version >= 1)) &&
+        Number.isSafeInteger(pkt.issuedAtMs) &&
+        pkt.issuedAtMs > 0 &&
+        Number.isSafeInteger(pkt.expiresAtMs) &&
+        pkt.expiresAtMs >= 0 &&
+        Number.isSafeInteger(pkt.epoch) &&
+        pkt.epoch > 0 &&
+        isValidEcdsaSignatureHex(pkt.signatureHex)
+      );
+    case 'admin_action':
+      return (
+        isBoundedNonEmptyString(pkt.senderId, MAX_ID_LENGTH) &&
+        isBoundedNonEmptyString(pkt.roomId, MAX_ID_LENGTH) &&
+        (pkt.action === 'approve_join' ||
+          pkt.action === 'reject_join' ||
+          pkt.action === 'promote_member' ||
+          pkt.action === 'demote_admin' ||
+          pkt.action === 'remove_member' ||
+          pkt.action === 'rotate_keys') &&
+        isBoundedNonEmptyString(pkt.targetMemberId, MAX_ID_LENGTH) &&
+        (pkt.joinRequestId === undefined ||
+          isBoundedNonEmptyString(pkt.joinRequestId, MAX_ID_LENGTH)) &&
+        (pkt.targetRole === undefined || pkt.targetRole === 'admin') &&
+        Number.isSafeInteger(pkt.epoch) &&
+        pkt.epoch > 0 &&
+        isValidEcdsaSignatureHex(pkt.signatureHex)
+      );
+    case 'roster_sync': {
+      if (
+        !isBoundedNonEmptyString(pkt.senderId, MAX_ID_LENGTH) ||
+        !isBoundedNonEmptyString(pkt.roomId, MAX_ID_LENGTH) ||
+        !isPlainObject(pkt.members) ||
+        !Number.isSafeInteger(pkt.epoch) ||
+        pkt.epoch <= 0 ||
+        !isValidEcdsaSignatureHex(pkt.signatureHex)
+      ) {
+        return false;
+      }
+      const memberEntries = Object.entries(pkt.members);
+      if (memberEntries.length === 0 || memberEntries.length > MAX_MEMBERS_PER_ROOM) {
+        return false;
+      }
+      for (const [id, entry] of memberEntries) {
+        if (!isPlainObject(entry) || !isValidMember(entry.member) || entry.member.id !== id) {
+          return false;
+        }
+        if (entry.announcement !== undefined) {
+          const ann = entry.announcement as unknown;
+          if (
+            !isPlainObject(ann) ||
+            ann.type !== 'member_joined' ||
+            !isBoundedNonEmptyString(ann.senderId, MAX_ID_LENGTH) ||
+            ann.roomId !== pkt.roomId ||
+            !isValidMember(ann.member) ||
+            ann.member.id !== id ||
+            !isValidEcdsaSignatureHex(ann.signatureHex)
+          ) {
+            return false;
+          }
+        }
+      }
+      if (
+        pkt.delegations !== undefined &&
+        !isValidAdminDelegationsMap(pkt.delegations)
+      ) {
+        return false;
+      }
+      if (
+        pkt.revokedDelegationVersions !== undefined &&
+        !isValidRevokedDelegationsMap(pkt.revokedDelegationVersions)
+      ) {
+        return false;
+      }
+      return true;
+    }
     default:
       return false;
   }
+}
+
+const VALID_ADMIN_PERMISSION_NAMES = new Set([
+  'generate_invites',
+  'manage_join_requests',
+  'promote_member',
+  'demote_admin',
+  'remove_member',
+  'rotate_keys',
+]);
+
+function isValidAdminPermissionName(value: unknown): boolean {
+  return typeof value === 'string' && VALID_ADMIN_PERMISSION_NAMES.has(value);
+}
+
+function isValidAdminDelegationEntry(d: unknown): d is AdminDelegation {
+  if (!isPlainObject(d)) return false;
+  return (
+    isBoundedNonEmptyString(d.adminId, MAX_ID_LENGTH) &&
+    Array.isArray(d.permissions) &&
+    d.permissions.length <= 16 &&
+    d.permissions.every(isValidAdminPermissionName) &&
+    (d.version === undefined || (Number.isSafeInteger(d.version) && (d.version as number) >= 1)) &&
+    Number.isSafeInteger(d.issuedAtMs) &&
+    (d.issuedAtMs as number) > 0 &&
+    Number.isSafeInteger(d.expiresAtMs) &&
+    (d.expiresAtMs as number) >= 0 &&
+    isValidEcdsaSignatureHex(d.ownerSignatureHex) &&
+    typeof d.ownerFingerprint === 'string' &&
+    /^[0-9a-f]{64}$/i.test(d.ownerFingerprint) &&
+    (d.status === undefined || d.status === 'active' || d.status === 'revoked')
+  );
+}
+
+function isValidAdminDelegationsMap(value: unknown): boolean {
+  if (!isPlainObject(value)) return false;
+  const entries = Object.entries(value);
+  if (entries.length > MAX_MEMBERS_PER_ROOM) return false;
+  return entries.every(([id, d]) => isValidAdminDelegationEntry(d) && d.adminId === id);
+}
+
+function isValidRevokedDelegationsMap(value: unknown): boolean {
+  if (!isPlainObject(value)) return false;
+  const entries = Object.entries(value);
+  if (entries.length > MAX_MEMBERS_PER_ROOM) return false;
+  return entries.every(
+    ([id, ver]) =>
+      isBoundedNonEmptyString(id, MAX_ID_LENGTH) &&
+      Number.isSafeInteger(ver) &&
+      (ver as number) >= 0,
+  );
 }
 
 function isValidMember(value: unknown): value is Member {
@@ -1454,7 +1666,10 @@ function isValidMember(value: unknown): value is Member {
   return (
     isBoundedNonEmptyString(member.id, MAX_ID_LENGTH) &&
     isBoundedNonEmptyString(member.displayName, MAX_NAME_LENGTH) &&
-    (member.role === 'owner' || member.role === 'teacher' || member.role === 'member') &&
+    (member.role === 'owner' ||
+      member.role === 'admin' ||
+      member.role === 'teacher' ||
+      member.role === 'member') &&
     (member.status === 'active' || member.status === 'removed') &&
     Number.isSafeInteger(member.joinedEpoch) &&
     (member.joinedEpoch as number) > 0 &&
@@ -1526,6 +1741,18 @@ function isValidRoomJoinMetadata(value: unknown): value is RoomJoinMetadata {
   if (entries.length === 0 || entries.length > MAX_MEMBERS_PER_ROOM) return false;
   for (const [id, member] of entries) {
     if (!isValidMember(member) || member.id !== id) return false;
+  }
+  if (
+    meta.adminDelegations !== undefined &&
+    !isValidAdminDelegationsMap(meta.adminDelegations)
+  ) {
+    return false;
+  }
+  if (
+    meta.revokedDelegationVersions !== undefined &&
+    !isValidRevokedDelegationsMap(meta.revokedDelegationVersions)
+  ) {
+    return false;
   }
   const owner = members[meta.ownerId] as Member | undefined;
   return (

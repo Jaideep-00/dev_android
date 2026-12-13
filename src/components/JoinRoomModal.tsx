@@ -22,8 +22,17 @@ export interface PendingHostVerification {
   hostFingerprint: string;
 }
 
+export interface JoinRoomP2pHint {
+  endpointId?: string;
+  relayUrl?: string;
+  rendezvousServer?: string;
+  inviteToken?: string;
+  roomId?: string;
+}
+
 interface JoinRoomModalProps {
   existingRoomIds: string[];
+  consumedInviteTokens?: ReadonlySet<string>;
   pendingHostVerification?: PendingHostVerification | null;
   onConfirmHostVerification?: (requestId: string) => void;
   onRejectHostVerification?: (requestId: string) => void;
@@ -31,7 +40,7 @@ interface JoinRoomModalProps {
     canonicalCode: string,
     manualAddr: string | null,
     expectedHostFingerprint?: string | null,
-    p2pHint?: { endpointId?: string; relayUrl?: string } | null,
+    p2pHint?: JoinRoomP2pHint | null,
   ) => Promise<
     | { ok: true; roomId: string }
     | { ok: false; kind: 'wrong-code' | 'not-found'; message: string; attemptsRemaining?: number }
@@ -41,6 +50,7 @@ interface JoinRoomModalProps {
 
 export function JoinRoomModal({
   existingRoomIds,
+  consumedInviteTokens,
   pendingHostVerification = null,
   onConfirmHostVerification,
   onRejectHostVerification,
@@ -57,8 +67,9 @@ export function JoinRoomModal({
   const [qrInput, setQrInput] = useState('');
   const [qrStatus, setQrStatus] = useState<string | null>(null);
   const [cameraScanning, setCameraScanning] = useState(false);
-  const [p2pHint, setP2pHint] = useState<{ endpointId?: string; relayUrl?: string } | null>(null);
+  const [p2pHint, setP2pHint] = useState<JoinRoomP2pHint | null>(null);
   const qrFileRef = useRef<HTMLInputElement>(null);
+  const scanInFlightRef = useRef(false);
 
   const hasPlatformBarcodeScanner =
     typeof window !== 'undefined' &&
@@ -71,9 +82,15 @@ export function JoinRoomModal({
   async function applyInviteInput(rawText: string) {
     setError(null);
     setQrStatus(null);
-    const parsed = await verifyAndParseRoomInviteInput(rawText);
+    const parsed = await verifyAndParseRoomInviteInput(rawText, Date.now(), {
+      consumedTokens: consumedInviteTokens,
+    });
     if (!parsed.ok) {
       setError(parsed.error);
+      return;
+    }
+    if (parsed.invite.roomId && existingRoomIds.includes(parsed.invite.roomId)) {
+      setError('You are already a member of this room (duplicate or replayed invite rejected).');
       return;
     }
     setCode(parsed.invite.groupedCode);
@@ -83,17 +100,29 @@ export function JoinRoomModal({
     if (parsed.invite.hostAddr) {
       setManualAddr(parsed.invite.hostAddr);
       setShowManual(true);
+    } else if (parsed.invite.fromQrUri) {
+      setManualAddr('');
     }
-    if (parsed.invite.hostEndpointId || parsed.invite.hostRelayUrl) {
+    if (
+      parsed.invite.hostEndpointId ||
+      parsed.invite.hostRelayUrl ||
+      parsed.invite.rendezvousServer ||
+      parsed.invite.inviteToken ||
+      parsed.invite.roomId
+    ) {
       setP2pHint({
         ...(parsed.invite.hostEndpointId ? { endpointId: parsed.invite.hostEndpointId } : {}),
         ...(parsed.invite.hostRelayUrl ? { relayUrl: parsed.invite.hostRelayUrl } : {}),
+        ...(parsed.invite.rendezvousServer ? { rendezvousServer: parsed.invite.rendezvousServer } : {}),
+        ...(parsed.invite.inviteToken ? { inviteToken: parsed.invite.inviteToken } : {}),
+        ...(parsed.invite.roomId ? { roomId: parsed.invite.roomId } : {}),
       });
     } else {
       setP2pHint(null);
     }
+    const roleTag = parsed.invite.inviterRole === 'admin' ? 'Admin-signed' : 'signed';
     setQrStatus(
-      `Loaded ${parsed.invite.fromQrUri ? (parsed.invite.signatureValid ? 'verified v2 QR invite' : 'QR invite') : 'join code'}${
+      `Loaded ${parsed.invite.fromQrUri ? (parsed.invite.signatureValid ? `verified v2 (${roleTag}) QR invite` : 'QR invite') : 'join code'}${
         parsed.invite.roomName ? ` for "${parsed.invite.roomName}"` : ''
       }${parsed.invite.hostFingerprint ? ' (host fingerprint pinned)' : ''}.`,
     );
@@ -130,6 +159,8 @@ export function JoinRoomModal({
   }
 
   async function handleCameraScan() {
+    if (scanInFlightRef.current) return;
+    scanInFlightRef.current = true;
     setError(null);
     setQrStatus(null);
     setCameraScanning(true);
@@ -150,6 +181,7 @@ export function JoinRoomModal({
             : 'Could not open the camera QR scanner.',
       );
     } finally {
+      scanInFlightRef.current = false;
       setCameraScanning(false);
     }
   }

@@ -350,14 +350,14 @@ fn load_or_create_p2p_secret_key(db_path: &Path) -> Result<ZeroizedP2pSecret, St
 
 fn validate_relay_config(cfg: &RelayConfig) -> Result<(), String> {
     if cfg.mode == RelayConfigMode::Custom && cfg.custom_relay_urls.is_empty() {
-        return Err("Custom relay mode requires at least one valid HTTPS relay URL.".to_string());
+        return Err("Custom relay mode requires at least one valid TURN or HTTPS relay URL.".to_string());
     }
     if cfg.custom_relay_urls.len() > 8 {
         return Err("Too many custom relay URLs (max 8).".to_string());
     }
     for url in &cfg.custom_relay_urls {
-        if !devchat_net::signaling::validate_https_relay_url(url.trim()) {
-            return Err(format!("Invalid HTTPS relay URL: {url}"));
+        if !devchat_net::signaling::validate_relay_config_url(url.trim()) {
+            return Err(format!("Invalid relay URL (expected turn:host:port?username=...&password=... or https://...): {url}"));
         }
     }
     Ok(())
@@ -836,6 +836,7 @@ async fn connect_and_send_p2p_packet(
     endpoint_id: String,
     direct_addrs: Vec<String>,
     relay_url: Option<String>,
+    relayed_addr: Option<String>,
     lane: TrafficLane,
     packet_json: String,
 ) -> Result<TransportPathKind, String> {
@@ -850,8 +851,15 @@ async fn connect_and_send_p2p_packet(
         .filter_map(|raw| raw.trim().parse::<SocketAddr>().ok())
         .collect();
     let parsed_addrs = collect_valid_direct_addrs(parsed_raw);
-    let addr = build_endpoint_addr(&endpoint_id, &parsed_addrs, relay_url.as_deref())
+    let mut addr = build_endpoint_addr(&endpoint_id, &parsed_addrs, relay_url.as_deref())
         .map_err(|e| e.to_string())?;
+    if let Some(raw_relayed) = relayed_addr {
+        if let Ok(sa) = raw_relayed.trim().parse::<SocketAddr>() {
+            if devchat_net::validate_external_direct_addr(sa) {
+                addr.relayed_addr = Some(sa);
+            }
+        }
+    }
     let guard = state.p2p_mesh.read().await;
     if let Some(handle) = guard.as_ref() {
         handle
@@ -922,6 +930,33 @@ fn sync_peer_relay_room_members(
         .peer_relay
         .set_room_members(&room_id, &active_member_ids);
     Ok(())
+}
+
+#[tauri::command]
+fn evaluate_peer_relay(
+    state: State<'_, AppState>,
+    envelope_json: String,
+    local_peer_id: String,
+    profile: ResourceProfile,
+) -> Result<Option<String>, String> {
+    use devchat_net::{PeerRelayEnvelope, RelayDecision};
+
+    let envelope: PeerRelayEnvelope =
+        serde_json::from_str(&envelope_json).map_err(|e| format!("invalid relay envelope: {e}"))?;
+
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+
+    let decision = state
+        .peer_relay
+        .evaluate_forward(&envelope, &local_peer_id, profile, now_ms);
+
+    match decision {
+        RelayDecision::Forward(forwarded) => Ok(Some(forwarded.opaque_payload_json)),
+        RelayDecision::Reject(_) => Ok(None),
+    }
 }
 
 #[tauri::command]
@@ -1018,12 +1053,16 @@ async fn announce_rendezvous(
 ) -> Result<SignedPeerAnnouncement, String> {
     validate_identifier(&author_id, "Author ID")?;
     let clean_server = validate_rendezvous_server_input(&server_addr)?;
-    let (live_addrs, live_relays) = {
+    let (live_addrs, live_relays, live_relayed_addr) = {
         let guard = state.p2p_mesh.read().await;
         if let Some(handle) = guard.as_ref() {
-            (handle.local_direct_addrs(), handle.local_relay_urls())
+            (
+                handle.local_direct_addrs(),
+                handle.local_relay_urls(),
+                handle.local_relayed_addr(),
+            )
         } else {
-            (Vec::new(), Vec::new())
+            (Vec::new(), Vec::new(), None)
         }
     };
     let combined_raw: Vec<SocketAddr> = direct_addrs
@@ -1035,16 +1074,20 @@ async fn announce_rendezvous(
         .into_iter()
         .map(|sa| sa.to_string())
         .collect();
+    // Never leak local TURN credentials into signaling announcements.
     let relay_url = {
         let cfg = state.p2p_relay_config.read().await;
         match cfg.mode {
             RelayConfigMode::Disabled => None,
             RelayConfigMode::Custom => cfg
                 .custom_relay_urls
-                .first()
+                .iter()
+                .find(|u| u.trim().starts_with("https://"))
                 .cloned()
-                .or_else(|| live_relays.into_iter().next()),
-            RelayConfigMode::DefaultPublic => live_relays.into_iter().next(),
+                .or_else(|| live_relays.into_iter().find(|u| u.starts_with("https://"))),
+            RelayConfigMode::DefaultPublic => live_relays
+                .into_iter()
+                .find(|u| u.starts_with("https://")),
         }
     };
     let mut p2p_seed = copy_unlocked_p2p_secret(&state)?;
@@ -1056,7 +1099,7 @@ async fn announce_rendezvous(
         &p2p_seed,
         author_id,
         relay_url,
-        None,
+        live_relayed_addr,
         sanitized_addrs,
         room_tags.into_iter().take(16).collect(),
         issued_at,
@@ -1100,6 +1143,20 @@ async fn lookup_rendezvous_room(
         .await
         .map_err(|e| e.to_string())?
         .lookup_room_tag(room_tag.trim())
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn check_rendezvous_health(
+    server_addr: String,
+    custom_ca_pem: Option<String>,
+) -> Result<(), String> {
+    let clean_server = validate_rendezvous_server_input(&server_addr)?;
+    RendezvousClient::connect_configured(&clean_server, custom_ca_pem.as_deref())
+        .await
+        .map_err(|e| e.to_string())?
+        .healthcheck()
         .await
         .map_err(|e| e.to_string())
 }
@@ -1414,11 +1471,13 @@ pub fn run() {
             disconnect_p2p_peer,
             configure_p2p_relay,
             sync_peer_relay_room_members,
+            evaluate_peer_relay,
             take_cli_staged_file,
             validate_localhost_share,
             announce_rendezvous,
             lookup_rendezvous_peer,
             lookup_rendezvous_room,
+            check_rendezvous_health,
             notify_network_changed,
             acquire_lan_multicast_lock,
             scan_qr_code,
@@ -1655,5 +1714,19 @@ mod tests {
             insecure_skip_relay_cert_verify: false,
         })
         .is_ok());
+        assert!(validate_relay_config(&RelayConfig {
+            mode: RelayConfigMode::Custom,
+            custom_relay_urls: vec![
+                "turn:turn.example.com:3478?username=alice&password=secret".to_string()
+            ],
+            insecure_skip_relay_cert_verify: false,
+        })
+        .is_ok());
+        assert!(validate_relay_config(&RelayConfig {
+            mode: RelayConfigMode::Custom,
+            custom_relay_urls: vec!["turn:alice:secret@turn.example.com:3478".to_string()],
+            insecure_skip_relay_cert_verify: false,
+        })
+        .is_err());
     }
 }

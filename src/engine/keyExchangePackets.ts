@@ -19,7 +19,7 @@ import {
   type Spake2Context,
 } from './spake2';
 import { formatGroupedCode, parseJoinCode } from './joinCode';
-import { stableStringify } from './messageAuth';
+import { canonicalAdminDelegationPayload, stableStringify } from './messageAuth';
 import {
   isValidEcP256PublicJwk,
   keyExchangeContext,
@@ -41,6 +41,8 @@ import {
 import { getActiveMemberCount } from './sync';
 import {
   MAX_MEMBERS_PER_ROOM,
+  type AdminDelegation,
+  type AdminPermission,
   type AuthorId,
   type Epoch,
   type LocalIdentity,
@@ -58,6 +60,8 @@ export type KeyRotatePacket = Extract<LanWirePacket, { type: 'key_rotate' }>;
 export type KeyRotateAckPacket = Extract<LanWirePacket, { type: 'key_rotate_ack' }>;
 export type MemberJoinedPacket = Extract<LanWirePacket, { type: 'member_joined' }>;
 export type SyncRequestPacket = Extract<LanWirePacket, { type: 'sync_request' }>;
+export type AdminDelegationPacket = Extract<LanWirePacket, { type: 'admin_delegation' }>;
+export type AdminActionPacket = Extract<LanWirePacket, { type: 'admin_action' }>;
 
 /** Join requests older than this are ignored to bound proof replay. */
 export const JOIN_REQUEST_MAX_SKEW_MS = 2 * 60_000;
@@ -72,6 +76,91 @@ const JOIN_REJECT_DOMAIN = 'devchat:join-reject:v1:';
 const KEY_ROTATE_DOMAIN = 'devchat:key-exchange:key-rotate:v1:';
 const KEY_ROTATE_ACK_DOMAIN = 'devchat:key-exchange:key-rotate-ack:v1:';
 const MEMBER_JOINED_DOMAIN = 'devchat:member-joined:v1:';
+const ADMIN_ACTION_DOMAIN = 'devchat:admin-action:v1:';
+
+export type RoomAuthorityResult =
+  | { ok: true; isOwner: boolean; actorMember: Member; delegation?: AdminDelegation }
+  | { ok: false; error: string };
+
+/**
+ * Cryptographically verifies whether `actorId` holds active Host (`owner`)
+ * ownership OR a non-revoked, unexpired Host-signed Admin delegation granting
+ * `requiredPermission`.
+ */
+export async function verifyRoomDelegationAuthority(params: {
+  room: Pick<
+    RoomData,
+    'roomId' | 'ownerId' | 'members' | 'adminDelegations' | 'revokedDelegationVersions'
+  >;
+  actorId: AuthorId;
+  requiredPermission: AdminPermission;
+  nowMs?: number;
+}): Promise<RoomAuthorityResult> {
+  const { room, actorId, requiredPermission } = params;
+  const now = params.nowMs ?? Date.now();
+  const actor = room.members[actorId];
+  if (!actor || actor.status !== 'active' || !isValidEcP256PublicJwk(actor.publicKeyJwk)) {
+    return { ok: false, error: 'Actor is not an active member with a valid public key' };
+  }
+  const derivedActor = await deriveAuthorId(actor.publicKeyJwk);
+  if (derivedActor !== actorId) {
+    return { ok: false, error: 'Actor public key does not match identity' };
+  }
+  if (actorId === room.ownerId) {
+    if (actor.role !== 'owner') {
+      return { ok: false, error: 'Room owner record does not have owner role' };
+    }
+    return { ok: true, isOwner: true, actorMember: actor };
+  }
+  if (actor.role !== 'admin') {
+    return { ok: false, error: `Member lacks ${requiredPermission} authority` };
+  }
+  const delegation = room.adminDelegations?.[actorId];
+  if (!delegation || delegation.status === 'revoked') {
+    return { ok: false, error: 'Admin has no active delegation' };
+  }
+  const minRevoked = room.revokedDelegationVersions?.[actorId] ?? 0;
+  const version = delegation.version ?? 1;
+  if (version <= minRevoked) {
+    return { ok: false, error: 'Admin delegation has been revoked' };
+  }
+  if (delegation.expiresAtMs !== 0 && delegation.expiresAtMs <= now) {
+    return { ok: false, error: 'Admin delegation has expired' };
+  }
+  if (!delegation.permissions.includes(requiredPermission)) {
+    return { ok: false, error: `Admin lacks required permission: ${requiredPermission}` };
+  }
+  const owner = room.members[room.ownerId];
+  if (
+    !owner ||
+    owner.role !== 'owner' ||
+    owner.status !== 'active' ||
+    !isValidEcP256PublicJwk(owner.publicKeyJwk)
+  ) {
+    return { ok: false, error: 'Owner public key unavailable for delegation verification' };
+  }
+  const derivedOwner = await deriveAuthorId(owner.publicKeyJwk);
+  if (derivedOwner !== room.ownerId) {
+    return { ok: false, error: 'Owner identity binding mismatch' };
+  }
+  const delSigValid = await verifyPayload(
+    owner.publicKeyJwk,
+    canonicalAdminDelegationPayload({
+      roomId: room.roomId,
+      senderId: room.ownerId,
+      adminId: actorId,
+      permissions: delegation.permissions,
+      issuedAtMs: delegation.issuedAtMs,
+      expiresAtMs: delegation.expiresAtMs,
+      version,
+    }),
+    delegation.ownerSignatureHex,
+  );
+  if (!delSigValid) {
+    return { ok: false, error: 'Admin delegation signature is invalid' };
+  }
+  return { ok: true, isOwner: false, actorMember: actor, delegation };
+}
 
 function normalizeWrappedSecret(wrapped: WrappedSecret) {
   return {
@@ -375,7 +464,13 @@ export async function matchJoinRequest(params: {
   let removed: RoomData | null = null;
 
   for (const room of Object.values(params.rooms)) {
-    if (room.ownerId !== params.hostId) continue;
+    const auth = await verifyRoomDelegationAuthority({
+      room,
+      actorId: params.hostId,
+      requiredPermission: 'manage_join_requests',
+      nowMs: now,
+    });
+    if (!auth.ok) continue;
     const proofOk = await verifyJoinRequestProof(
       room.joinCode,
       params.senderId,
@@ -467,15 +562,21 @@ export async function createHostJoinApproval(params: {
   ttlMs?: number;
 }): Promise<HostJoinApproval> {
   const { room, hostIdentity, request } = params;
-  if (room.ownerId !== hostIdentity.authorId) {
-    throw new Error('Only the room owner can approve join requests');
+  const auth = await verifyRoomDelegationAuthority({
+    room,
+    actorId: hostIdentity.authorId,
+    requiredPermission: 'manage_join_requests',
+    nowMs: params.nowMs,
+  });
+  if (!auth.ok) {
+    throw new Error(auth.error);
   }
   if (!isValidEcP256PublicJwk(hostIdentity.publicKeyJwk)) {
-    throw new Error('Owner has no valid EC P-256 public key');
+    throw new Error('Approver has no valid EC P-256 public key');
   }
-  const derivedOwner = await deriveAuthorId(hostIdentity.publicKeyJwk);
-  if (derivedOwner !== hostIdentity.authorId) {
-    throw new Error('Owner author id does not match its public key');
+  const derivedApprover = await deriveAuthorId(hostIdentity.publicKeyJwk);
+  if (derivedApprover !== hostIdentity.authorId) {
+    throw new Error('Approver author id does not match its public key');
   }
   if (
     !isValidEcP256PublicJwk(request.publicKeyJwk) ||
@@ -546,8 +647,14 @@ export async function verifyHostJoinApproval(params: {
   if (approval.epoch !== room.currentEpoch) {
     throw new Error('Host approval epoch does not match current room epoch');
   }
-  if (approval.approvedByHostId !== room.ownerId) {
-    throw new Error('Host approval was not issued by the room owner');
+  const approverAuth = await verifyRoomDelegationAuthority({
+    room,
+    actorId: approval.approvedByHostId,
+    requiredPermission: 'manage_join_requests',
+    nowMs: now,
+  });
+  if (!approverAuth.ok) {
+    throw new Error(`Join approval unauthorized: ${approverAuth.error}`);
   }
   if (approval.requestId !== request.requestId || !approval.requestId) {
     throw new Error('Host approval does not match this request id');
@@ -571,18 +678,13 @@ export async function verifyHostJoinApproval(params: {
     throw new Error('Host approval has already been consumed (replay rejected)');
   }
 
-  const owner = room.members[room.ownerId];
-  if (
-    !owner ||
-    owner.role !== 'owner' ||
-    owner.status !== 'active' ||
-    !isValidEcP256PublicJwk(owner.publicKeyJwk)
-  ) {
-    throw new Error('Owner public key is unavailable for approval verification');
+  const approver = approverAuth.actorMember;
+  if (!approver.publicKeyJwk) {
+    throw new Error('Approver public key is unavailable for approval verification');
   }
 
   const sigValid = await verifyPayload(
-    owner.publicKeyJwk,
+    approver.publicKeyJwk,
     canonicalHostApprovalPayload({
       roomId: approval.roomId,
       requesterId: approval.requesterId,
@@ -618,11 +720,17 @@ export async function buildJoinAcceptPacket(params: {
   keyConfirmBHex?: string;
 }): Promise<JoinAcceptPacket> {
   const { room, senderIdentity, request, approval } = params;
-  if (room.ownerId !== senderIdentity.authorId) {
-    throw new Error('Only the room owner can accept joins');
+  const senderAuth = await verifyRoomDelegationAuthority({
+    room,
+    actorId: senderIdentity.authorId,
+    requiredPermission: 'manage_join_requests',
+    nowMs: params.nowMs,
+  });
+  if (!senderAuth.ok || approval.approvedByHostId !== senderIdentity.authorId) {
+    throw new Error('Only the room owner or a delegated Admin can accept joins');
   }
   if (!isValidEcP256PublicJwk(senderIdentity.publicKeyJwk)) {
-    throw new Error('Owner has no valid EC P-256 public key');
+    throw new Error('Signer has no valid EC P-256 public key');
   }
   if (!isValidEcP256PublicJwk(request.publicKeyJwk) || !(await verifyEcP256PublicJwkImport(request.publicKeyJwk))) {
     throw new Error('Joiner has no valid EC P-256 public key');
@@ -646,13 +754,13 @@ export async function buildJoinAcceptPacket(params: {
     throw new Error('Room has no key for the current epoch');
   }
   params.consumedRequestIds?.add(`${approval.roomId}:${approval.requestId}`);
-  const ownerMember = room.members[room.ownerId];
+  const signerMember = room.members[senderIdentity.authorId];
   if (
-    !ownerMember ||
-    ownerMember.status !== 'active' ||
-    !sameEcPublicKey(ownerMember.publicKeyJwk, senderIdentity.publicKeyJwk)
+    !signerMember ||
+    signerMember.status !== 'active' ||
+    !sameEcPublicKey(signerMember.publicKeyJwk, senderIdentity.publicKeyJwk)
   ) {
-    throw new Error('Owner member record does not match the signing key');
+    throw new Error('Signer member record does not match the signing key');
   }
 
   const existing = room.members[request.senderId];
@@ -684,6 +792,10 @@ export async function buildJoinAcceptPacket(params: {
     currentEpoch: room.currentEpoch,
     createdAtMs: room.createdAtMs,
     members: { ...room.members, [joiner.id]: joiner },
+    ...(room.adminDelegations ? { adminDelegations: room.adminDelegations } : {}),
+    ...(room.revokedDelegationVersions
+      ? { revokedDelegationVersions: room.revokedDelegationVersions }
+      : {}),
   };
 
   const context = keyExchangeContext(
@@ -744,14 +856,20 @@ export async function buildJoinChallengePacket(params: {
   nowMs?: number;
 }): Promise<{ packet: JoinChallengePacket; hostSecretScalarHex: string }> {
   const { room, hostIdentity, request } = params;
-  if (room.ownerId !== hostIdentity.authorId) {
-    throw new Error('Only the room owner can issue join challenges');
+  const auth = await verifyRoomDelegationAuthority({
+    room,
+    actorId: hostIdentity.authorId,
+    requiredPermission: 'manage_join_requests',
+    nowMs: params.nowMs,
+  });
+  if (!auth.ok) {
+    throw new Error('Only the room owner or a delegated Admin can issue join challenges');
   }
   if (!isValidEcP256PublicJwk(hostIdentity.publicKeyJwk)) {
     throw new Error('Host identity has no valid EC P-256 public key');
   }
-  if (request.senderId === hostIdentity.authorId) {
-    throw new Error('Cannot challenge the room owner');
+  if (request.senderId === hostIdentity.authorId || request.senderId === room.ownerId) {
+    throw new Error('Cannot challenge an existing room authority');
   }
   const spakeCtx: Spake2Context = {
     roomId: room.roomId,
@@ -777,6 +895,8 @@ export async function buildJoinChallengePacket(params: {
     timestampMs,
   });
   const signatureHex = await signPayload(hostIdentity.privateKeyJwk, payload);
+  const ownerPublicKeyJwk =
+    !auth.isOwner ? room.members[room.ownerId]?.publicKeyJwk : undefined;
   return {
     hostSecretScalarHex: secretScalarHex,
     packet: {
@@ -791,18 +911,25 @@ export async function buildJoinChallengePacket(params: {
       pakeShareBHex: shareHex,
       timestampMs,
       signatureHex,
+      ...(!auth.isOwner && auth.delegation && isValidEcP256PublicJwk(ownerPublicKeyJwk)
+        ? {
+            ownerId: room.ownerId,
+            ownerPublicKeyJwk,
+            adminDelegation: auth.delegation,
+          }
+        : {}),
     },
   };
 }
 
 export type JoinChallengeVerifyResult =
-  | { ok: true; hostFingerprint: string; roomId: RoomId; epoch: Epoch }
+  | { ok: true; hostFingerprint: string; ownerFingerprint: string; roomId: RoomId; epoch: Epoch }
   | { ok: false; reason: 'invalid_structure' | 'invalid_signature' | 'stale' };
 
 /**
  * Joiner side, step 2: authenticates a `join_challenge` before any SPAKE2
- * computation or state mutation. Verifies the host signature, the host
- * identity binding, and the timestamp skew window.
+ * computation or state mutation. Verifies the host (or delegated Admin)
+ * signature, identity binding, delegation proof if present, and timestamp window.
  */
 export async function verifyJoinChallengePacket(params: {
   packet: JoinChallengePacket;
@@ -842,7 +969,51 @@ export async function verifyJoinChallengePacket(params: {
     return { ok: false, reason: 'invalid_signature' };
   }
   const hostFingerprint = await computePublicKeyFingerprint(packet.senderPublicKeyJwk);
-  return { ok: true, hostFingerprint, roomId: packet.roomId, epoch: packet.epoch };
+  let ownerFingerprint = hostFingerprint;
+  if (packet.adminDelegation || packet.ownerId || packet.ownerPublicKeyJwk) {
+    if (
+      !packet.ownerId ||
+      !packet.ownerPublicKeyJwk ||
+      !packet.adminDelegation ||
+      !isValidEcP256PublicJwk(packet.ownerPublicKeyJwk)
+    ) {
+      return { ok: false, reason: 'invalid_structure' };
+    }
+    const derivedOwner = await deriveAuthorId(packet.ownerPublicKeyJwk);
+    if (derivedOwner !== packet.ownerId || packet.ownerId === packet.senderId) {
+      return { ok: false, reason: 'invalid_signature' };
+    }
+    const computedOwnerFp = await computePublicKeyFingerprint(packet.ownerPublicKeyJwk);
+    const del = packet.adminDelegation;
+    if (
+      del.adminId !== packet.senderId ||
+      del.status === 'revoked' ||
+      del.ownerFingerprint !== computedOwnerFp ||
+      (del.expiresAtMs !== 0 && del.expiresAtMs <= now) ||
+      !del.permissions.includes('manage_join_requests')
+    ) {
+      return { ok: false, reason: 'invalid_signature' };
+    }
+    const cleanPerms = Array.from(new Set(del.permissions)).sort();
+    const delSigValid = await verifyPayload(
+      packet.ownerPublicKeyJwk,
+      canonicalAdminDelegationPayload({
+        roomId: packet.roomId,
+        senderId: packet.ownerId,
+        adminId: packet.senderId,
+        permissions: cleanPerms,
+        issuedAtMs: del.issuedAtMs,
+        expiresAtMs: del.expiresAtMs,
+        version: del.version ?? 1,
+      }),
+      del.ownerSignatureHex,
+    );
+    if (!delSigValid) {
+      return { ok: false, reason: 'invalid_signature' };
+    }
+    ownerFingerprint = computedOwnerFp;
+  }
+  return { ok: true, hostFingerprint, ownerFingerprint, roomId: packet.roomId, epoch: packet.epoch };
 }
 
 export interface JoinerAuthBuildResult {
@@ -977,35 +1148,49 @@ export async function verifyAndUnwrapJoinAccept(params: {
   if (packet.keyEpoch !== packet.roomMeta.currentEpoch) {
     throw new Error('Join accept epoch does not match room metadata');
   }
-  if (packet.senderId !== packet.roomMeta.ownerId) {
-    throw new Error('Join accept sender is not the room owner');
-  }
   if (
     !isValidEcP256PublicJwk(packet.senderPublicKeyJwk) ||
     !(await verifyEcP256PublicJwkImport(packet.senderPublicKeyJwk))
   ) {
-    throw new Error('Join accept has no valid host public key');
+    throw new Error('Join accept has no valid signer public key');
   }
-  const derivedHost = await deriveAuthorId(packet.senderPublicKeyJwk);
-  if (derivedHost !== packet.senderId) {
-    throw new Error('Host author id does not match its public key');
+  const derivedSigner = await deriveAuthorId(packet.senderPublicKeyJwk);
+  if (derivedSigner !== packet.senderId) {
+    throw new Error('Signer author id does not match its public key');
+  }
+  const owner = packet.roomMeta.members[packet.roomMeta.ownerId];
+  if (
+    !owner ||
+    owner.role !== 'owner' ||
+    owner.status !== 'active' ||
+    !isValidEcP256PublicJwk(owner.publicKeyJwk)
+  ) {
+    throw new Error('Join accept has invalid room owner metadata');
   }
   const normalizedExpectedFp = parsePublicKeyFingerprint(params.expectedHostFingerprint);
   if (!normalizedExpectedFp) {
     throw new Error('Expected host public-key fingerprint is required (64 hex chars)');
   }
-  const actualHostFp = await computePublicKeyFingerprint(packet.senderPublicKeyJwk);
-  if (normalizedExpectedFp !== actualHostFp) {
+  const actualOwnerFp = await computePublicKeyFingerprint(owner.publicKeyJwk);
+  if (normalizedExpectedFp !== actualOwnerFp) {
     throw new Error('Host public-key fingerprint does not match the trusted fingerprint');
   }
-  const owner = packet.roomMeta.members[packet.senderId];
+  const signerMember = packet.roomMeta.members[packet.senderId];
   if (
-    !owner ||
-    owner.role !== 'owner' ||
-    owner.status !== 'active' ||
-    !sameEcPublicKey(owner.publicKeyJwk, packet.senderPublicKeyJwk)
+    !signerMember ||
+    signerMember.status !== 'active' ||
+    !sameEcPublicKey(signerMember.publicKeyJwk, packet.senderPublicKeyJwk)
   ) {
-    throw new Error('Join accept is not from the active room owner');
+    throw new Error('Join accept signer is not an active member matching its key');
+  }
+  const authCheck = await verifyRoomDelegationAuthority({
+    room: packet.roomMeta,
+    actorId: packet.senderId,
+    requiredPermission: 'manage_join_requests',
+    nowMs: params.nowMs,
+  });
+  if (!authCheck.ok) {
+    throw new Error(`Join accept sender is unauthorized: ${authCheck.error}`);
   }
   const self = packet.roomMeta.members[identity.authorId];
   if (
@@ -1085,6 +1270,12 @@ export async function verifyAndUnwrapJoinAccept(params: {
       },
     },
     members: { ...packet.roomMeta.members },
+    ...(packet.roomMeta.adminDelegations
+      ? { adminDelegations: { ...packet.roomMeta.adminDelegations } }
+      : {}),
+    ...(packet.roomMeta.revokedDelegationVersions
+      ? { revokedDelegationVersions: { ...packet.roomMeta.revokedDelegationVersions } }
+      : {}),
     logs: {},
     messages: {},
     clock,
@@ -1151,23 +1342,30 @@ export async function buildKeyRotationPacket(params: {
 }): Promise<KeyRotatePacket> {
   const { room, senderIdentity, removedMemberId, newEpoch } = params;
   const rotationKind = params.rotationKind ?? 'member_removal';
-  if (room.ownerId !== senderIdentity.authorId) {
-    throw new Error('Only the room owner can rotate keys');
+  const requiredPerm: AdminPermission =
+    rotationKind === 'member_removal' ? 'remove_member' : 'rotate_keys';
+  const senderAuth = await verifyRoomDelegationAuthority({
+    room,
+    actorId: senderIdentity.authorId,
+    requiredPermission: requiredPerm,
+  });
+  if (!senderAuth.ok) {
+    throw new Error(senderAuth.error);
   }
   if (!isValidEcP256PublicJwk(senderIdentity.publicKeyJwk)) {
-    throw new Error('Owner has no valid EC P-256 public key');
+    throw new Error('Signer has no valid EC P-256 public key');
   }
-  const derivedOwner = await deriveAuthorId(senderIdentity.publicKeyJwk);
-  if (derivedOwner !== senderIdentity.authorId) {
-    throw new Error('Owner author id does not match its public key');
+  const derivedSigner = await deriveAuthorId(senderIdentity.publicKeyJwk);
+  if (derivedSigner !== senderIdentity.authorId) {
+    throw new Error('Signer author id does not match its public key');
   }
-  const ownerMember = room.members[room.ownerId];
+  const signerMember = room.members[senderIdentity.authorId];
   if (
-    !ownerMember ||
-    ownerMember.status !== 'active' ||
-    !sameEcPublicKey(ownerMember.publicKeyJwk, senderIdentity.publicKeyJwk)
+    !signerMember ||
+    signerMember.status !== 'active' ||
+    !sameEcPublicKey(signerMember.publicKeyJwk, senderIdentity.publicKeyJwk)
   ) {
-    throw new Error('Owner member record does not match the signing key');
+    throw new Error('Signer member record does not match the signing key');
   }
   if (!Number.isSafeInteger(newEpoch) || newEpoch <= room.currentEpoch) {
     throw new Error('New epoch must be greater than the current epoch');
@@ -1182,10 +1380,16 @@ export async function buildKeyRotationPacket(params: {
     const target = room.members[removedMemberId];
     if (!target) throw new Error('Removed member is not in the room');
     if (target.status !== 'active') throw new Error('Member is already removed');
+    if (target.role === 'admin' && !senderAuth.isOwner) {
+      throw new Error('Only the room owner can remove an Admin');
+    }
   } else if (removedMemberId !== EMERGENCY_REKEY_SENTINEL_ID) {
     const target = room.members[removedMemberId];
     if (!target || target.status !== 'active') {
       throw new Error('Excluded member for emergency re-key is not active in the room');
+    }
+    if (target.role === 'admin' && !senderAuth.isOwner) {
+      throw new Error('Only the room owner can exclude an Admin');
     }
   }
   assertRoomKeyBase64(params.newKeyBase64);
@@ -1274,8 +1478,16 @@ export async function verifyKeyRotation(params: {
   if (packet.roomId !== room.roomId) {
     throw new Error('Key rotation is for a different room');
   }
-  if (packet.senderId !== room.ownerId) {
-    throw new Error('Key rotation sender is not the room owner');
+  const rotationKind = packet.rotationKind ?? 'member_removal';
+  const requiredPerm: AdminPermission =
+    rotationKind === 'member_removal' ? 'remove_member' : 'rotate_keys';
+  const senderAuth = await verifyRoomDelegationAuthority({
+    room,
+    actorId: packet.senderId,
+    requiredPermission: requiredPerm,
+  });
+  if (!senderAuth.ok) {
+    throw new Error(`Key rotation unauthorized: ${senderAuth.error}`);
   }
   if (!Number.isSafeInteger(packet.newEpoch) || packet.newEpoch <= room.currentEpoch) {
     throw new Error('Key rotation epoch is not newer than the current epoch');
@@ -1289,17 +1501,12 @@ export async function verifyKeyRotation(params: {
   if (!isValidEcdsaSignatureHex(packet.signatureHex)) {
     throw new Error('Key rotation signature is invalid');
   }
-  const owner = room.members[packet.senderId];
-  if (!owner || owner.status !== 'active' || !isValidEcP256PublicJwk(owner.publicKeyJwk)) {
-    throw new Error('Owner public key is unavailable');
+  const signer = senderAuth.actorMember;
+  if (!signer.publicKeyJwk) {
+    throw new Error('Signer public key is unavailable');
   }
-  const derivedOwner = await deriveAuthorId(owner.publicKeyJwk);
-  if (derivedOwner !== packet.senderId) {
-    throw new Error('Owner author id does not match its public key');
-  }
-  const rotationKind = packet.rotationKind ?? 'member_removal';
   const signatureValid = await verifyPayload(
-    owner.publicKeyJwk,
+    signer.publicKeyJwk,
     canonicalKeyRotatePayload({
       roomId: packet.roomId,
       senderId: packet.senderId,
@@ -1321,10 +1528,16 @@ export async function verifyKeyRotation(params: {
     if (!target || target.status !== 'active') {
       throw new Error('Removed member is not active in this room');
     }
+    if (target.role === 'admin' && !senderAuth.isOwner) {
+      throw new Error('Only the room owner can remove an Admin');
+    }
   } else if (packet.removedMemberId !== EMERGENCY_REKEY_SENTINEL_ID) {
     const target = room.members[packet.removedMemberId];
     if (!target || target.status !== 'active') {
       throw new Error('Excluded member for emergency re-key is not active in this room');
+    }
+    if (target.role === 'admin' && !senderAuth.isOwner) {
+      throw new Error('Only the room owner can exclude an Admin');
     }
   }
   if (Object.prototype.hasOwnProperty.call(packet.wrappedKeys, packet.removedMemberId)) {
@@ -1433,8 +1646,13 @@ export async function verifySelfRemovalNotice(params: {
   if (packet.roomId !== room.roomId) {
     throw new Error('Removal notice is for a different room');
   }
-  if (packet.senderId !== room.ownerId) {
-    throw new Error('Removal notice sender is not the room owner');
+  const senderAuth = await verifyRoomDelegationAuthority({
+    room,
+    actorId: packet.senderId,
+    requiredPermission: 'remove_member',
+  });
+  if (!senderAuth.ok) {
+    throw new Error('Removal notice sender is unauthorized');
   }
   if (packet.removedMemberId !== identity.authorId) {
     throw new Error('Removal notice is not for this identity');
@@ -1461,21 +1679,15 @@ export async function verifySelfRemovalNotice(params: {
   if (!selfMember || selfMember.status !== 'active') {
     throw new Error('Local member is not active in this room');
   }
-  const owner = room.members[packet.senderId];
-  if (
-    !owner ||
-    owner.role !== 'owner' ||
-    owner.status !== 'active' ||
-    !isValidEcP256PublicJwk(owner.publicKeyJwk)
-  ) {
-    throw new Error('Owner public key is unavailable');
+  if (selfMember.role === 'admin' && !senderAuth.isOwner) {
+    throw new Error('Only the room owner can remove an Admin');
   }
-  const derivedOwner = await deriveAuthorId(owner.publicKeyJwk);
-  if (derivedOwner !== packet.senderId) {
-    throw new Error('Owner author id does not match its public key');
+  const signer = senderAuth.actorMember;
+  if (!signer.publicKeyJwk) {
+    throw new Error('Signer public key is unavailable');
   }
   const signatureValid = await verifyPayload(
-    owner.publicKeyJwk,
+    signer.publicKeyJwk,
     canonicalKeyRotatePayload({
       roomId: packet.roomId,
       senderId: packet.senderId,
@@ -1551,6 +1763,37 @@ export function applyKeyRotation(
   const nextPending = options?.pendingAckIds?.filter(
     (id) => id !== rotation.removedMemberId && room.members[id]?.status === 'active',
   );
+  const nextMembers = target
+    ? {
+        ...room.members,
+        [rotation.removedMemberId]: {
+          ...target,
+          role: 'member' as const,
+          status: 'removed' as const,
+          removedEpoch: rotation.newEpoch,
+          presence: 'offline' as const,
+        },
+      }
+    : room.members;
+  const nextDelegations = target && room.adminDelegations?.[target.id]
+    ? {
+        ...room.adminDelegations,
+        [target.id]: {
+          ...room.adminDelegations[target.id],
+          permissions: [] as AdminPermission[],
+          status: 'revoked' as const,
+        },
+      }
+    : room.adminDelegations;
+  const nextRevokedVersions = target
+    ? {
+        ...(room.revokedDelegationVersions ?? {}),
+        [target.id]: Math.max(
+          room.revokedDelegationVersions?.[target.id] ?? 0,
+          room.adminDelegations?.[target.id]?.version ?? 0,
+        ),
+      }
+    : room.revokedDelegationVersions;
   return {
     ...room,
     currentEpoch: rotation.newEpoch,
@@ -1565,17 +1808,9 @@ export function applyKeyRotation(
         createdAtMs: nowMs,
       },
     },
-    members: target
-      ? {
-          ...room.members,
-          [rotation.removedMemberId]: {
-            ...target,
-            status: 'removed',
-            removedEpoch: rotation.newEpoch,
-            presence: 'offline',
-          },
-        }
-      : room.members,
+    members: nextMembers,
+    ...(nextDelegations ? { adminDelegations: nextDelegations } : {}),
+    ...(nextRevokedVersions ? { revokedDelegationVersions: nextRevokedVersions } : {}),
     ...(options?.packet
       ? {
           rotationHistory: {
@@ -1642,20 +1877,14 @@ export async function verifyKeyRotateAckPacket(params: {
     return false;
   }
   if (packet.roomId !== room.roomId) return false;
-  if (packet.targetId !== room.ownerId) return false;
-  if (packet.senderId === room.ownerId) return false;
+  if (packet.senderId === packet.targetId) return false;
   if (packet.epoch > room.currentEpoch) return false;
-
-  const owner = room.members[room.ownerId];
-  if (!owner || owner.role !== 'owner' || owner.status !== 'active') {
-    return false;
-  }
 
   const rotation = room.rotationHistory?.[packet.epoch];
   if (
     !rotation ||
     rotation.roomId !== room.roomId ||
-    rotation.senderId !== room.ownerId ||
+    rotation.senderId !== packet.targetId ||
     rotation.newEpoch !== packet.epoch
   ) {
     return false;
@@ -1708,7 +1937,6 @@ export function markRotationAcked(
   if (
     !rotation ||
     rotation.roomId !== room.roomId ||
-    rotation.senderId !== room.ownerId ||
     rotation.newEpoch !== epoch ||
     rotation.removedMemberId === memberId ||
     !Object.prototype.hasOwnProperty.call(rotation.wrappedKeys, memberId)
@@ -1755,20 +1983,21 @@ export function getCatchUpPacketsForPeer(
 ): Array<MemberJoinedPacket | KeyRotatePacket> {
   const peer = room.members[peerId];
   if (!peer || peer.status !== 'active') return [];
-  if (!Number.isSafeInteger(peerEpoch) || peerEpoch < 0 || peerEpoch >= room.currentEpoch) {
+  if (!Number.isSafeInteger(peerEpoch) || peerEpoch < 0 || peerEpoch > room.currentEpoch) {
     return [];
   }
 
   const out: Array<MemberJoinedPacket | KeyRotatePacket> = [];
   if (room.memberAnnouncements) {
-    for (const announcement of Object.values(room.memberAnnouncements)) {
-      if (announcement.member.id !== peerId && announcement.member.id !== room.ownerId) {
-        out.push(announcement);
-      }
+    const sortedAnnouncements = Object.values(room.memberAnnouncements)
+      .filter((a) => a.member.id !== peerId && a.member.id !== room.ownerId)
+      .sort((a, b) => a.member.joinedEpoch - b.member.joinedEpoch || a.member.id.localeCompare(b.member.id));
+    for (const announcement of sortedAnnouncements) {
+      out.push(announcement);
     }
   }
 
-  if (room.rotationHistory) {
+  if (peerEpoch < room.currentEpoch && room.rotationHistory) {
     const startEpoch = Math.max(peerEpoch + 1, peer.joinedEpoch + 1);
     for (let ep = startEpoch; ep <= room.currentEpoch; ep += 1) {
       const rot = room.rotationHistory[ep];
@@ -1799,7 +2028,6 @@ export function getPendingRotationPacketsForRetry(room: RoomData): KeyRotatePack
     if (
       !rot ||
       rot.roomId !== room.roomId ||
-      rot.senderId !== room.ownerId ||
       rot.newEpoch !== ep
     ) {
       continue;
@@ -1817,14 +2045,19 @@ export function getPendingRotationPacketsForRetry(room: RoomData): KeyRotatePack
   return packets;
 }
 
-/** Builds an owner-signed member announcement for existing members. */
+/** Builds an owner- or admin-signed member announcement for existing members. */
 export async function buildMemberJoinedPacket(params: {
   room: RoomData;
   senderIdentity: LocalIdentity;
   member: Member;
 }): Promise<MemberJoinedPacket> {
-  if (params.room.ownerId !== params.senderIdentity.authorId) {
-    throw new Error('Only the room owner can announce members');
+  const auth = await verifyRoomDelegationAuthority({
+    room: params.room,
+    actorId: params.senderIdentity.authorId,
+    requiredPermission: 'manage_join_requests',
+  });
+  if (!auth.ok) {
+    throw new Error('Only the room owner or a delegated Admin can announce members');
   }
   if (!isValidEcP256PublicJwk(params.member.publicKeyJwk)) {
     throw new Error('Member has no valid public key');
@@ -1850,7 +2083,7 @@ export async function buildMemberJoinedPacket(params: {
   };
 }
 
-/** Verifies an owner-signed member announcement and binds the member id to its key. */
+/** Verifies an owner- or delegated-admin-signed member announcement and binds the member id to its key. */
 export async function verifyMemberJoined(params: {
   room: RoomData;
   packet: MemberJoinedPacket;
@@ -1859,15 +2092,16 @@ export async function verifyMemberJoined(params: {
   if (packet.roomId !== room.roomId) {
     throw new Error('Member announcement is for a different room');
   }
-  if (packet.senderId !== room.ownerId) {
-    throw new Error('Member announcement is not from the room owner');
-  }
-  const owner = room.members[packet.senderId];
-  if (!owner || owner.status !== 'active' || !isValidEcP256PublicJwk(owner.publicKeyJwk)) {
-    throw new Error('Owner public key is unavailable');
+  const auth = await verifyRoomDelegationAuthority({
+    room,
+    actorId: packet.senderId,
+    requiredPermission: 'manage_join_requests',
+  });
+  if (!auth.ok || !auth.actorMember.publicKeyJwk) {
+    throw new Error('Member announcement sender lacks join management authority');
   }
   const signatureValid = await verifyPayload(
-    owner.publicKeyJwk,
+    auth.actorMember.publicKeyJwk,
     canonicalMemberJoinedPayload({
       roomId: packet.roomId,
       senderId: packet.senderId,
@@ -1908,4 +2142,277 @@ export function createSyncRequest(params: {
     roomId: params.roomId,
     ...(params.currentEpoch !== undefined ? { currentEpoch: params.currentEpoch } : {}),
   };
+}
+
+function canonicalAdminActionPayload(params: {
+  roomId: RoomId;
+  senderId: AuthorId;
+  action: string;
+  targetMemberId: AuthorId;
+  joinRequestId?: string;
+  targetRole?: string;
+  epoch: Epoch;
+}): string {
+  return (
+    ADMIN_ACTION_DOMAIN +
+    stableStringify({
+      roomId: params.roomId,
+      senderId: params.senderId,
+      action: params.action,
+      targetMemberId: params.targetMemberId,
+      joinRequestId: params.joinRequestId ?? null,
+      targetRole: params.targetRole ?? null,
+      epoch: params.epoch,
+    })
+  );
+}
+
+/** Creates an owner-signed admin delegation packet (monotonic version prevents rollback). */
+export async function createAdminDelegationPacket(params: {
+  senderIdentity: LocalIdentity;
+  room: RoomData;
+  adminId: AuthorId;
+  permissions: AdminPermission[];
+  expiresAtMs?: number;
+}): Promise<AdminDelegationPacket> {
+  if (params.senderIdentity.authorId !== params.room.ownerId) {
+    throw new Error('Only the room owner can create admin delegations');
+  }
+  if (params.adminId === params.room.ownerId) {
+    throw new Error('Cannot assign admin delegation to the room owner');
+  }
+  const admin = params.room.members[params.adminId];
+  if (!admin || admin.status !== 'active') {
+    throw new Error('Admin candidate is not an active member');
+  }
+  const cleanPerms = Array.from(new Set(params.permissions)).sort() as AdminPermission[];
+  const now = Date.now();
+  const issuedAtMs = now;
+  const expiresAtMs = params.expiresAtMs ?? 0;
+  if (expiresAtMs !== 0 && expiresAtMs <= now) {
+    throw new Error('Delegation expiry must be in the future');
+  }
+  const prevMaxVersion = Math.max(
+    params.room.adminDelegations?.[params.adminId]?.version ?? 0,
+    params.room.revokedDelegationVersions?.[params.adminId] ?? 0,
+  );
+  const version = prevMaxVersion + 1;
+  const action: 'grant' | 'revoke' = cleanPerms.length === 0 ? 'revoke' : 'grant';
+  const canonical = canonicalAdminDelegationPayload({
+    roomId: params.room.roomId,
+    senderId: params.senderIdentity.authorId,
+    adminId: params.adminId,
+    permissions: cleanPerms,
+    issuedAtMs,
+    expiresAtMs,
+    version,
+  });
+  const signatureHex = await signPayload(params.senderIdentity.privateKeyJwk, canonical);
+  return {
+    type: 'admin_delegation',
+    senderId: params.senderIdentity.authorId,
+    roomId: params.room.roomId,
+    adminId: params.adminId,
+    permissions: cleanPerms,
+    action,
+    version,
+    issuedAtMs,
+    expiresAtMs,
+    signatureHex,
+    epoch: params.room.currentEpoch,
+  };
+}
+
+/** Creates an owner-signed revocation packet bumping delegation version to invalidate prior delegations offline. */
+export async function createRevokeAdminDelegationPacket(params: {
+  senderIdentity: LocalIdentity;
+  room: RoomData;
+  adminId: AuthorId;
+}): Promise<AdminDelegationPacket> {
+  return createAdminDelegationPacket({
+    senderIdentity: params.senderIdentity,
+    room: params.room,
+    adminId: params.adminId,
+    permissions: [],
+    expiresAtMs: 0,
+  });
+}
+
+/** Verifies an owner-signed admin delegation or revocation packet with anti-rollback checks. */
+export async function verifyAdminDelegationPacket(params: {
+  room: RoomData;
+  packet: AdminDelegationPacket;
+}): Promise<AdminDelegation> {
+  const { room, packet } = params;
+  if (packet.roomId !== room.roomId) {
+    throw new Error('Admin delegation is for a different room');
+  }
+  if (packet.senderId !== room.ownerId) {
+    throw new Error('Admin delegation is not from the room owner');
+  }
+  if (packet.adminId === room.ownerId) {
+    throw new Error('Cannot alter owner role via admin delegation');
+  }
+  const owner = room.members[packet.senderId];
+  if (!owner || owner.status !== 'active' || !isValidEcP256PublicJwk(owner.publicKeyJwk)) {
+    throw new Error('Owner public key is unavailable');
+  }
+  const derivedOwner = await deriveAuthorId(owner.publicKeyJwk);
+  if (derivedOwner !== packet.senderId) {
+    throw new Error('Owner identity binding mismatch');
+  }
+  const now = Date.now();
+  if (packet.issuedAtMs > now + 60_000) {
+    throw new Error('Delegation timestamp is in the future');
+  }
+  if (packet.expiresAtMs !== 0 && packet.expiresAtMs <= now) {
+    throw new Error('Delegation has expired');
+  }
+  const version = packet.version ?? 1;
+  const minRevoked = room.revokedDelegationVersions?.[packet.adminId] ?? 0;
+  const currentVersion = room.adminDelegations?.[packet.adminId]?.version ?? 0;
+  if (version <= minRevoked || version < currentVersion) {
+    throw new Error('Stale or revoked admin delegation version rejected');
+  }
+  const cleanPerms = Array.from(new Set(packet.permissions)).sort() as AdminPermission[];
+  const signatureValid = await verifyPayload(
+    owner.publicKeyJwk,
+    canonicalAdminDelegationPayload({
+      roomId: packet.roomId,
+      senderId: packet.senderId,
+      adminId: packet.adminId,
+      permissions: cleanPerms,
+      issuedAtMs: packet.issuedAtMs,
+      expiresAtMs: packet.expiresAtMs,
+      version,
+    }),
+    packet.signatureHex,
+  );
+  if (!signatureValid) {
+    throw new Error('Admin delegation signature is invalid');
+  }
+  const isRevoke = packet.action === 'revoke' || cleanPerms.length === 0;
+  return {
+    adminId: packet.adminId,
+    permissions: isRevoke ? [] : cleanPerms,
+    version,
+    issuedAtMs: packet.issuedAtMs,
+    expiresAtMs: packet.expiresAtMs,
+    ownerSignatureHex: packet.signatureHex,
+    ownerFingerprint: await computePublicKeyFingerprint(owner.publicKeyJwk),
+    status: isRevoke ? 'revoked' : 'active',
+  };
+}
+
+function requiredPermissionForAdminAction(
+  action: AdminActionPacket['action'],
+): AdminPermission {
+  switch (action) {
+    case 'approve_join':
+    case 'reject_join':
+      return 'manage_join_requests';
+    case 'promote_member':
+      return 'promote_member';
+    case 'demote_admin':
+      return 'demote_admin';
+    case 'remove_member':
+      return 'remove_member';
+    case 'rotate_keys':
+      return 'rotate_keys';
+  }
+}
+
+/** Creates an admin-signed action packet (only when sender holds active Host-signed authority). */
+export async function createAdminActionPacket(params: {
+  senderIdentity: LocalIdentity;
+  room: RoomData;
+  action: AdminActionPacket['action'];
+  targetMemberId: AuthorId;
+  joinRequestId?: string;
+  targetRole?: 'admin';
+}): Promise<AdminActionPacket> {
+  const requiredPermission = requiredPermissionForAdminAction(params.action);
+  const auth = await verifyRoomDelegationAuthority({
+    room: params.room,
+    actorId: params.senderIdentity.authorId,
+    requiredPermission,
+  });
+  if (!auth.ok || (!auth.isOwner && !auth.delegation)) {
+    throw new Error(auth.ok ? 'Missing delegation' : auth.error);
+  }
+  if (params.action === 'promote_member' && params.targetRole !== 'admin') {
+    throw new Error('promote_member action requires targetRole: admin');
+  }
+  const target = params.room.members[params.targetMemberId];
+  if (!target || target.status !== 'active') {
+    throw new Error('Target member is not active');
+  }
+  if (params.targetMemberId === params.room.ownerId) {
+    throw new Error('Cannot perform admin action on the room owner');
+  }
+  const canonical = canonicalAdminActionPayload({
+    roomId: params.room.roomId,
+    senderId: params.senderIdentity.authorId,
+    action: params.action,
+    targetMemberId: params.targetMemberId,
+    joinRequestId: params.joinRequestId,
+    targetRole: params.targetRole,
+    epoch: params.room.currentEpoch,
+  });
+  const signatureHex = await signPayload(params.senderIdentity.privateKeyJwk, canonical);
+  return {
+    type: 'admin_action',
+    senderId: params.senderIdentity.authorId,
+    roomId: params.room.roomId,
+    action: params.action,
+    targetMemberId: params.targetMemberId,
+    joinRequestId: params.joinRequestId,
+    targetRole: params.targetRole,
+    epoch: params.room.currentEpoch,
+    signatureHex,
+  };
+}
+
+/** Verifies an admin-signed action packet and enforces Owner/Admin role invariants. */
+export async function verifyAdminActionPacket(params: {
+  room: RoomData;
+  packet: AdminActionPacket;
+}): Promise<{ delegation: AdminDelegation; target: Member }> {
+  const { room, packet } = params;
+  if (packet.roomId !== room.roomId) {
+    throw new Error('Admin action is for a different room');
+  }
+  if (packet.targetMemberId === room.ownerId) {
+    throw new Error('Cannot perform admin action on the room owner');
+  }
+  const requiredPermission = requiredPermissionForAdminAction(packet.action);
+  const auth = await verifyRoomDelegationAuthority({
+    room,
+    actorId: packet.senderId,
+    requiredPermission,
+  });
+  if (!auth.ok || !auth.delegation || !auth.actorMember.publicKeyJwk) {
+    throw new Error(auth.ok ? 'Missing admin delegation' : auth.error);
+  }
+  const signatureValid = await verifyPayload(
+    auth.actorMember.publicKeyJwk,
+    canonicalAdminActionPayload({
+      roomId: packet.roomId,
+      senderId: packet.senderId,
+      action: packet.action,
+      targetMemberId: packet.targetMemberId,
+      joinRequestId: packet.joinRequestId,
+      targetRole: packet.targetRole,
+      epoch: packet.epoch,
+    }),
+    packet.signatureHex,
+  );
+  if (!signatureValid) {
+    throw new Error('Admin action signature is invalid');
+  }
+  const target = room.members[packet.targetMemberId];
+  if (!target || target.status !== 'active') {
+    throw new Error('Target member is not active');
+  }
+  return { delegation: auth.delegation, target };
 }

@@ -431,7 +431,7 @@ export class PeerEndpointDirectory {
     expectedEndpointByAuthor?: ReadonlyMap<string, string>;
     roomTagToRoomId?: ReadonlyMap<string, string>;
     nowMs?: number;
-  }): { accepted: boolean; candidate?: PeerP2pCandidate; reason?: string } {
+  }): { accepted: boolean; candidate?: PeerP2pCandidate; changed?: boolean; reason?: string } {
     const nowMs = params.nowMs ?? Date.now();
     const ann = params.announcement;
 
@@ -483,7 +483,10 @@ export class PeerEndpointDirectory {
       return { accepted: false, reason: 'replayed_nonce' };
     }
 
-    const directAddrs = sanitizeDirectSocketAddrs(ann.directAddrs);
+    const directAddrs = sanitizeDirectSocketAddrs([
+      ...(Array.isArray(ann.directAddrs) ? ann.directAddrs : []),
+      ...(ann.relayedAddr ? [ann.relayedAddr] : []),
+    ]);
     const resolvedRoomIds: string[] = [];
     if (params.roomTagToRoomId && Array.isArray(ann.roomTags)) {
       for (const tag of ann.roomTags) {
@@ -494,6 +497,13 @@ export class PeerEndpointDirectory {
 
     const sameEndpoint = existing?.endpointId === endpointId;
     const mergedAddrs = directAddrs;
+    const nextRelayUrl = relayUrl ?? (sameEndpoint ? existing?.relayUrl : undefined);
+    const changed =
+      !existing ||
+      !sameEndpoint ||
+      existing.relayUrl !== nextRelayUrl ||
+      existing.directAddrs.length !== mergedAddrs.length ||
+      existing.directAddrs.some((addr, idx) => addr !== mergedAddrs[idx]);
 
     this.seenNonces.set(nonceKey, {
       issuedAtMs: ann.issuedAtMs,
@@ -503,7 +513,7 @@ export class PeerEndpointDirectory {
     const candidate: PeerP2pCandidate = {
       authorId: ann.authorId,
       endpointId,
-      relayUrl: relayUrl ?? (sameEndpoint ? existing?.relayUrl : undefined),
+      relayUrl: nextRelayUrl,
       directAddrs: mergedAddrs,
       roomIds: Array.from(
         new Set([...(sameEndpoint ? existing?.roomIds ?? [] : []), ...resolvedRoomIds]),
@@ -515,7 +525,7 @@ export class PeerEndpointDirectory {
       expiresAtMs: ann.expiresAtMs,
     };
     this.peers.set(ann.authorId, candidate);
-    return { accepted: true, candidate };
+    return { accepted: true, candidate, changed };
   }
 
   getCandidate(authorId: string, nowMs: number = Date.now()): PeerP2pCandidate | undefined {

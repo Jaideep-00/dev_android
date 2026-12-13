@@ -376,3 +376,44 @@ export function getMessagesDueForRetry(
     .sort((a, b) => a.sequence - b.sequence)
     .slice(0, Math.max(0, Math.min(maxBatch, MAX_RETRY_BATCH)));
 }
+
+/**
+ * Re-arms unacknowledged local-authored outbox messages when connectivity returns
+ * or a peer reconnects, so offline messages queued past the tight retry cap
+ * resume delivery automatically without user intervention.
+ */
+export function requeueUnackedMessagesOnReconnect(
+  room: RoomData,
+  localAuthorId: AuthorId,
+  nowMs: number = Date.now(),
+): { room: RoomData; requeuedIds: string[] } {
+  const selfMember = room.members[localAuthorId];
+  if (!selfMember || selfMember.status !== 'active') {
+    return { room, requeuedIds: [] };
+  }
+  const requeuedIds: string[] = [];
+  const nextMessages = { ...room.messages };
+  for (const [id, msg] of Object.entries(room.messages)) {
+    if (msg.authorId !== localAuthorId || msg.epoch !== room.currentEpoch) continue;
+    const ackedCount = Array.isArray(msg.ackedBy) ? msg.ackedBy.length : 0;
+    if (ackedCount > 0) continue;
+    if (msg.deliveryStatus === 'failed' || (msg.deliveryStatus === 'pending' && (msg.retryCount ?? 0) > MAX_AUTO_RETRY_ATTEMPTS)) {
+      const updated: Message = {
+        ...msg,
+        deliveryStatus: 'pending',
+        retryCount: 0,
+        nextRetryAtMs: nowMs,
+      };
+      delete updated.deliveryError;
+      nextMessages[id] = updated;
+      requeuedIds.push(id);
+    }
+  }
+  if (requeuedIds.length === 0) {
+    return { room, requeuedIds: [] };
+  }
+  return {
+    room: { ...room, messages: nextMessages },
+    requeuedIds,
+  };
+}

@@ -1,46 +1,84 @@
 import {
   computePublicKeyFingerprint,
+  deriveAuthorId,
   parsePublicKeyFingerprint,
   signPayload,
   verifyPayload,
 } from './crypto';
 import { formatGroupedCode, parseJoinCode } from './joinCode';
+import { canonicalAdminDelegationPayload } from './messageAuth';
+import type { LocalIdentity, RoomData } from './types';
 
 export const QR_INVITE_DEFAULT_TTL_MS = 15 * 60_000;
 export const QR_INVITE_MAX_TTL_MS = 7 * 24 * 60 * 60_000;
-const MAX_QR_INVITE_URI_LEN = 900;
+const MAX_QR_INVITE_URI_LEN = 1200;
+
+export interface QrAdminDelegationProof {
+  version: number;
+  permissions: string[];
+  issuedAtMs: number;
+  expiresAtMs: number;
+  ownerSignatureHex: string;
+  ownerPublicKeyJwk: JsonWebKey;
+}
 
 export interface RoomInvitePayload {
   uri: string;
   protocolVersion?: 1 | 2;
   canonicalCode: string;
   groupedCode: string;
+  roomId?: string;
   hostFingerprint: string;
+  inviterRole?: 'owner' | 'admin';
   inviterName?: string;
+  inviteId?: string;
   expiresAtMs?: number;
   roomName?: string;
   hostAddr?: string;
   hostEndpointId?: string;
   hostRelayUrl?: string;
+  rendezvousServer?: string;
 }
 
 export interface ParsedRoomInvite {
   protocolVersion: 1 | 2;
   canonicalCode: string;
   groupedCode: string;
+  roomId?: string;
   hostFingerprint: string | null;
+  inviterRole?: 'owner' | 'admin';
   inviterName?: string;
+  inviteId?: string;
+  inviteToken?: string;
   expiresAtMs?: number;
   signatureValid?: boolean;
+  delegationValid?: boolean;
   inviterPublicKeyJwk?: JsonWebKey;
+  ownerPublicKeyJwk?: JsonWebKey;
+  delegatedPermissions?: string[];
+  delegationVersion?: number;
+  delegationIssuedAtMs?: number;
+  delegationExpiresAtMs?: number;
+  delegationSignatureHex?: string;
   roomName?: string;
   hostAddr?: string;
   hostEndpointId?: string;
   hostRelayUrl?: string;
+  rendezvousServer?: string;
   fromQrUri: boolean;
 }
 
-const FORBIDDEN_SECRET_FIELDS = ['keyBase64', 'roomKey', 'privateKeyJwk', '"keys"', '&keys='];
+const FORBIDDEN_SECRET_FIELDS = [
+  'keyBase64',
+  'roomKey',
+  'privateKeyJwk',
+  '"keys"',
+  '&keys=',
+  'wrappedKey',
+  'passphrase',
+  'turnPassword',
+  'password=',
+];
 
 function bytesToBase64Url(bytes: Uint8Array): string {
   let bin = '';
@@ -79,27 +117,81 @@ function bytesToHex(bytes: Uint8Array): string {
     .join('');
 }
 
+function randomInviteNonce(): string {
+  const buf = new Uint8Array(6);
+  crypto.getRandomValues(buf);
+  return bytesToHex(buf);
+}
+
+function validateSafeRoomId(raw: string | null | undefined): string | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  return /^[a-zA-Z0-9_-]{8,64}$/.test(trimmed) ? trimmed : undefined;
+}
+
+function validateSafeInviteId(raw: string | null | undefined): string | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  return /^[A-Za-z0-9_-]{6,32}$/.test(trimmed) ? trimmed : undefined;
+}
+
+export function validateSafeRendezvousHint(raw: string | null | undefined): string | undefined {
+  if (!raw) return undefined;
+  let candidate = raw.trim();
+  if (!candidate || candidate.length > 256 || /[\s\x00-\x1f\x7f]/.test(candidate)) return undefined;
+  if (candidate.startsWith('https://')) {
+    candidate = candidate.slice('https://'.length).replace(/\/+$/, '');
+  } else if (candidate.includes('://')) {
+    return undefined;
+  }
+  if (!candidate || candidate.includes('/') || candidate.includes('@') || candidate.includes('?')) {
+    return undefined;
+  }
+  const v6 = /^\[([0-9a-fA-F:]+)\]:(\d{1,5})$/.exec(candidate);
+  if (v6) {
+    const port = Number(v6[2]);
+    return port >= 1 && port <= 65535 ? `[${v6[1]}]:${port}` : undefined;
+  }
+  const idx = candidate.lastIndexOf(':');
+  if (idx <= 0) return undefined;
+  const host = candidate.slice(0, idx);
+  const port = Number(candidate.slice(idx + 1));
+  if (!/^[a-zA-Z0-9.-]+$/.test(host) || !Number.isInteger(port) || port < 1 || port > 65535) {
+    return undefined;
+  }
+  if (host === '0.0.0.0') return undefined;
+  return `${host}:${port}`;
+}
+
 function canonicalSignedQrPayload(params: {
   protocolVersion: 2;
   canonicalCode: string;
+  roomId?: string;
   hostFingerprint: string;
+  inviterRole?: 'owner' | 'admin';
   inviterName: string;
   expiresAtMs: number;
+  inviteId?: string;
   roomName?: string;
   hostAddr?: string;
   hostEndpointId?: string;
   hostRelayUrl?: string;
+  rendezvousServer?: string;
 }): string {
   return `devchat:qr-invite:v2:${JSON.stringify([
     params.protocolVersion,
     params.canonicalCode,
+    params.roomId ?? '',
     params.hostFingerprint,
+    params.inviterRole ?? 'owner',
     params.inviterName,
     params.expiresAtMs,
+    params.inviteId ?? '',
     params.roomName ?? '',
     params.hostAddr ?? '',
     params.hostEndpointId ?? '',
     params.hostRelayUrl ?? '',
+    params.rendezvousServer ?? '',
   ])}`;
 }
 
@@ -128,13 +220,25 @@ export function validateSafeEndpointId(raw: string | null | undefined): string |
 export function validateSafeRelayUrl(raw: string | null | undefined): string | undefined {
   if (!raw) return undefined;
   const trimmed = raw.trim();
-  if (trimmed.length > 256 || /[\s\x00-\x1f\x7f]/.test(trimmed)) return undefined;
+  if (trimmed.length > 256 || /[\s\x00-\x1f\x7f]/.test(trimmed) || trimmed.includes('@')) {
+    return undefined;
+  }
   try {
     const parsed = new URL(trimmed);
-    if (parsed.protocol !== 'https:' || parsed.username !== '' || parsed.password !== '') {
+    const allowedProto =
+      parsed.protocol === 'https:' ||
+      parsed.protocol === 'turn:' ||
+      parsed.protocol === 'turns:';
+    if (!allowedProto || parsed.username !== '' || parsed.password !== '') {
       return undefined;
     }
     if (parsed.search !== '' || parsed.hash !== '') return undefined;
+    if (parsed.protocol === 'turn:' || parsed.protocol === 'turns:') {
+      // Non-special schemes place host:port in opaque pathname.
+      if (!/^[a-zA-Z0-9._:[\]-]+$/.test(parsed.pathname) || !parsed.pathname.includes(':')) {
+        return undefined;
+      }
+    }
     return trimmed;
   } catch {
     return undefined;
@@ -143,16 +247,18 @@ export function validateSafeRelayUrl(raw: string | null | undefined): string | u
 
 /**
  * Builds a `devchat://join?...` invitation URI containing ONLY the short-lived
- * join code, host SHA-256 public-key fingerprint, and optional room label/LAN/P2P hints.
+ * join code, host SHA-256 public-key fingerprint, and optional room/LAN/P2P hints.
  * Never includes plaintext room encryption keys or private identity material.
  */
 export function createRoomInviteUri(params: {
   joinCode: string;
   hostFingerprint: string;
+  roomId?: string;
   roomName?: string;
   hostAddr?: string;
   hostEndpointId?: string;
   hostRelayUrl?: string;
+  rendezvousServer?: string;
 }): RoomInvitePayload {
   const parsedCode = parseJoinCode(params.joinCode);
   if (!parsedCode.ok) {
@@ -167,6 +273,10 @@ export function createRoomInviteUri(params: {
   query.set('code', parsedCode.grouped);
   query.set('fp', fp);
 
+  const safeRoomId = validateSafeRoomId(params.roomId);
+  if (safeRoomId) {
+    query.set('rid', safeRoomId);
+  }
   const safeName = cleanSafeText(params.roomName ?? null, 24);
   if (safeName) {
     query.set('name', safeName);
@@ -183,36 +293,48 @@ export function createRoomInviteUri(params: {
   if (safeRelay) {
     query.set('relay', safeRelay);
   }
+  const safeRv = validateSafeRendezvousHint(params.rendezvousServer);
+  if (safeRv) {
+    query.set('rv', safeRv);
+  }
 
   return {
     uri: `devchat://join?${query.toString()}`,
     protocolVersion: 1,
     canonicalCode: parsedCode.canonical,
     groupedCode: parsedCode.grouped,
+    ...(safeRoomId ? { roomId: safeRoomId } : {}),
     hostFingerprint: fp,
     ...(safeName ? { roomName: safeName } : {}),
     ...(safeAddr ? { hostAddr: safeAddr } : {}),
     ...(safeEid ? { hostEndpointId: safeEid } : {}),
     ...(safeRelay ? { hostRelayUrl: safeRelay } : {}),
+    ...(safeRv ? { rendezvousServer: safeRv } : {}),
   };
 }
 
 /**
- * Builds a signed v2 `devchat://join?...` invitation URI containing the join code,
- * protocol version, expiry timestamp, inviter identity, host SHA-256 fingerprint,
- * and ECDSA P-256 signature. Never embeds plaintext room keys or private keys.
+ * Builds a signed v2 `devchat://join?...` invitation URI generated by the Host
+ * (`owner`) or a delegated Admin (`admin` with `generate_invites` permission).
+ * Contains room ID, owner fingerprint, inviter signature, expiry, nonce, and
+ * optional rendezvous/relay/LAN hints. Never embeds plaintext room keys or private keys.
  */
 export async function createSignedRoomInviteUri(params: {
   joinCode: string;
+  roomId?: string;
   hostFingerprint: string;
   hostPublicKeyJwk: JsonWebKey;
   hostPrivateKeyJwk: JsonWebKey;
+  inviterRole?: 'owner' | 'admin';
+  adminDelegation?: QrAdminDelegationProof;
   inviterName: string;
+  inviteId?: string;
   expiresAtMs?: number;
   roomName?: string;
   hostAddr?: string;
   hostEndpointId?: string;
   hostRelayUrl?: string;
+  rendezvousServer?: string;
 }): Promise<RoomInvitePayload & { protocolVersion: 2; inviterName: string; expiresAtMs: number }> {
   const parsedCode = parseJoinCode(params.joinCode);
   if (!parsedCode.ok) {
@@ -222,32 +344,61 @@ export async function createSignedRoomInviteUri(params: {
   if (!fp) {
     throw new Error('Valid 64-character host public-key fingerprint is required.');
   }
-  const computedFp = await computePublicKeyFingerprint(params.hostPublicKeyJwk);
-  if (computedFp !== fp) {
-    throw new Error('Host public key does not match host fingerprint.');
-  }
-  const inviterName = cleanSafeText(params.inviterName, 24) ?? 'Host';
+  const role: 'owner' | 'admin' = params.inviterRole ?? 'owner';
+  const safeRoomId = validateSafeRoomId(params.roomId);
   const now = Date.now();
   const rawExp = params.expiresAtMs ?? now + QR_INVITE_DEFAULT_TTL_MS;
   if (!Number.isSafeInteger(rawExp) || rawExp <= now || rawExp - now > QR_INVITE_MAX_TTL_MS) {
     throw new Error('QR invite expiry timestamp is out of bounds.');
   }
 
+  if (role === 'owner') {
+    const computedFp = await computePublicKeyFingerprint(params.hostPublicKeyJwk);
+    if (computedFp !== fp) {
+      throw new Error('Host public key does not match host fingerprint.');
+    }
+  } else {
+    if (!safeRoomId) {
+      throw new Error('Valid room ID is required for delegated Admin QR invitations.');
+    }
+    const proof = params.adminDelegation;
+    if (!proof) {
+      throw new Error('Admin delegation proof is required to generate an Admin QR invitation.');
+    }
+    if (!proof.permissions.includes('generate_invites')) {
+      throw new Error('Admin lacks generate_invites permission.');
+    }
+    if (proof.expiresAtMs !== 0 && proof.expiresAtMs <= now) {
+      throw new Error('Admin delegation has expired.');
+    }
+    const ownerFp = await computePublicKeyFingerprint(proof.ownerPublicKeyJwk);
+    if (ownerFp !== fp) {
+      throw new Error('Delegation owner public key does not match host fingerprint.');
+    }
+  }
+
+  const inviterName = cleanSafeText(params.inviterName, 24) ?? (role === 'owner' ? 'Host' : 'Admin');
+  const inviteId = validateSafeInviteId(params.inviteId) ?? randomInviteNonce();
   const safeName = cleanSafeText(params.roomName ?? null, 24);
   const safeAddr = validateSafeHostAddr(params.hostAddr ?? null);
   const safeEid = validateSafeEndpointId(params.hostEndpointId);
   const safeRelay = validateSafeRelayUrl(params.hostRelayUrl);
+  const safeRv = validateSafeRendezvousHint(params.rendezvousServer);
 
   const canonical = canonicalSignedQrPayload({
     protocolVersion: 2,
     canonicalCode: parsedCode.canonical,
+    roomId: safeRoomId,
     hostFingerprint: fp,
+    inviterRole: role,
     inviterName,
     expiresAtMs: rawExp,
+    inviteId,
     roomName: safeName,
     hostAddr: safeAddr,
     hostEndpointId: safeEid,
     hostRelayUrl: safeRelay,
+    rendezvousServer: safeRv,
   });
   const sigHex = await signPayload(params.hostPrivateKeyJwk, canonical);
   const sigB64u = bytesToBase64Url(hexToBytes(sigHex));
@@ -255,29 +406,47 @@ export async function createSignedRoomInviteUri(params: {
   const query = new URLSearchParams();
   query.set('v', '2');
   query.set('code', parsedCode.grouped);
+  if (safeRoomId) query.set('rid', safeRoomId);
   query.set('fp', fp);
+  if (role === 'admin') query.set('role', 'admin');
   query.set('inv', inviterName);
   query.set('exp', String(rawExp));
+  query.set('jti', inviteId);
   query.set('px', params.hostPublicKeyJwk.x!);
   query.set('py', params.hostPublicKeyJwk.y!);
   query.set('sig', sigB64u);
+  if (role === 'admin' && params.adminDelegation) {
+    const d = params.adminDelegation;
+    query.set('opx', d.ownerPublicKeyJwk.x!);
+    query.set('opy', d.ownerPublicKeyJwk.y!);
+    query.set('dv', String(d.version || 1));
+    query.set('di', String(d.issuedAtMs));
+    query.set('de', String(d.expiresAtMs));
+    query.set('dp', Array.from(new Set(d.permissions)).sort().join(','));
+    query.set('ds', bytesToBase64Url(hexToBytes(d.ownerSignatureHex)));
+  }
   if (safeName) query.set('name', safeName);
   if (safeAddr) query.set('addr', safeAddr);
   if (safeEid) query.set('eid', safeEid);
   if (safeRelay) query.set('relay', safeRelay);
+  if (safeRv) query.set('rv', safeRv);
 
   return {
     uri: `devchat://join?${query.toString()}`,
     protocolVersion: 2,
     canonicalCode: parsedCode.canonical,
     groupedCode: parsedCode.grouped,
+    ...(safeRoomId ? { roomId: safeRoomId } : {}),
     hostFingerprint: fp,
+    inviterRole: role,
     inviterName,
+    inviteId,
     expiresAtMs: rawExp,
     ...(safeName ? { roomName: safeName } : {}),
     ...(safeAddr ? { hostAddr: safeAddr } : {}),
     ...(safeEid ? { hostEndpointId: safeEid } : {}),
     ...(safeRelay ? { hostRelayUrl: safeRelay } : {}),
+    ...(safeRv ? { rendezvousServer: safeRv } : {}),
   };
 }
 
@@ -330,6 +499,15 @@ export function parseRoomInviteInput(
       return { ok: false, error: `Invalid join code in QR invite: ${parsedCode.error}` };
     }
 
+    const rawRid = url.searchParams.get('rid');
+    let roomId: string | undefined;
+    if (rawRid !== null && rawRid.trim() !== '') {
+      roomId = validateSafeRoomId(rawRid);
+      if (!roomId) {
+        return { ok: false, error: 'Malformed room ID in QR invite.' };
+      }
+    }
+
     const rawFp = url.searchParams.get('fp');
     let fp: string | null = null;
     if (rawFp !== null && rawFp.trim() !== '') {
@@ -342,7 +520,14 @@ export function parseRoomInviteInput(
       }
     }
 
+    const rawRole = url.searchParams.get('role');
+    if (rawRole !== null && rawRole !== 'owner' && rawRole !== 'admin') {
+      return { ok: false, error: `Unsupported inviter role in QR invite (${rawRole}).` };
+    }
+    const inviterRole: 'owner' | 'admin' = rawRole === 'admin' ? 'admin' : 'owner';
+
     const inviterName = cleanSafeText(url.searchParams.get('inv'), 48);
+    const inviteId = validateSafeInviteId(url.searchParams.get('jti'));
     const rawExp = url.searchParams.get('exp');
     let expiresAtMs: number | undefined;
     if (rawExp !== null && rawExp.trim() !== '') {
@@ -360,6 +545,14 @@ export function parseRoomInviteInput(
     }
 
     let inviterPublicKeyJwk: JsonWebKey | undefined;
+    let ownerPublicKeyJwk: JsonWebKey | undefined;
+    let delegatedPermissions: string[] | undefined;
+    let delegationVersion: number | undefined;
+    let delegationIssuedAtMs: number | undefined;
+    let delegationExpiresAtMs: number | undefined;
+    let delegationSignatureHex: string | undefined;
+    let inviteToken: string | undefined;
+
     if (protocolVersion === 2) {
       if (!fp) {
         return { ok: false, error: 'Signed v2 QR invite is missing host fingerprint.' };
@@ -374,13 +567,59 @@ export function parseRoomInviteInput(
       const py = url.searchParams.get('py') ?? '';
       const sig = url.searchParams.get('sig') ?? '';
       if (!/^[A-Za-z0-9_-]{40,48}$/.test(px) || !/^[A-Za-z0-9_-]{40,48}$/.test(py)) {
-        return { ok: false, error: 'Signed v2 QR invite has malformed host public key coordinates.' };
+        return { ok: false, error: 'Signed v2 QR invite has malformed inviter public key coordinates.' };
       }
       const sigBytes = base64UrlToBytes(sig);
       if (!sigBytes || sigBytes.length !== 64) {
         return { ok: false, error: 'Signed v2 QR invite is missing a valid 64-byte ECDSA signature.' };
       }
       inviterPublicKeyJwk = { kty: 'EC', crv: 'P-256', x: px, y: py };
+      inviteToken = `v2:${roomId ?? '_'}:${parsedCode.canonical}:${inviteId ?? sig}`;
+
+      if (inviterRole === 'admin') {
+        if (!roomId) {
+          return { ok: false, error: 'Delegated Admin QR invite must include a room ID.' };
+        }
+        const opx = url.searchParams.get('opx') ?? '';
+        const opy = url.searchParams.get('opy') ?? '';
+        const ds = url.searchParams.get('ds') ?? '';
+        const rawDi = Number(url.searchParams.get('di') ?? '');
+        const rawDe = Number(url.searchParams.get('de') ?? '0');
+        const rawDv = Number(url.searchParams.get('dv') ?? '1');
+        const rawDp = (url.searchParams.get('dp') ?? '')
+          .split(',')
+          .map((p) => p.trim())
+          .filter(Boolean);
+        if (!/^[A-Za-z0-9_-]{40,48}$/.test(opx) || !/^[A-Za-z0-9_-]{40,48}$/.test(opy)) {
+          return { ok: false, error: 'Delegated Admin QR invite is missing valid owner public key.' };
+        }
+        const dsBytes = base64UrlToBytes(ds);
+        if (!dsBytes || dsBytes.length !== 64) {
+          return { ok: false, error: 'Delegated Admin QR invite is missing valid owner delegation signature.' };
+        }
+        if (
+          !Number.isSafeInteger(rawDi) ||
+          rawDi <= 0 ||
+          !Number.isSafeInteger(rawDe) ||
+          rawDe < 0 ||
+          !Number.isSafeInteger(rawDv) ||
+          rawDv < 1
+        ) {
+          return { ok: false, error: 'Delegated Admin QR invite has invalid delegation timestamps or version.' };
+        }
+        if (rawDe !== 0 && rawDe <= nowMs) {
+          return { ok: false, error: 'Admin delegation attached to QR invite has expired.' };
+        }
+        if (!rawDp.includes('generate_invites')) {
+          return { ok: false, error: 'Unauthorized Admin QR invite: inviter lacks generate_invites permission.' };
+        }
+        ownerPublicKeyJwk = { kty: 'EC', crv: 'P-256', x: opx, y: opy };
+        delegatedPermissions = Array.from(new Set(rawDp)).sort();
+        delegationVersion = rawDv;
+        delegationIssuedAtMs = rawDi;
+        delegationExpiresAtMs = rawDe;
+        delegationSignatureHex = bytesToHex(dsBytes);
+      }
     }
 
     return {
@@ -389,14 +628,25 @@ export function parseRoomInviteInput(
         protocolVersion,
         canonicalCode: parsedCode.canonical,
         groupedCode: parsedCode.grouped,
+        ...(roomId ? { roomId } : {}),
         hostFingerprint: fp,
+        inviterRole,
         inviterName,
+        ...(inviteId ? { inviteId } : {}),
+        ...(inviteToken ? { inviteToken } : {}),
         expiresAtMs,
         ...(inviterPublicKeyJwk ? { inviterPublicKeyJwk } : {}),
+        ...(ownerPublicKeyJwk ? { ownerPublicKeyJwk } : {}),
+        ...(delegatedPermissions ? { delegatedPermissions } : {}),
+        ...(delegationVersion !== undefined ? { delegationVersion } : {}),
+        ...(delegationIssuedAtMs !== undefined ? { delegationIssuedAtMs } : {}),
+        ...(delegationExpiresAtMs !== undefined ? { delegationExpiresAtMs } : {}),
+        ...(delegationSignatureHex ? { delegationSignatureHex } : {}),
         roomName: cleanSafeText(url.searchParams.get('name'), 48),
         hostAddr: validateSafeHostAddr(url.searchParams.get('addr')),
         hostEndpointId: validateSafeEndpointId(url.searchParams.get('eid')),
         hostRelayUrl: validateSafeRelayUrl(url.searchParams.get('relay')),
+        rendezvousServer: validateSafeRendezvousHint(url.searchParams.get('rv')),
         fromQrUri: true,
       },
     };
@@ -424,11 +674,13 @@ export function parseRoomInviteInput(
 
 /**
  * Full async validation of a QR invite URI or join code: validates syntax, version,
- * expiry, host key fingerprint consistency, and ECDSA P-256 signature for v2 invites.
+ * expiry, replay token status, host/admin key fingerprint consistency, Admin delegation
+ * chain (when signed by an Admin), and ECDSA P-256 signature for v2 invites.
  */
 export async function verifyAndParseRoomInviteInput(
   rawInput: string,
   nowMs: number = Date.now(),
+  options?: { consumedTokens?: ReadonlySet<string> },
 ): Promise<{ ok: true; invite: ParsedRoomInvite } | { ok: false; error: string }> {
   const parsed = parseRoomInviteInput(rawInput, nowMs);
   if (!parsed.ok) return parsed;
@@ -440,14 +692,59 @@ export async function verifyAndParseRoomInviteInput(
   if (!inv.inviterPublicKeyJwk || !inv.hostFingerprint || !inv.inviterName || !inv.expiresAtMs) {
     return { ok: false, error: 'Incomplete signed v2 QR invitation fields.' };
   }
+  if (inv.inviteToken && options?.consumedTokens?.has(inv.inviteToken)) {
+    return { ok: false, error: 'QR invitation has already been redeemed (replay rejected).' };
+  }
 
-  let computedFp: string;
+  let inviterFp: string;
   try {
-    computedFp = await computePublicKeyFingerprint(inv.inviterPublicKeyJwk);
+    inviterFp = await computePublicKeyFingerprint(inv.inviterPublicKeyJwk);
   } catch {
     return { ok: false, error: 'Invalid inviter public key in QR invitation.' };
   }
-  if (computedFp !== inv.hostFingerprint) {
+
+  let delegationValid = false;
+  if (inv.inviterRole === 'admin') {
+    if (
+      !inv.roomId ||
+      !inv.ownerPublicKeyJwk ||
+      !inv.delegatedPermissions ||
+      inv.delegationIssuedAtMs === undefined ||
+      inv.delegationExpiresAtMs === undefined ||
+      !inv.delegationSignatureHex
+    ) {
+      return { ok: false, error: 'Incomplete Admin delegation proof in QR invitation.' };
+    }
+    let ownerFp: string;
+    try {
+      ownerFp = await computePublicKeyFingerprint(inv.ownerPublicKeyJwk);
+    } catch {
+      return { ok: false, error: 'Invalid room owner public key in QR invitation.' };
+    }
+    if (ownerFp !== inv.hostFingerprint) {
+      return { ok: false, error: 'Forged QR invite: owner key does not match host fingerprint.' };
+    }
+    const ownerId = await deriveAuthorId(inv.ownerPublicKeyJwk);
+    const adminId = await deriveAuthorId(inv.inviterPublicKeyJwk);
+    const delegationCanonical = canonicalAdminDelegationPayload({
+      roomId: inv.roomId,
+      senderId: ownerId,
+      adminId,
+      permissions: inv.delegatedPermissions,
+      issuedAtMs: inv.delegationIssuedAtMs,
+      expiresAtMs: inv.delegationExpiresAtMs,
+      version: inv.delegationVersion ?? 1,
+    });
+    const delOk = await verifyPayload(
+      inv.ownerPublicKeyJwk,
+      delegationCanonical,
+      inv.delegationSignatureHex,
+    );
+    if (!delOk) {
+      return { ok: false, error: 'Forged Admin QR invite: host delegation signature is invalid.' };
+    }
+    delegationValid = true;
+  } else if (inviterFp !== inv.hostFingerprint) {
     return { ok: false, error: 'Forged QR invite: inviter key does not match host fingerprint.' };
   }
 
@@ -459,13 +756,17 @@ export async function verifyAndParseRoomInviteInput(
   const canonical = canonicalSignedQrPayload({
     protocolVersion: 2,
     canonicalCode: inv.canonicalCode,
+    roomId: inv.roomId,
     hostFingerprint: inv.hostFingerprint,
+    inviterRole: inv.inviterRole ?? 'owner',
     inviterName: inv.inviterName,
     expiresAtMs: inv.expiresAtMs,
+    inviteId: inv.inviteId,
     roomName: inv.roomName,
     hostAddr: inv.hostAddr,
     hostEndpointId: inv.hostEndpointId,
     hostRelayUrl: inv.hostRelayUrl,
+    rendezvousServer: inv.rendezvousServer,
   });
   const sigOk = await verifyPayload(inv.inviterPublicKeyJwk, canonical, bytesToHex(sigBytes));
   if (!sigOk) {
@@ -477,8 +778,95 @@ export async function verifyAndParseRoomInviteInput(
     invite: {
       ...inv,
       signatureValid: true,
+      ...(inv.inviterRole === 'admin' ? { delegationValid } : {}),
     },
   };
+}
+
+/** True only when `memberId` is the active room owner or holds an active `generate_invites` Admin delegation. */
+export function canMemberManageInvites(
+  room: RoomData,
+  memberId: string,
+  nowMs: number = Date.now(),
+): boolean {
+  const member = room.members[memberId];
+  if (!member || member.status !== 'active') return false;
+  if (room.ownerId === memberId) return true;
+  if (member.role !== 'admin') return false;
+  const delegation = room.adminDelegations?.[memberId];
+  if (!delegation || delegation.status === 'revoked') return false;
+  const minRevoked = room.revokedDelegationVersions?.[memberId] ?? 0;
+  if ((delegation.version ?? 1) <= minRevoked) return false;
+  if (delegation.expiresAtMs !== 0 && delegation.expiresAtMs <= nowMs) return false;
+  return delegation.permissions.includes('generate_invites');
+}
+
+/** Builds a signed QR invite URI for either the Host (`owner`) or a delegated Admin (`admin`). */
+export async function createSignedInviteForMember(params: {
+  room: RoomData;
+  selfIdentity: LocalIdentity;
+  hostFingerprint: string;
+  hostAddr?: string;
+  hostEndpointId?: string | null;
+  hostRelayUrl?: string | null;
+  rendezvousServer?: string | null;
+}): Promise<RoomInvitePayload | null> {
+  const { room, selfIdentity, hostFingerprint } = params;
+  if (!hostFingerprint || !room.inviteActive) return null;
+  const now = Date.now();
+  if (!canMemberManageInvites(room, selfIdentity.authorId, now)) return null;
+
+  const isOwner = room.ownerId === selfIdentity.authorId;
+  const expiresAtMs =
+    room.inviteExpiresAtMs && room.inviteExpiresAtMs > now
+      ? room.inviteExpiresAtMs
+      : now + QR_INVITE_DEFAULT_TTL_MS;
+
+  if (isOwner) {
+    return createSignedRoomInviteUri({
+      joinCode: room.joinCode,
+      roomId: room.roomId,
+      hostFingerprint,
+      hostPublicKeyJwk: selfIdentity.publicKeyJwk,
+      hostPrivateKeyJwk: selfIdentity.privateKeyJwk,
+      inviterRole: 'owner',
+      inviterName: selfIdentity.displayName,
+      expiresAtMs,
+      roomName: room.name,
+      hostAddr: params.hostAddr,
+      hostEndpointId: params.hostEndpointId ?? undefined,
+      hostRelayUrl: params.hostRelayUrl ?? undefined,
+      rendezvousServer: params.rendezvousServer ?? undefined,
+    });
+  }
+
+  const delegation = room.adminDelegations?.[selfIdentity.authorId];
+  const ownerMember = room.members[room.ownerId];
+  if (!delegation || !ownerMember?.publicKeyJwk) return null;
+
+  return createSignedRoomInviteUri({
+    joinCode: room.joinCode,
+    roomId: room.roomId,
+    hostFingerprint,
+    hostPublicKeyJwk: selfIdentity.publicKeyJwk,
+    hostPrivateKeyJwk: selfIdentity.privateKeyJwk,
+    inviterRole: 'admin',
+    adminDelegation: {
+      version: delegation.version ?? 1,
+      permissions: delegation.permissions,
+      issuedAtMs: delegation.issuedAtMs,
+      expiresAtMs: delegation.expiresAtMs,
+      ownerSignatureHex: delegation.ownerSignatureHex,
+      ownerPublicKeyJwk: ownerMember.publicKeyJwk,
+    },
+    inviterName: selfIdentity.displayName,
+    expiresAtMs,
+    roomName: room.name,
+    hostAddr: params.hostAddr,
+    hostEndpointId: params.hostEndpointId ?? undefined,
+    hostRelayUrl: params.hostRelayUrl ?? undefined,
+    rendezvousServer: params.rendezvousServer ?? undefined,
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -515,6 +903,12 @@ const QR_M_SPECS: QrVersionSpec[] = [
   { version: 18, maxBytes: 560, ecPerBlock: 26, blocks: [[9, 43], [4, 44]], alignment: [6, 30, 56, 82] },
   { version: 19, maxBytes: 624, ecPerBlock: 26, blocks: [[3, 44], [11, 45]], alignment: [6, 30, 58, 86] },
   { version: 20, maxBytes: 666, ecPerBlock: 26, blocks: [[3, 41], [13, 42]], alignment: [6, 34, 62, 90] },
+  { version: 21, maxBytes: 711, ecPerBlock: 26, blocks: [[17, 42]], alignment: [6, 28, 50, 72, 94] },
+  { version: 22, maxBytes: 779, ecPerBlock: 28, blocks: [[17, 46]], alignment: [6, 26, 50, 74, 98] },
+  { version: 23, maxBytes: 857, ecPerBlock: 28, blocks: [[4, 47], [14, 48]], alignment: [6, 30, 54, 78, 102] },
+  { version: 24, maxBytes: 911, ecPerBlock: 28, blocks: [[6, 45], [14, 46]], alignment: [6, 28, 54, 80, 106] },
+  { version: 25, maxBytes: 997, ecPerBlock: 28, blocks: [[8, 47], [13, 48]], alignment: [6, 32, 58, 84, 110] },
+  { version: 26, maxBytes: 1059, ecPerBlock: 28, blocks: [[19, 46], [4, 47]], alignment: [6, 30, 58, 86, 114] },
 ];
 
 const GF_EXP = new Uint8Array(512);
@@ -601,7 +995,7 @@ export function encodeQrMatrix(text: string): QrMatrixResult {
   const bytes = new TextEncoder().encode(text);
   const spec = QR_M_SPECS.find((s) => bytes.length <= s.maxBytes);
   if (!spec) {
-    throw new Error(`QR payload (${bytes.length} bytes) exceeds supported Version 14 EC-M limit.`);
+    throw new Error(`QR payload (${bytes.length} bytes) exceeds supported Version 26 EC-M limit.`);
   }
 
   const totalDataCodewords = spec.blocks.reduce((sum, [cnt, dcw]) => sum + cnt * dcw, 0);

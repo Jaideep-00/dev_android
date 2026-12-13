@@ -358,6 +358,9 @@ export class NetworkPacketGuard {
       case 'lab_control':
       case 'peer_relay':
       case 'relay_receipt':
+      case 'admin_delegation':
+      case 'admin_action':
+      case 'roster_sync':
         return bumpWindow(
           state.control,
           nowMs,
@@ -514,6 +517,21 @@ export class NetworkPacketGuard {
       case 'lab_control':
         return {
           key: `lc:${pkt.roomId}:${pkt.epoch}:${pkt.senderId}:${pkt.action}:${pkt.signatureHex.slice(0, 16)}`,
+          ttlMs: 2_000,
+        };
+      case 'admin_delegation':
+        return {
+          key: `ad:${pkt.roomId}:${pkt.senderId}:${pkt.adminId}:${pkt.signatureHex.slice(0, 16)}`,
+          ttlMs: 10_000,
+        };
+      case 'admin_action':
+        return {
+          key: `aa:${pkt.roomId}:${pkt.senderId}:${pkt.action}:${pkt.targetMemberId}:${pkt.signatureHex.slice(0, 16)}`,
+          ttlMs: 10_000,
+        };
+      case 'roster_sync':
+        return {
+          key: `rs:${pkt.roomId}:${pkt.senderId}:${pkt.epoch}:${pkt.signatureHex.slice(0, 16)}`,
           ttlMs: 2_000,
         };
     }

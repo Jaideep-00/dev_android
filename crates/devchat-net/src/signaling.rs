@@ -102,6 +102,70 @@ pub fn validate_https_relay_url(raw: &str) -> bool {
     !host_only.is_empty() && (host_only.contains('.') || host_only == "localhost")
 }
 
+/// Validates a custom relay configuration URL supplied locally (`https://` or `turn:`/`turns:` with query credentials).
+/// Note: credentials are ONLY allowed locally in relay config and must NEVER be advertised to rendezvous.
+pub fn validate_relay_config_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_RELAY_URL_LEN {
+        return false;
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace() || c == '#') {
+        return false;
+    }
+    if trimmed.starts_with("https://") {
+        return validate_https_relay_url(trimmed);
+    }
+    let rest = if let Some(r) = trimmed.strip_prefix("turn:") {
+        r
+    } else if let Some(r) = trimmed.strip_prefix("turns:") {
+        r
+    } else {
+        return false;
+    };
+    if rest.contains('@') {
+        return false;
+    }
+    let (host_port, query) = match rest.split_once('?') {
+        Some((hp, q)) => (hp, q),
+        None => return false,
+    };
+    let (host, port_str) = if let Some(after_open) = host_port.strip_prefix('[') {
+        let Some(close_idx) = after_open.find(']') else {
+            return false;
+        };
+        let h = &after_open[..close_idx];
+        let Some(p_str) = after_open[close_idx + 1..].strip_prefix(':') else {
+            return false;
+        };
+        (h, p_str)
+    } else if let Some((h, p_str)) = host_port.rsplit_once(':') {
+        if h.contains(':') {
+            return false;
+        }
+        (h, p_str)
+    } else {
+        return false;
+    };
+    if host.is_empty() || host.contains('/') {
+        return false;
+    }
+    if !matches!(port_str.parse::<u16>(), Ok(p) if p > 0) {
+        return false;
+    }
+    let mut has_user = false;
+    let mut has_pass = false;
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            match k {
+                "username" if !v.is_empty() => has_user = true,
+                "password" if !v.is_empty() => has_pass = true,
+                _ => {}
+            }
+        }
+    }
+    has_user && has_pass
+}
+
 fn is_valid_hex_len(raw: &str, expected_bytes: usize) -> bool {
     raw.len() == expected_bytes * 2 && raw.bytes().all(|b| b.is_ascii_hexdigit())
 }
@@ -977,6 +1041,17 @@ impl RendezvousClient {
             parsed.base_path,
             custom_ca_pem,
         )
+    }
+
+    pub async fn healthcheck(&self) -> Result<(), SignalingError> {
+        let (status, _) = self.request("GET", "/healthz", None).await?;
+        if status == 200 {
+            Ok(())
+        } else {
+            Err(SignalingError::Protocol(format!(
+                "rendezvous healthcheck returned status {status}"
+            )))
+        }
     }
 
     pub async fn announce(&self, ann: &SignedPeerAnnouncement) -> Result<(), SignalingError> {

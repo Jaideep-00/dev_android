@@ -19,7 +19,11 @@ import {
   type TransferProgressView,
 } from '../engine/fileTransfer';
 import { isValidGitHubRepoUrl } from '../engine/lanChannel';
-import { createRoomInviteUri, createSignedRoomInviteUri } from '../engine/qrInvite';
+import {
+  canMemberManageInvites,
+  createRoomInviteUri,
+  createSignedInviteForMember,
+} from '../engine/qrInvite';
 import { formatBytes, formatEta, formatTransferSpeed, sanitizeWindowsFilename } from '../engine/safety';
 import { inspectGitDiffOrPatch, scanForSensitiveSecrets } from '../engine/standoutFeatures';
 import {
@@ -51,6 +55,7 @@ interface RightContextPanelProps {
   selfListenStatus?: string;
   selfEndpointId?: string | null;
   selfRelayUrl?: string | null;
+  selfRendezvousServer?: string | null;
   hostFingerprint: string | null;
   allPeersOffline: boolean;
   inviteSecondsRemaining: number;
@@ -62,6 +67,7 @@ interface RightContextPanelProps {
   selectedFileId: string | null;
   secretScanPrefs: SecretScanPreferences;
   inspectFileBytes: (fileId: string) => { bytes: Uint8Array; hashVerified: boolean } | null;
+  canManageInvites?: boolean;
   onChangeTab: (tab: 'info' | 'pins' | 'files') => void;
   onClose: () => void;
   onOpenRoomSettings: () => void;
@@ -88,6 +94,7 @@ export function RightContextPanel({
   selfListenStatus,
   selfEndpointId,
   selfRelayUrl,
+  selfRendezvousServer = null,
   hostFingerprint,
   allPeersOffline,
   inviteSecondsRemaining,
@@ -99,6 +106,7 @@ export function RightContextPanel({
   selectedFileId,
   secretScanPrefs,
   inspectFileBytes,
+  canManageInvites,
   onChangeTab,
   onClose,
   onOpenRoomSettings,
@@ -117,27 +125,25 @@ export function RightContextPanel({
 }: RightContextPanelProps) {
   const members = Object.values(room.members);
   const activeMembersList = members.filter((m) => m.status === 'active');
+  const canInvite = (canManageInvites ?? true) && canMemberManageInvites(room, selfId);
   const [signedQrUri, setSignedQrUri] = useState<string | null>(null);
   useEffect(() => {
     let cancelled = false;
-    if (!room.inviteActive || inviteSecondsRemaining <= 0 || !hostFingerprint || !selfIdentity) {
+    if (!room.inviteActive || !hostFingerprint || !selfIdentity || !canInvite) {
       setSignedQrUri(null);
       return;
     }
-    void createSignedRoomInviteUri({
-      joinCode: room.joinCode,
+    void createSignedInviteForMember({
+      room,
+      selfIdentity,
       hostFingerprint,
-      hostPublicKeyJwk: selfIdentity.publicKeyJwk,
-      hostPrivateKeyJwk: selfIdentity.privateKeyJwk,
-      inviterName: selfIdentity.displayName,
-      expiresAtMs: Date.now() + Math.max(60_000, inviteSecondsRemaining * 1000),
-      roomName: room.name,
       hostAddr: selfListenAddr,
-      hostEndpointId: selfEndpointId ?? undefined,
-      hostRelayUrl: selfRelayUrl ?? undefined,
+      hostEndpointId: selfEndpointId,
+      hostRelayUrl: selfRelayUrl,
+      rendezvousServer: selfRendezvousServer,
     })
       .then((res) => {
-        if (!cancelled) setSignedQrUri(res.uri);
+        if (!cancelled) setSignedQrUri(res?.uri ?? null);
       })
       .catch(() => {
         if (!cancelled) setSignedQrUri(null);
@@ -146,15 +152,19 @@ export function RightContextPanel({
       cancelled = true;
     };
   }, [
+    canInvite,
+    room.roomId,
     room.inviteActive,
+    room.inviteExpiresAtMs,
     room.joinCode,
     room.name,
+    room.adminDelegations,
     hostFingerprint,
     selfIdentity,
     selfListenAddr,
     selfEndpointId,
     selfRelayUrl,
-    inviteSecondsRemaining,
+    selfRendezvousServer,
   ]);
   const roomTasks = pinnedTasks.filter((t) => t.roomId === room.roomId);
   const fileMessages = orderedMessages.filter((m) => m.kind.type === 'file_offer').reverse();
@@ -602,6 +612,7 @@ export function RightContextPanel({
               </ul>
             </section>
 
+            {canInvite && (
             <section className="pt-4 border-t space-y-2.5" style={{ borderColor: 'var(--border)' }}>
               <div className="text-[11px] font-semibold tracking-wider uppercase" style={{ color: 'var(--muted)' }}>
                 Invite
@@ -629,11 +640,13 @@ export function RightContextPanel({
                         signedQrUri ??
                         createRoomInviteUri({
                           joinCode: room.joinCode,
+                          roomId: room.roomId,
                           hostFingerprint,
                           roomName: room.name,
                           hostAddr: selfListenAddr,
                           hostEndpointId: selfEndpointId ?? undefined,
                           hostRelayUrl: selfRelayUrl ?? undefined,
+                          rendezvousServer: selfRendezvousServer ?? undefined,
                         }).uri;
                       return (
                         <div className="flex justify-center pt-1">
@@ -685,6 +698,7 @@ export function RightContextPanel({
                 </div>
               )}
             </section>
+            )}
 
             <section className="pt-4 border-t space-y-2" style={{ borderColor: 'var(--border)' }}>
               <div className="text-[11px] font-semibold tracking-wider uppercase" style={{ color: 'var(--muted)' }}>

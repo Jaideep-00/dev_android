@@ -19,6 +19,7 @@ import {
   canonicalJoinAcceptPayload,
   matchJoinRequest,
   verifyJoinAuthPacketSignature,
+  verifyRoomDelegationAuthority,
   type JoinAcceptPacket,
   type JoinAuthPacket,
   type JoinChallengePacket,
@@ -318,7 +319,7 @@ export async function authenticateIncomingJoinAccept(params: {
   if (packet.targetId !== identity.authorId) {
     return { ok: false, reason: 'wrong_target' };
   }
-  if (packet.keyEpoch !== packet.roomMeta.currentEpoch || packet.senderId !== packet.roomMeta.ownerId) {
+  if (packet.keyEpoch !== packet.roomMeta.currentEpoch) {
     return { ok: false, reason: 'invalid_structure' };
   }
   if (
@@ -328,19 +329,38 @@ export async function authenticateIncomingJoinAccept(params: {
     return { ok: false, reason: 'invalid_structure' };
   }
 
-  const derivedHost = await deriveAuthorId(packet.senderPublicKeyJwk);
-  if (derivedHost !== packet.senderId) {
+  const derivedSigner = await deriveAuthorId(packet.senderPublicKeyJwk);
+  if (derivedSigner !== packet.senderId) {
     return { ok: false, reason: 'invalid_structure' };
   }
 
-  const owner = packet.roomMeta.members[packet.senderId];
+  const owner = packet.roomMeta.members[packet.roomMeta.ownerId];
   if (
     !owner ||
     owner.role !== 'owner' ||
     owner.status !== 'active' ||
-    !sameEcPublicKey(owner.publicKeyJwk, packet.senderPublicKeyJwk)
+    !isValidEcP256PublicJwk(owner.publicKeyJwk)
   ) {
     return { ok: false, reason: 'invalid_structure' };
+  }
+
+  const signerMember = packet.roomMeta.members[packet.senderId];
+  if (
+    !signerMember ||
+    signerMember.status !== 'active' ||
+    !sameEcPublicKey(signerMember.publicKeyJwk, packet.senderPublicKeyJwk)
+  ) {
+    return { ok: false, reason: 'invalid_structure' };
+  }
+
+  const authority = await verifyRoomDelegationAuthority({
+    room: packet.roomMeta,
+    actorId: packet.senderId,
+    requiredPermission: 'manage_join_requests',
+    nowMs: now,
+  });
+  if (!authority.ok) {
+    return { ok: false, reason: 'invalid_signature' };
   }
 
   const self = packet.roomMeta.members[identity.authorId];
@@ -352,7 +372,7 @@ export async function authenticateIncomingJoinAccept(params: {
     return { ok: false, reason: 'invalid_structure' };
   }
 
-  const hostFingerprint = await computePublicKeyFingerprint(packet.senderPublicKeyJwk);
+  const hostFingerprint = await computePublicKeyFingerprint(owner.publicKeyJwk);
   if (pending.expectedHostFingerprint) {
     const normalizedExpected = parsePublicKeyFingerprint(pending.expectedHostFingerprint);
     if (!normalizedExpected || normalizedExpected !== hostFingerprint) {
@@ -614,7 +634,13 @@ export async function processIncomingJoinRequestV2(params: {
   const candidates: RoomData[] = [];
   for (const room of Object.values(rooms)) {
     if (candidates.length >= MAX_JOIN_CHALLENGES_PER_REQUEST) break;
-    if (room.ownerId !== hostId) continue;
+    const auth = await verifyRoomDelegationAuthority({
+      room,
+      actorId: hostId,
+      requiredPermission: 'manage_join_requests',
+      nowMs: now,
+    });
+    if (!auth.ok) continue;
     const inviteOpen =
       room.inviteActive &&
       (room.inviteExpiresAtMs === null || room.inviteExpiresAtMs > now);
@@ -719,7 +745,16 @@ export async function processIncomingJoinAuth(params: {
   }
 
   const room = rooms[challenge.roomId];
-  if (!room || room.ownerId !== hostId || room.currentEpoch !== packet.epoch) {
+  if (!room || room.currentEpoch !== packet.epoch) {
+    return { status: 'no-match' };
+  }
+  const auth = await verifyRoomDelegationAuthority({
+    room,
+    actorId: hostId,
+    requiredPermission: 'manage_join_requests',
+    nowMs: now,
+  });
+  if (!auth.ok) {
     return { status: 'no-match' };
   }
 

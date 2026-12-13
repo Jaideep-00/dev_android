@@ -26,7 +26,11 @@ import { CommandPalette } from './components/CommandPalette';
 import { CreateRoomModal } from './components/CreateRoomModal';
 import { DiagnosticsScreen } from './components/DiagnosticsScreen';
 import { FirstRunScreen } from './components/FirstRunScreen';
-import { JoinRoomModal, type PendingHostVerification } from './components/JoinRoomModal';
+import {
+  JoinRoomModal,
+  type JoinRoomP2pHint,
+  type PendingHostVerification,
+} from './components/JoinRoomModal';
 import { LabModeScreen } from './components/LabModeScreen';
 import { MessageLine } from './components/MessageLine';
 import { MobileNav } from './components/MobileNav';
@@ -63,6 +67,7 @@ import {
   getMessagesDueForRetry,
   markMessageDeliveryPending,
   prepareDataPacketForSend,
+  requeueUnackedMessagesOnReconnect,
   verifyMessageAckPacket,
 } from './engine/delivery';
 import {
@@ -98,8 +103,11 @@ import {
   buildJoinRejectPacket,
   buildKeyRotateAckPacket,
   buildMemberJoinedPacket,
+  createAdminActionPacket,
+  createAdminDelegationPacket,
   createHostJoinApproval,
   createJoinRequest,
+  createRevokeAdminDelegationPacket,
   createSyncRequest,
   getCatchUpPacketsForPeer,
   getPendingRotationPacketsForRetry,
@@ -110,7 +118,12 @@ import {
   verifyKeyRotateAckPacket,
   verifyKeyRotation,
   verifyMemberJoined,
+  verifyRoomDelegationAuthority,
   verifySelfRemovalNotice,
+  verifyAdminDelegationPacket,
+  verifyAdminActionPacket,
+  type AdminActionPacket,
+  type AdminDelegationPacket,
   type JoinAcceptPacket,
   type JoinRequestPacket,
 } from './engine/keyExchangePackets';
@@ -150,6 +163,7 @@ import {
   type TransferProgressView,
   type ValidatedOutgoingFile,
 } from './engine/fileTransfer';
+import { canMemberManageInvites } from './engine/qrInvite';
 import { formatBytes, nextDiscoveryStage, sanitizeWindowsFilename } from './engine/safety';
 import {
   resolveReachableLanAddresses,
@@ -253,7 +267,13 @@ import {
   recordDrop,
   recordSequence,
 } from './engine/sync';
-import { forwardMessages, type ForwardingRequest } from './engine/syncHandler';
+import {
+  applyVerifiedRosterSyncToRoom,
+  createRosterSyncPacket,
+  forwardMessages,
+  verifyRosterSyncPacket,
+  type ForwardingRequest,
+} from './engine/syncHandler';
 import {
   PeerRelayForwarder,
   buildRelayReceiptPacket,
@@ -283,6 +303,7 @@ import {
   type SharedCollaborationOp,
   type SimNetSettings,
   type SyncDotState,
+  type AdminPermission,
 } from './engine/types';
 
 type ScreenKind =
@@ -704,6 +725,37 @@ export default function App() {
   const prevLanInterfaceSigRef = useRef<string>('');
   const [resourceProfile, setResourceProfile] = useState<ResourceProfile>('good_network');
   const [peerTransportSnapshots, setPeerTransportSnapshots] = useState<PeerTransportSnapshot[]>([]);
+  const [consumedInviteTokens, setConsumedInviteTokens] = useState<Set<string>>(() => {
+    try {
+      const raw = typeof localStorage !== 'undefined' ? localStorage.getItem('devchat:consumed_qr_invites') : null;
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          return new Set(parsed.filter((v): v is string => typeof v === 'string').slice(-256));
+        }
+      }
+    } catch {
+      // ignore storage failures
+    }
+    return new Set();
+  });
+  const consumedInviteTokensRef = useRef<Set<string>>(consumedInviteTokens);
+  consumedInviteTokensRef.current = consumedInviteTokens;
+  const markQrInviteConsumed = useCallback((token?: string | null) => {
+    if (!token) return;
+    setConsumedInviteTokens((prev) => {
+      if (prev.has(token)) return prev;
+      const next = new Set(Array.from(prev).slice(-255));
+      next.add(token);
+      consumedInviteTokensRef.current = next;
+      try {
+        localStorage.setItem('devchat:consumed_qr_invites', JSON.stringify(Array.from(next)));
+      } catch {
+        // ignore storage failures
+      }
+      return next;
+    });
+  }, []);
   const [nativeAdapters, setNativeAdapters] = useState<NetworkInterfaceCandidate[] | null>(null);
   const prevAllPeersOfflineRef = useRef<boolean>(false);
   const meshRef = useRef<BrowserLanMesh | null>(null);
@@ -1530,12 +1582,13 @@ export default function App() {
                 ? { directAddrs: upserted.candidate.directAddrs }
                 : {}),
             };
-            // Coordinated hole punching: when a room peer is newly discovered,
+            // Coordinated hole punching: when a room peer is newly discovered
+            // or their endpoint addresses changed (e.g. Wi-Fi <-> cellular switch),
             // dial them immediately with an authenticated hello. Their client
             // dials us the same way on their next discovery round, so both NAT
             // mappings form inside the same window instead of waiting for user
             // traffic. Bounded: at most four proactive dials per discovery pass.
-            if (isNewDiscovery && proactiveDialsThisRound < 4) {
+            if ((isNewDiscovery || upserted.changed) && proactiveDialsThisRound < 4) {
               proactiveDialsThisRound += 1;
               const lastDial = proactiveDialAtByAuthorRef.current.get(
                 upserted.candidate.authorId,
@@ -1941,14 +1994,15 @@ export default function App() {
         if (!currentRoom) return;
         const now = Date.now();
         const res = syncCoordinatorRef.current.recordPeerActivity(currentRoom, peerId, now);
-        if (res.room !== currentRoom) {
+        if (res.room !== currentRoom || res.reconnected) {
           setRooms((prev) => {
             const latest = prev[roomId];
             if (!latest) return prev;
             const latestRes = syncCoordinatorRef.current.recordPeerActivity(latest, peerId, now);
-            return latestRes.room === latest
-              ? prev
-              : { ...prev, [roomId]: latestRes.room };
+            const updatedRoom = res.reconnected
+              ? requeueUnackedMessagesOnReconnect(latestRes.room, me.authorId, now).room
+              : latestRes.room;
+            return updatedRoom === latest ? prev : { ...prev, [roomId]: updatedRoom };
           });
         }
         if (
@@ -1981,6 +2035,7 @@ export default function App() {
                 m.authorId === me.authorId &&
                 m.epoch === res.room.currentEpoch &&
                 (m.deliveryStatus === 'pending' ||
+                  m.deliveryStatus === 'failed' ||
                   (m.deliveryStatus === 'sent' && !(m.ackedBy ?? []).includes(peerId))),
             )
             .sort((a, b) => a.sequence - b.sequence)
@@ -2096,6 +2151,29 @@ export default function App() {
         const member = room.members[pkt.message.authorId];
         if (!member) {
           setDiagnostics((d) => recordDrop(d, 'unknown_author'));
+          const now = Date.now();
+          if (
+            relaySender.status === 'active' &&
+            syncCoordinatorRef.current.shouldSendSync(
+              `roster:${room.roomId}:${pkt.message.authorId}`,
+              now,
+              3_000,
+            )
+          ) {
+            const srTargets = Array.from(new Set([pkt.senderId, room.ownerId])).filter(
+              (id) => id !== me.authorId,
+            );
+            void sendControlEverywhere(
+              mesh,
+              createSyncRequest({
+                senderId: me.authorId,
+                targetId: pkt.senderId,
+                roomId: room.roomId,
+                currentEpoch: room.currentEpoch,
+              }),
+              srTargets,
+            );
+          }
           return;
         }
         if (
@@ -2436,6 +2514,31 @@ export default function App() {
             }
           }
         }
+        const hasUnknownAuthors = Object.keys(pkt.summary.authors ?? {}).some(
+          (aid) => !room.members[aid],
+        );
+        if (
+          hasUnknownAuthors &&
+          syncCoordinatorRef.current.shouldSendSync(
+            `roster_have:${room.roomId}:${pkt.senderId}`,
+            now,
+            3_000,
+          )
+        ) {
+          const srTargets = Array.from(new Set([pkt.senderId, room.ownerId])).filter(
+            (id) => id !== me.authorId,
+          );
+          void sendControlEverywhere(
+            mesh,
+            createSyncRequest({
+              senderId: me.authorId,
+              targetId: pkt.senderId,
+              roomId: room.roomId,
+              currentEpoch: room.currentEpoch,
+            }),
+            srTargets,
+          );
+        }
         const wants = computeWants(room.logs, pkt.summary, 32);
         const collabWants = computeCollabWants(room.collabLogs, pkt.summary, 32);
         if (
@@ -2746,9 +2849,9 @@ export default function App() {
           }
           if (
             pending.expectedHostFingerprint &&
-            pending.expectedHostFingerprint !== verdict.hostFingerprint
+            pending.expectedHostFingerprint !== verdict.ownerFingerprint
           ) {
-            // The pinned host (QR fingerprint) does not match the challenger.
+            // The pinned host (QR owner fingerprint) does not match the challenger or delegation owner.
             setDiagnostics((d) => recordDrop(d, 'invalid_signature'));
             return;
           }
@@ -2872,8 +2975,11 @@ export default function App() {
             requestId: pkt.requestId,
             roomId: auth.roomId,
             roomName: pkt.roomMeta.name,
-            hostId: pkt.senderId,
-            hostDisplayName: pkt.roomMeta.members[pkt.senderId]?.displayName ?? 'Room host',
+            hostId: pkt.roomMeta.ownerId,
+            hostDisplayName:
+              pkt.senderId !== pkt.roomMeta.ownerId
+                ? `${pkt.roomMeta.members[pkt.roomMeta.ownerId]?.displayName ?? 'Room host'} (Admin ${pkt.roomMeta.members[pkt.senderId]?.displayName ?? 'Admin'})`
+                : (pkt.roomMeta.members[pkt.roomMeta.ownerId]?.displayName ?? 'Room host'),
             hostFingerprint: auth.hostFingerprint,
             packet: pkt,
             canonicalCode: pending.canonicalCode,
@@ -2925,7 +3031,7 @@ export default function App() {
 
       if (pkt.type === 'member_joined') {
         const room = currentRooms[pkt.roomId];
-        if (!room || room.ownerId !== pkt.senderId) return;
+        if (!room) return;
         if (room.members[pkt.member.id]) return;
         void (async () => {
           try {
@@ -2943,6 +3049,10 @@ export default function App() {
                     ...target.members,
                     [member.id]: { ...member, presence: 'connected' },
                   },
+                  logs: {
+                    ...target.logs,
+                    [member.id]: target.logs[member.id] ?? createEmptyLogState(),
+                  },
                   memberAnnouncements: {
                     ...(target.memberAnnouncements ?? {}),
                     [member.id]: pkt,
@@ -2950,6 +3060,21 @@ export default function App() {
                 },
               };
             });
+            const srTargets = Array.from(new Set([pkt.senderId, room.ownerId])).filter(
+              (id) => id !== me.authorId,
+            );
+            if (srTargets.length > 0) {
+              void sendControlEverywhere(
+                mesh,
+                createSyncRequest({
+                  senderId: me.authorId,
+                  targetId: srTargets[0],
+                  roomId: room.roomId,
+                  currentEpoch: room.currentEpoch,
+                }),
+                srTargets,
+              );
+            }
           } catch {
             // Ignore unauthenticated member announcements.
           }
@@ -2960,10 +3085,7 @@ export default function App() {
       if (pkt.type === 'key_rotate') {
         const room = currentRooms[pkt.roomId];
         if (!room) return;
-        if (pkt.senderId !== room.ownerId) {
-          setDiagnostics((d) => recordDrop(d, 'invalid_signature'));
-          return;
-        }
+        const ackTargets = Array.from(new Set([pkt.senderId, room.ownerId]));
         if (pkt.newEpoch <= room.currentEpoch) {
           if (room.rotationHistory?.[pkt.newEpoch]?.signatureHex === pkt.signatureHex) {
             // Duplicate retry of an already-applied rotation: re-acknowledge idempotently if active.
@@ -2973,10 +3095,10 @@ export default function App() {
             ) {
               void buildKeyRotateAckPacket({
                 roomId: room.roomId,
-                targetId: room.ownerId,
+                targetId: pkt.senderId,
                 epoch: pkt.newEpoch,
                 senderIdentity: me,
-              }).then((ack) => sendControlEverywhere(mesh, ack, [room.ownerId]));
+              }).then((ack) => sendControlEverywhere(mesh, ack, ackTargets));
             }
             return;
           }
@@ -2989,11 +3111,11 @@ export default function App() {
             mesh,
             createSyncRequest({
               senderId: me.authorId,
-              targetId: room.ownerId,
+              targetId: pkt.senderId,
               roomId: room.roomId,
               currentEpoch: room.currentEpoch,
             }),
-            [room.ownerId],
+            ackTargets,
           );
           return;
         }
@@ -3028,20 +3150,20 @@ export default function App() {
             });
             const ack = await buildKeyRotateAckPacket({
               roomId: room.roomId,
-              targetId: room.ownerId,
+              targetId: pkt.senderId,
               epoch: rotation.newEpoch,
               senderIdentity: me,
             });
-            void sendControlEverywhere(mesh, ack, [room.ownerId]);
+            void sendControlEverywhere(mesh, ack, ackTargets);
             void sendControlEverywhere(
               mesh,
               createSyncRequest({
                 senderId: me.authorId,
-                targetId: room.ownerId,
+                targetId: pkt.senderId,
                 roomId: room.roomId,
                 currentEpoch: rotation.newEpoch,
               }),
-              [room.ownerId],
+              ackTargets,
             );
             pulseSync(pkt.roomId);
           } catch {
@@ -3053,7 +3175,7 @@ export default function App() {
 
       if (pkt.type === 'key_rotate_ack' && pkt.targetId === me.authorId) {
         const room = currentRooms[pkt.roomId];
-        if (!room || room.ownerId !== me.authorId) return;
+        if (!room) return;
         void (async () => {
           const valid = await verifyKeyRotateAckPacket({ room, packet: pkt });
           if (!valid) return;
@@ -3072,11 +3194,21 @@ export default function App() {
         if (!room) return;
         const sender = room.members[pkt.senderId];
         if (!sender || sender.status !== 'active') return;
-        if (pkt.currentEpoch !== undefined && pkt.currentEpoch < room.currentEpoch) {
-          for (const catchUp of getCatchUpPacketsForPeer(room, pkt.senderId, pkt.currentEpoch)) {
-            void sendControlEverywhere(mesh, catchUp, [pkt.senderId]);
-          }
+        const requesterEpoch = pkt.currentEpoch ?? room.currentEpoch;
+        for (const catchUp of getCatchUpPacketsForPeer(room, pkt.senderId, requesterEpoch)) {
+          void sendControlEverywhere(mesh, catchUp, [pkt.senderId]);
         }
+        void (async () => {
+          try {
+            const roster = await createRosterSyncPacket({
+              senderIdentity: me,
+              room,
+            });
+            void sendControlEverywhere(mesh, roster, [pkt.senderId]);
+          } catch {
+            // Skip roster sync if signing fails; have/announcements still proceed.
+          }
+        })();
         void sendControlEverywhere(
           mesh,
           {
@@ -3390,6 +3522,78 @@ export default function App() {
         return;
       }
 
+      if (pkt.type === 'admin_delegation') {
+        const room = currentRooms[pkt.roomId];
+        if (!room) return;
+        if (pkt.senderId !== room.ownerId) {
+          setDiagnostics((d) => recordDrop(d, 'invalid_signature'));
+          return;
+        }
+        void (async () => {
+          try {
+            const delegation = await verifyAdminDelegationPacket({ room, packet: pkt });
+            guard.commitReplay(pkt);
+            const isRevoke = delegation.status === 'revoked' || delegation.permissions.length === 0;
+            setRooms((prev) => {
+              const target = prev[pkt.roomId];
+              if (!target || target.currentEpoch !== pkt.epoch) return prev;
+              const existingMember = target.members[pkt.adminId];
+              const nextDelegations = { ...(target.adminDelegations ?? {}) };
+              if (isRevoke) {
+                delete nextDelegations[pkt.adminId];
+              } else {
+                nextDelegations[pkt.adminId] = delegation;
+              }
+              return {
+                ...prev,
+                [pkt.roomId]: {
+                  ...target,
+                  adminDelegations: nextDelegations,
+                  revokedDelegationVersions: {
+                    ...(target.revokedDelegationVersions ?? {}),
+                    ...(isRevoke ? { [pkt.adminId]: delegation.version ?? pkt.version ?? 1 } : {}),
+                  },
+                  members: existingMember
+                    ? {
+                        ...target.members,
+                        [pkt.adminId]: {
+                          ...existingMember,
+                          role: isRevoke ? 'member' : 'admin',
+                        },
+                      }
+                    : target.members,
+                },
+              };
+            });
+            setComposerNotice(
+              isRevoke
+                ? `Revoked admin permissions from ${room.members[pkt.adminId]?.displayName ?? pkt.adminId.slice(0, 16)}.`
+                : `Granted admin permissions to ${room.members[pkt.adminId]?.displayName ?? pkt.adminId.slice(0, 16)}.`,
+            );
+          } catch (err) {
+            setDiagnostics((d) => recordDrop(d, 'invalid_signature'));
+            setComposerNotice(`Invalid admin delegation: ${err instanceof Error ? err.message : String(err)}`);
+          }
+        })();
+        return;
+      }
+
+      if (pkt.type === 'admin_action') {
+        const room = currentRooms[pkt.roomId];
+        if (!room) return;
+        void (async () => {
+          try {
+            const { target } = await verifyAdminActionPacket({ room, packet: pkt });
+            guard.commitReplay(pkt);
+            await applyVerifiedRemoteAdminAction(room, pkt, target);
+          } catch (err) {
+            setDiagnostics((d) => recordDrop(d, 'invalid_signature'));
+            setComposerNotice(`Invalid admin action: ${err instanceof Error ? err.message : String(err)}`);
+          }
+        })();
+        return;
+      }
+
       if (pkt.type === 'peer_relay') {
         // Only process if we are the intended relay peer
         if (pkt.relayPeerId !== me.authorId) return;
@@ -3585,6 +3789,44 @@ export default function App() {
         })();
         return;
       }
+
+      if (pkt.type === 'roster_sync') {
+        const room = currentRooms[pkt.roomId];
+        if (!room) return;
+        void (async () => {
+          try {
+            const verified = await verifyRosterSyncPacket({ room, packet: pkt });
+            guard.commitReplay(pkt);
+            let newlyAddedIds: AuthorId[] = [];
+            setRooms((prev) => {
+              const target = prev[pkt.roomId];
+              if (!target) return prev;
+              const applied = applyVerifiedRosterSyncToRoom(target, verified);
+              if (!applied.changed) return prev;
+              newlyAddedIds = applied.addedMemberIds;
+              return { ...prev, [pkt.roomId]: applied.room };
+            });
+            if (newlyAddedIds.length > 0) {
+              setComposerNotice(`Synchronized ${newlyAddedIds.length} member(s) in ${room.name}.`);
+              void sendControlEverywhere(
+                mesh,
+                createSyncRequest({
+                  senderId: me.authorId,
+                  targetId: pkt.senderId,
+                  roomId: room.roomId,
+                  currentEpoch: room.currentEpoch,
+                }),
+                Array.from(new Set([pkt.senderId, room.ownerId])).filter((id) => id !== me.authorId),
+              );
+            }
+            pulseSync(pkt.roomId);
+          } catch (err) {
+            setDiagnostics((d) => recordDrop(d, 'invalid_signature'));
+            setComposerNotice(`Invalid roster sync: ${err instanceof Error ? err.message : String(err)}`);
+          }
+        })();
+        return;
+      }
     }, {
       guard,
       onRejected: (reason) => {
@@ -3641,6 +3883,16 @@ export default function App() {
       void runRendezvousRoomDiscovery(activeRooms, true);
 
       const now = Date.now();
+      setRooms((prev) => {
+        let anyChanged = false;
+        const next: Record<string, RoomData> = {};
+        for (const [id, r] of Object.entries(prev)) {
+          const req = requeueUnackedMessagesOnReconnect(r, me.authorId, now);
+          next[id] = req.room;
+          if (req.requeuedIds.length > 0) anyChanged = true;
+        }
+        return anyChanged ? next : prev;
+      });
       for (const room of activeRooms) {
         const roomTargets = Object.values(room.members)
           .filter((m) => m.id !== me.authorId && m.status === 'active')
@@ -3649,21 +3901,24 @@ export default function App() {
           for (const rot of getPendingRotationPacketsForRetry(room)) {
             void sendControlEverywhere(currentMesh, rot, roomTargets);
           }
-        } else if (
+        }
+        if (
+          roomTargets.length > 0 &&
           syncCoordinatorRef.current.shouldSendSync(
             `${reason}:sr:${room.roomId}:${room.currentEpoch}`,
             now,
           )
         ) {
+          const primaryTarget = room.ownerId !== me.authorId ? room.ownerId : roomTargets[0];
           void sendControlEverywhere(
             currentMesh,
             createSyncRequest({
               senderId: me.authorId,
-              targetId: room.ownerId,
+              targetId: primaryTarget,
               roomId: room.roomId,
               currentEpoch: room.currentEpoch,
             }),
-            [room.ownerId],
+            room.ownerId !== me.authorId ? [room.ownerId, ...roomTargets] : roomTargets,
           );
         }
         if (syncCoordinatorRef.current.shouldSendSync(`${reason}:have:${room.roomId}`, now)) {
@@ -4335,6 +4590,14 @@ export default function App() {
           joinCode: joinedRoom.joinCode,
           keys: { ...existing.keys, ...joinedRoom.keys },
           members: { ...existing.members, ...joinedRoom.members },
+          adminDelegations: {
+            ...(existing.adminDelegations ?? {}),
+            ...(joinedRoom.adminDelegations ?? {}),
+          },
+          revokedDelegationVersions: {
+            ...(existing.revokedDelegationVersions ?? {}),
+            ...(joinedRoom.revokedDelegationVersions ?? {}),
+          },
         },
       };
     });
@@ -4446,6 +4709,15 @@ export default function App() {
     const room = stateRef.current.rooms[item.roomId];
     if (!host || !room) {
       setComposerNotice('Cannot approve join request: room is no longer available.');
+      return;
+    }
+    const auth = await verifyRoomDelegationAuthority({
+      room,
+      actorId: host.authorId,
+      requiredPermission: 'manage_join_requests',
+    });
+    if (!auth.ok) {
+      setComposerNotice('Only the room owner or an authorized admin can approve join requests.');
       return;
     }
     if (Date.now() > item.expiresAtMs) {
@@ -4590,6 +4862,15 @@ export default function App() {
     const host = stateRef.current.identity;
     const room = stateRef.current.rooms[item.roomId];
     if (!host || !room) return;
+    const auth = await verifyRoomDelegationAuthority({
+      room,
+      actorId: host.authorId,
+      requiredPermission: 'manage_join_requests',
+    });
+    if (!auth.ok) {
+      setComposerNotice('Only the room owner or an authorized admin can reject join requests.');
+      return;
+    }
     // Drop any lingering SPAKE2 challenge state for this request.
     pendingJoinChallengesRef.current.delete(`${item.request.senderId}:${requestId}`);
     try {
@@ -4614,17 +4895,150 @@ export default function App() {
     }
   }
 
+  async function handleSetAdminDelegation(
+    roomId: RoomId,
+    adminId: AuthorId,
+    permissions: AdminPermission[],
+    revoke: boolean,
+  ) {
+    const owner = stateRef.current.identity;
+    const room = stateRef.current.rooms[roomId];
+    if (!owner || !room || room.ownerId !== owner.authorId) {
+      setComposerNotice('Only the room owner can appoint or revoke Admins.');
+      return;
+    }
+    const targetMember = room.members[adminId];
+    if (!targetMember || targetMember.status !== 'active' || adminId === room.ownerId) {
+      setComposerNotice('Invalid target member for Admin delegation.');
+      return;
+    }
+    try {
+      const pkt: AdminDelegationPacket = revoke
+        ? await createRevokeAdminDelegationPacket({
+            senderIdentity: owner,
+            room,
+            adminId,
+          })
+        : await createAdminDelegationPacket({
+            senderIdentity: owner,
+            room,
+            adminId,
+            permissions,
+          });
+      const verified = await verifyAdminDelegationPacket({ room, packet: pkt });
+      setRooms((prev) => {
+        const target = prev[roomId];
+        if (!target || target.currentEpoch !== pkt.epoch) return prev;
+        const nextDelegations = { ...(target.adminDelegations ?? {}) };
+        if (revoke || verified.status === 'revoked') {
+          delete nextDelegations[adminId];
+        } else {
+          nextDelegations[adminId] = verified;
+        }
+        return {
+          ...prev,
+          [roomId]: {
+            ...target,
+            adminDelegations: nextDelegations,
+            revokedDelegationVersions: {
+              ...(target.revokedDelegationVersions ?? {}),
+              ...(revoke || verified.status === 'revoked'
+                ? { [adminId]: verified.version ?? pkt.version ?? 1 }
+                : {}),
+            },
+            members: {
+              ...target.members,
+              [adminId]: {
+                ...target.members[adminId],
+                role: revoke || verified.status === 'revoked' ? 'member' : 'admin',
+              },
+            },
+          },
+        };
+      });
+      const activeTargets = Object.values(room.members)
+        .filter((m) => m.status === 'active' && m.id !== owner.authorId)
+        .map((m) => m.id);
+      if (meshRef.current && activeTargets.length > 0) {
+        void sendControlEverywhere(meshRef.current, pkt, activeTargets);
+      }
+      setComposerNotice(
+        revoke
+          ? `Revoked Admin role from ${targetMember.displayName}.`
+          : `Appointed ${targetMember.displayName} as Admin (${verified.permissions.join(', ')}).`,
+      );
+    } catch (err) {
+      setComposerNotice(
+        `Failed to update Admin delegation: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
+  async function applyVerifiedRemoteAdminAction(
+    room: RoomData,
+    pkt: AdminActionPacket,
+    target: Member,
+  ) {
+    if (pkt.action === 'demote_admin' && target.id !== room.ownerId) {
+      setRooms((prev) => {
+        const targetRoom = prev[pkt.roomId];
+        if (!targetRoom) return prev;
+        const prevVersion = targetRoom.adminDelegations?.[target.id]?.version ?? 0;
+        const { [target.id]: _, ...restDelegations } = targetRoom.adminDelegations ?? {};
+        return {
+          ...prev,
+          [pkt.roomId]: {
+            ...targetRoom,
+            members: {
+              ...targetRoom.members,
+              [target.id]: {
+                ...targetRoom.members[target.id],
+                role: 'member',
+              },
+            },
+            adminDelegations: restDelegations,
+            revokedDelegationVersions: {
+              ...(targetRoom.revokedDelegationVersions ?? {}),
+              ...(prevVersion > 0 ? { [target.id]: prevVersion } : {}),
+            },
+          },
+        };
+      });
+      setComposerNotice(`Admin ${target.displayName} was demoted to member.`);
+    } else if (pkt.action === 'promote_member') {
+      // Only Host-signed AdminDelegationPacket grants verifiable Admin authority.
+      setComposerNotice(
+        `Received admin promotion notice for ${target.displayName}; awaiting Host-signed delegation.`,
+      );
+    }
+    pulseSync(pkt.roomId);
+  }
+
   async function handleJoinRoom(
     canonicalCode: string,
     manualAddr: string | null,
     expectedHostFingerprint: string | null = null,
-    p2pHint: { endpointId?: string; relayUrl?: string } | null = null,
+    p2pHint: JoinRoomP2pHint | null = null,
   ): Promise<
     | { ok: true; roomId: string }
     | { ok: false; kind: 'wrong-code' | 'not-found'; message: string; attemptsRemaining?: number }
   > {
     if (!identity) {
       return { ok: false, kind: 'not-found', message: 'Local identity is not initialized.' };
+    }
+    if (p2pHint?.inviteToken && consumedInviteTokensRef.current.has(p2pHint.inviteToken)) {
+      return {
+        ok: false,
+        kind: 'wrong-code',
+        message: 'This QR invitation has already been redeemed (replay rejected).',
+      };
+    }
+    if (p2pHint?.roomId && stateRef.current.rooms[p2pHint.roomId]) {
+      return {
+        ok: false,
+        kind: 'wrong-code',
+        message: 'You are already a member of this room.',
+      };
     }
 
     const nowMs = Date.now();
@@ -4715,9 +5129,16 @@ export default function App() {
         if (p2pHint?.endpointId && isTauriRuntime()) {
           const targetEndpointId = p2pHint.endpointId;
           const initialRelayUrl = p2pHint.relayUrl ?? null;
-          const serverAddr = validateRendezvousServerHostPort(stateRef.current.rendezvousServer);
+          const lanFallbackAddrs = manualAddr ? sanitizeDirectSocketAddrs([manualAddr]) : [];
+          const serverAddr = validateRendezvousServerHostPort(
+            p2pHint.rendezvousServer ?? stateRef.current.rendezvousServer,
+          );
           if (serverAddr) {
-            void lookupNativeRendezvousPeer(serverAddr, targetEndpointId)
+            void lookupNativeRendezvousPeer(
+              serverAddr,
+              targetEndpointId,
+              stateRef.current.rendezvousCustomCaPem,
+            )
               .then((ann) => {
                 const nowMs = Date.now();
                 const usable =
@@ -4726,7 +5147,8 @@ export default function App() {
                   ann.expiresAtMs > nowMs
                     ? ann
                     : null;
-                const directAddrs = usable ? sanitizeDirectSocketAddrs(usable.directAddrs) : [];
+                const discoveredAddrs = usable ? sanitizeDirectSocketAddrs(usable.directAddrs) : [];
+                const directAddrs = Array.from(new Set([...lanFallbackAddrs, ...discoveredAddrs]));
                 const relayUrl = usable?.relayUrl ?? initialRelayUrl;
                 return meshRef.current?.sendP2p({
                   authorId: 'join-host',
@@ -4742,6 +5164,7 @@ export default function App() {
                   authorId: 'join-host',
                   endpointId: targetEndpointId,
                   relayUrl: initialRelayUrl,
+                  directAddrs: lanFallbackAddrs,
                   lane: 'control',
                   packet: request,
                 });
@@ -4751,6 +5174,7 @@ export default function App() {
               authorId: 'join-host',
               endpointId: targetEndpointId,
               relayUrl: initialRelayUrl,
+              directAddrs: lanFallbackAddrs,
               lane: 'control',
               packet: request,
             });
@@ -4760,7 +5184,9 @@ export default function App() {
         // rendezvous directory which endpoint is hosting this code, so a typed
         // code can reach a host on a different network.
         if (!manualAddr && !p2pHint?.endpointId && isTauriRuntime()) {
-          const serverAddr = validateRendezvousServerHostPort(stateRef.current.rendezvousServer);
+          const serverAddr = validateRendezvousServerHostPort(
+            p2pHint?.rendezvousServer ?? stateRef.current.rendezvousServer,
+          );
           if (serverAddr) {
             void (async () => {
               const codeTag = await deriveBlindedJoinCodeTag(canonicalCode);
@@ -4796,7 +5222,12 @@ export default function App() {
         meshRef.current?.send(request);
       });
 
-      if (tabResult) return tabResult;
+      if (tabResult) {
+        if (tabResult.ok) {
+          markQrInviteConsumed(p2pHint?.inviteToken);
+        }
+        return tabResult;
+      }
     }
 
     // 2. Check discoverable simulated LAN rooms
@@ -5905,16 +6336,18 @@ export default function App() {
   }
 
   function handleToggleInvite(roomId: RoomId) {
-    const nextActive = !stateRef.current.rooms[roomId]?.inviteActive;
+    const room = stateRef.current.rooms[roomId];
+    if (!room) return;
+    const me = stateRef.current.identity;
+    if (!me || !canMemberManageInvites(room, me.authorId)) return;
+    const nextActive = !room.inviteActive;
     const inviteExpiresAtMs = nextActive ? Date.now() + 5 * 60_000 : null;
-    const committed = commitRoomMutation(roomId, (room) => ({
-      ...room,
+    const committed = commitRoomMutation(roomId, (r) => ({
+      ...r,
       inviteActive: nextActive,
       inviteExpiresAtMs,
     }));
     if (committed && nextActive) {
-      // stateRef was advanced synchronously by commitRoomMutation, so the
-      // announce can include the newly opened join-code tag immediately.
       void runRendezvousAnnounce(true);
     }
   }
@@ -5926,7 +6359,7 @@ export default function App() {
       return;
     }
     const room = stateRef.current.rooms[roomId];
-    if (!room || room.ownerId !== identity.authorId) return;
+    if (!room || !canMemberManageInvites(room, identity.authorId)) return;
 
     const newCode = generateJoinCode();
     const hlc = tickLocal(room.clock, Date.now());
@@ -6848,6 +7281,7 @@ export default function App() {
           <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain px-0 md:px-4">
             <JoinRoomModal
               existingRoomIds={Object.keys(rooms)}
+              consumedInviteTokens={consumedInviteTokens}
               pendingHostVerification={pendingHostVerification}
               onConfirmHostVerification={(reqId) => void handleConfirmHostVerification(reqId)}
               onRejectHostVerification={handleRejectHostVerification}
@@ -6868,6 +7302,7 @@ export default function App() {
               hostAlternateAddrs={lanReachability.allAddrs.slice(1)}
               hostEndpointId={nativeRuntimeInfo?.endpointId ?? null}
               hostRelayUrl={nativeRuntimeInfo?.relayUrls?.[0] ?? null}
+              hostRendezvousServer={rendezvousServer || null}
               hostListenStatus={lanReachability.statusMessage}
               isPinned={pinnedRoomIds.includes(activeRoom.roomId)}
               inviteSecondsRemaining={inviteSecondsRemaining}
@@ -6882,6 +7317,9 @@ export default function App() {
               onEmergencyRekey={() => void handleEmergencyRekey(activeRoom.roomId)}
               onRequestEpochCatchUp={() => handleRequestEpochCatchUp(activeRoom.roomId)}
               onRemoveMember={(id) => void handleRemoveMember(activeRoom.roomId, id)}
+              onSetAdminDelegation={(adminId, permissions, revoke) =>
+                void handleSetAdminDelegation(activeRoom.roomId, adminId, permissions, revoke)
+              }
               onToggleMute={() => handleToggleMute(activeRoom.roomId)}
               onLeaveRoom={(erase) => handleLeaveRoom(activeRoom.roomId, erase)}
               onToggleLabMode={(enabled) => void handleToggleLabMode(activeRoom.roomId, enabled)}
@@ -8029,6 +8467,7 @@ export default function App() {
           selfListenStatus={lanReachability.statusMessage}
           selfEndpointId={nativeRuntimeInfo?.endpointId ?? null}
           selfRelayUrl={nativeRuntimeInfo?.relayUrls?.[0] ?? null}
+          selfRendezvousServer={rendezvousServer || null}
           hostFingerprint={activeRoomHostFingerprint}
           allPeersOffline={allPeersOffline}
           inviteSecondsRemaining={inviteSecondsRemaining}
@@ -8040,6 +8479,7 @@ export default function App() {
           selectedFileId={selectedFileId}
           secretScanPrefs={secretScanPrefs}
           inspectFileBytes={(fileId) => fileTransferManagerRef.current.getInspectableFileBytes(fileId)}
+          canManageInvites={identity ? canMemberManageInvites(activeRoom, identity.authorId) : false}
           onChangeTab={setRightPanelTab}
           onClose={() => {
             setRightPanelOpen(false);

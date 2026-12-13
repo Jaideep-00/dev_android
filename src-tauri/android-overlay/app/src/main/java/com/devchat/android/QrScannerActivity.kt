@@ -25,8 +25,11 @@ import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
+import androidx.camera.core.resolutionselector.ResolutionSelector
+import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
+import android.util.Size
 import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
@@ -36,10 +39,12 @@ import com.google.zxing.DecodeHintType
 import com.google.zxing.MultiFormatReader
 import com.google.zxing.NotFoundException
 import com.google.zxing.PlanarYUVLuminanceSource
+import com.google.zxing.common.GlobalHistogramBinarizer
 import com.google.zxing.common.HybridBinarizer
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Dedicated camera QR scanner for DevChat room invitations (`devchat://join?...`).
@@ -57,12 +62,23 @@ class QrScannerActivity : AppCompatActivity() {
     private var camera: Camera? = null
     private var torchEnabled = false
     private val completed = AtomicBoolean(false)
+    private val startingCamera = AtomicBoolean(false)
+    private val frameCounter = AtomicInteger(0)
 
-    private val qrReader = MultiFormatReader().apply {
+    private val fastQrReader = MultiFormatReader().apply {
+        setHints(
+            mapOf(
+                DecodeHintType.POSSIBLE_FORMATS to listOf(BarcodeFormat.QR_CODE),
+            ),
+        )
+    }
+
+    private val thoroughQrReader = MultiFormatReader().apply {
         setHints(
             mapOf(
                 DecodeHintType.POSSIBLE_FORMATS to listOf(BarcodeFormat.QR_CODE),
                 DecodeHintType.TRY_HARDER to true,
+                DecodeHintType.ALSO_INVERTED to true,
             ),
         )
     }
@@ -71,7 +87,9 @@ class QrScannerActivity : AppCompatActivity() {
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
             if (granted) {
                 settingsButton.visibility = View.GONE
-                startCameraPreview()
+                if (cameraProvider == null && !completed.get()) {
+                    startCameraPreview()
+                }
             } else {
                 settingsButton.visibility = View.VISIBLE
                 statusText.text =
@@ -104,6 +122,18 @@ class QrScannerActivity : AppCompatActivity() {
         } else {
             statusText.text = "Requesting camera permission..."
             cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (!completed.get() &&
+            cameraProvider == null &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) ==
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            settingsButton.visibility = View.GONE
+            startCameraPreview()
         }
     }
 
@@ -231,16 +261,33 @@ class QrScannerActivity : AppCompatActivity() {
     }
 
     private fun startCameraPreview() {
+        if (!startingCamera.compareAndSet(false, true)) return
         val providerFuture = ProcessCameraProvider.getInstance(this)
         providerFuture.addListener(
             {
                 try {
                     val provider = providerFuture.get()
-                    cameraProvider = provider
-                    val preview = Preview.Builder().build().also {
-                        it.surfaceProvider = previewView.surfaceProvider
+                    if (completed.get() || isFinishing || isDestroyed) {
+                        startingCamera.set(false)
+                        return@addListener
                     }
+                    cameraProvider = provider
+                    val resolutionSelector = ResolutionSelector.Builder()
+                        .setResolutionStrategy(
+                            ResolutionStrategy(
+                                Size(1280, 720),
+                                ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER,
+                            ),
+                        )
+                        .build()
+                    val preview = Preview.Builder()
+                        .setResolutionSelector(resolutionSelector)
+                        .build()
+                        .also {
+                            it.surfaceProvider = previewView.surfaceProvider
+                        }
                     val analyzer = ImageAnalysis.Builder()
+                        .setResolutionSelector(resolutionSelector)
                         .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                         .build()
                         .also { analysis ->
@@ -264,6 +311,7 @@ class QrScannerActivity : AppCompatActivity() {
                             "Align QR code inside frame. Invitations require explicit confirmation before joining."
                     }
                 } catch (err: Exception) {
+                    startingCamera.set(false)
                     finishError("Unable to open device camera: ${err.message ?: "unavailable"}")
                 }
             },
@@ -298,13 +346,27 @@ class QrScannerActivity : AppCompatActivity() {
                     image.height,
                     false,
                 )
-                val bitmap = BinaryBitmap(HybridBinarizer(source))
-                val result = qrReader.decodeWithState(bitmap)
-                val text = result?.text?.trim().orEmpty()
-                if (text.isNotEmpty() && completed.compareAndSet(false, true)) {
+                val frameIdx = frameCounter.incrementAndGet()
+                var decodedText = ""
+                try {
+                    val fastBitmap = BinaryBitmap(HybridBinarizer(source))
+                    decodedText = fastQrReader.decodeWithState(fastBitmap)?.text?.trim().orEmpty()
+                } catch (_: NotFoundException) {
+                    if (frameIdx % 3 == 0) {
+                        try {
+                            val altBitmap = BinaryBitmap(GlobalHistogramBinarizer(source))
+                            decodedText = thoroughQrReader.decodeWithState(altBitmap)?.text?.trim().orEmpty()
+                        } catch (_: NotFoundException) {
+                            // Also run TRY_HARDER + Hybrid on dense high-version QRs
+                            val denseBitmap = BinaryBitmap(HybridBinarizer(source))
+                            decodedText = thoroughQrReader.decodeWithState(denseBitmap)?.text?.trim().orEmpty()
+                        }
+                    }
+                }
+                if (decodedText.isNotEmpty() && completed.compareAndSet(false, true)) {
                     runOnUiThread {
                         releaseCameraResources()
-                        DevChatAndroidBridge.deliverQrResult(requestId, true, text)
+                        DevChatAndroidBridge.deliverQrResult(requestId, true, decodedText)
                         finish()
                     }
                 }
@@ -314,18 +376,21 @@ class QrScannerActivity : AppCompatActivity() {
         } catch (_: Throwable) {
             // Ignore malformed single frame
         } finally {
-            qrReader.reset()
+            fastQrReader.reset()
+            thoroughQrReader.reset()
             image.close()
         }
     }
 
     private fun releaseCameraResources() {
+        startingCamera.set(false)
         try {
             cameraProvider?.unbindAll()
         } catch (_: Throwable) {
             // Ignore camera teardown races
         }
         camera = null
+        cameraProvider = null
     }
 
     private fun finishCancelled() {

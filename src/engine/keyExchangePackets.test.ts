@@ -724,7 +724,7 @@ describe('keyExchangePackets - key rotation integration', () => {
 
     await expect(
       verifyKeyRotation({ room, packet: { ...packet, senderId: bob.authorId }, identity: bob }),
-    ).rejects.toThrow(/owner/);
+    ).rejects.toThrow(/(?:owner|authority)/);
 
     await expect(
       verifyKeyRotation({
@@ -732,7 +732,7 @@ describe('keyExchangePackets - key rotation integration', () => {
         packet,
         identity: bob,
       }),
-    ).rejects.toThrow(/owner/);
+    ).rejects.toThrow(/(?:owner|authority)/);
   });
 
   it('rejects replayed rotations after the epoch has advanced', async () => {
@@ -782,7 +782,7 @@ describe('keyExchangePackets - key rotation integration', () => {
         newKeyBase64: generateRoomKeyBase64(),
         newJoinCode: generateJoinCode(),
       }),
-    ).rejects.toThrow(/Only the room owner can rotate keys/);
+    ).rejects.toThrow(/(?:owner|authority)/);
   });
 
   it('rejects rotation when removed member is not active', async () => {
@@ -887,7 +887,7 @@ describe('keyExchangePackets - member announcements', () => {
 
     await expect(
       verifyMemberJoined({ room, packet: { ...packet, senderId: bob.authorId } }),
-    ).rejects.toThrow(/owner/);
+    ).rejects.toThrow(/(?:owner|authority)/);
 
     const mismatched = { ...member, id: host.authorId };
     await expect(

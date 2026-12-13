@@ -92,3 +92,34 @@ export async function verifyMessage(
 ): Promise<boolean> {
   return verifyPayload(publicKeyJwk, canonicalMessagePayload(fields), signatureHex);
 }
+
+export const ADMIN_DELEGATION_DOMAIN = 'devchat:admin-delegation:v1:';
+
+/**
+ * Deterministic canonical payload signed by the room owner when granting or
+ * revoking an Admin's delegated authority. Shared across offline action checks
+ * and Admin-signed QR invitations so both platforms verify identically.
+ */
+export function canonicalAdminDelegationPayload(params: {
+  roomId: RoomId;
+  senderId: AuthorId;
+  adminId: AuthorId;
+  permissions: readonly string[];
+  issuedAtMs: number;
+  expiresAtMs: number;
+  version?: number;
+}): string {
+  const sortedPerms = Array.from(new Set(params.permissions)).sort();
+  return (
+    ADMIN_DELEGATION_DOMAIN +
+    stableStringify({
+      roomId: params.roomId,
+      senderId: params.senderId,
+      adminId: params.adminId,
+      permissions: sortedPerms,
+      issuedAtMs: params.issuedAtMs,
+      expiresAtMs: params.expiresAtMs,
+      version: params.version ?? 1,
+    })
+  );
+}

@@ -516,8 +516,17 @@ object DevChatAndroidBridge {
     @JvmStatic
     fun startQrScanner(context: Context, requestId: String) {
         val activity = activityRef?.get()
-        synchronized(lock) {
-            pendingQrRequestIds.add(requestId)
+        val alreadyPending = synchronized(lock) {
+            if (pendingQrRequestIds.isNotEmpty()) {
+                true
+            } else {
+                pendingQrRequestIds.add(requestId)
+                false
+            }
+        }
+        if (alreadyPending) {
+            deliverQrResult(requestId, false, "QR scanner already active; cancel or complete the current scan first.")
+            return
         }
         val launchTarget: Context = activity ?: context
         val intent = Intent(launchTarget, QrScannerActivity::class.java).apply {
@@ -530,6 +539,9 @@ object DevChatAndroidBridge {
             try {
                 launchTarget.startActivity(intent)
             } catch (t: Throwable) {
+                synchronized(lock) {
+                    pendingQrRequestIds.remove(requestId)
+                }
                 deliverQrResult(
                     requestId,
                     false,

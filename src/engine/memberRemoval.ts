@@ -4,6 +4,7 @@ import { generateJoinCode } from './joinCode';
 import {
   applyKeyRotation,
   buildKeyRotationPacket,
+  verifyRoomDelegationAuthority,
   type KeyRotatePacket,
 } from './keyExchangePackets';
 import { EMERGENCY_REKEY_SENTINEL_ID } from './lanChannel';
@@ -80,51 +81,60 @@ async function executeEpochRotation(
   if (inFlightRooms.has(roomId)) {
     return { ok: false, error: spec.busyMessage };
   }
-
-  const identity = getIdentity();
-  if (!identity) {
-    return { ok: false, error: 'Local identity is not initialized.' };
-  }
-
-  const snapshot = getRoom(roomId);
-  if (!snapshot) {
-    return { ok: false, error: 'Room not found.' };
-  }
-  if (snapshot.ownerId !== identity.authorId) {
-    return {
-      ok: false,
-      error:
-        spec.rotationKind === 'member_removal'
-          ? 'Only the room owner can remove members.'
-          : 'Only the room owner can perform an emergency room re-key.',
-    };
-  }
-  const selfMember = snapshot.members[identity.authorId];
-  if (!selfMember || selfMember.status !== 'active') {
-    return {
-      ok: false,
-      error:
-        spec.rotationKind === 'member_removal'
-          ? 'Removed members cannot remove other members.'
-          : 'Removed members cannot perform an emergency room re-key.',
-    };
-  }
-
-  let removedDisplayName = '';
-  const targetId = spec.targetId;
-  if (spec.rotationKind === 'member_removal') {
-    if (!targetId || targetId === snapshot.ownerId) {
-      return { ok: false, error: 'The room owner cannot be removed.' };
-    }
-    const target = snapshot.members[targetId];
-    if (!target || target.status !== 'active') {
-      return { ok: false, error: 'Member is not active in this room.' };
-    }
-    removedDisplayName = target.displayName;
-  }
-
   inFlightRooms.add(roomId);
+
   try {
+    const identity = getIdentity();
+    if (!identity) {
+      return { ok: false, error: 'Local identity is not initialized.' };
+    }
+
+    const snapshot = getRoom(roomId);
+    if (!snapshot) {
+      return { ok: false, error: 'Room not found.' };
+    }
+    const selfMember = snapshot.members[identity.authorId];
+    if (!selfMember || selfMember.status !== 'active') {
+      return {
+        ok: false,
+        error:
+          spec.rotationKind === 'member_removal'
+            ? 'Removed members cannot remove other members.'
+            : 'Removed members cannot perform an emergency room re-key.',
+      };
+    }
+    const requiredPerm = spec.rotationKind === 'member_removal' ? 'remove_member' : 'rotate_keys';
+    const auth = await verifyRoomDelegationAuthority({
+      room: snapshot,
+      actorId: identity.authorId,
+      requiredPermission: requiredPerm,
+    });
+    if (!auth.ok) {
+      return {
+        ok: false,
+        error:
+          spec.rotationKind === 'member_removal'
+            ? 'Only the room owner or a delegated Admin can remove members.'
+            : 'Only the room owner or a delegated Admin can perform an emergency room re-key.',
+      };
+    }
+
+    let removedDisplayName = '';
+    const targetId = spec.targetId;
+    if (spec.rotationKind === 'member_removal') {
+      if (!targetId || targetId === snapshot.ownerId) {
+        return { ok: false, error: 'The room owner cannot be removed.' };
+      }
+      const target = snapshot.members[targetId];
+      if (!target || target.status !== 'active') {
+        return { ok: false, error: 'Member is not active in this room.' };
+      }
+      if (target.role === 'admin' && !auth.isOwner) {
+        return { ok: false, error: 'Only the room owner can remove an Admin.' };
+      }
+      removedDisplayName = target.displayName;
+    }
+
     const expectedEpoch: Epoch = snapshot.currentEpoch;
     const expectedSeq: Sequence = snapshot.localNextSeq;
     const expectedActiveSig = activeMemberIdsSignature(snapshot);
@@ -196,8 +206,20 @@ async function executeEpochRotation(
       .map((m) => m.id);
 
     const committed = commitRoom(roomId, (latest) => {
-      if (latest.ownerId !== identity.authorId) return null;
-      if (latest.members[identity.authorId]?.status !== 'active') return null;
+      const latestActor = latest.members[identity.authorId];
+      if (!latestActor || latestActor.status !== 'active') return null;
+      if (latest.ownerId !== identity.authorId) {
+        const del = latest.adminDelegations?.[identity.authorId];
+        if (
+          latestActor.role !== 'admin' ||
+          !del ||
+          del.status === 'revoked' ||
+          (del.version ?? 1) <= (latest.revokedDelegationVersions?.[identity.authorId] ?? 0) ||
+          !del.permissions.includes(requiredPerm)
+        ) {
+          return null;
+        }
+      }
       if (
         spec.rotationKind === 'member_removal' &&
         (!targetId || latest.members[targetId]?.status !== 'active')

@@ -781,15 +781,15 @@ export function DiagnosticsScreen({
                         style={{ backgroundColor: 'var(--bg)', borderColor: 'var(--border)', color: 'var(--text)' }}
                       >
                         <option value="disabled">LAN + Direct Only</option>
-                        <option value="custom">Custom HTTPS Relay</option>
-                        <option value="default_public">Public N0 Relays</option>
+                        <option value="custom">Custom Relay (TURN / HTTPS)</option>
+                        <option value="default_public">Public Relays</option>
                       </select>
                       {relayModeInput === 'custom' && (
                         <input
-                          type="url"
+                          type="text"
                           value={customRelayUrl}
                           onChange={(e) => setCustomRelayUrl(e.target.value)}
-                          placeholder="https://relay.example.com"
+                          placeholder="turn:host:3478?username=...&password=... or https://relay.example.com"
                           className="flex-1 min-w-[180px] h-8 px-2.5 rounded-[6px] border font-mono text-xs"
                           style={{ backgroundColor: 'var(--bg)', borderColor: 'var(--border)', color: 'var(--text)' }}
                         />

@@ -1,4 +1,5 @@
 pub mod clock;
+pub mod interface;
 pub mod join_code;
 pub mod safety;
 pub mod sync;
@@ -6,6 +7,9 @@ pub mod transport;
 pub mod types;
 
 pub use clock::{compare_hlc, compare_message_order, tick_local, tick_receive};
+pub use interface::{
+    cached_android_interfaces, enumerate_lan_interfaces, update_android_interfaces,
+};
 pub use join_code::{
     format_join_code, generate_join_code, is_valid_join_code, normalize_join_code,
 };

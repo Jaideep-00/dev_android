@@ -80,7 +80,7 @@ export interface Message {
   lastAttemptAtMs?: number;
 }
 
-export type MemberRole = 'owner' | 'teacher' | 'member';
+export type MemberRole = 'owner' | 'admin' | 'teacher' | 'member';
 export type PeerPresence = 'connected' | 'nearby' | 'offline' | 'reconnecting';
 export type SyncDotState = 'connected' | 'syncing' | 'offline' | 'error';
 
@@ -108,6 +108,35 @@ export interface Member {
   relayUrl?: string;
   publicKeyJwk?: JsonWebKey;
 }
+
+/** Signed delegation from Owner to Admin specifying granted permissions. */
+export interface AdminDelegation {
+  /** Admin's author ID. */
+  adminId: AuthorId;
+  /** Permissions granted by the Owner. */
+  permissions: AdminPermission[];
+  /** Monotonically increasing version for revocation & anti-rollback protection. */
+  version?: number;
+  /** Unix ms when delegation was issued. */
+  issuedAtMs: number;
+  /** Unix ms when delegation expires (0 = no expiry). */
+  expiresAtMs: number;
+  /** Owner's signature over the canonical delegation payload. */
+  ownerSignatureHex: string;
+  /** Owner's public key fingerprint for verification. */
+  ownerFingerprint: string;
+  /** Delegation lifecycle status. */
+  status?: 'active' | 'revoked';
+}
+
+/** Permissions that can be delegated to an Admin. */
+export type AdminPermission =
+  | 'generate_invites'
+  | 'manage_join_requests'
+  | 'promote_member'
+  | 'demote_admin'
+  | 'remove_member'
+  | 'rotate_keys';
 
 export interface AuthorLogStateData {
   highestContiguous: Sequence;
@@ -256,6 +285,10 @@ export interface RoomData {
   rotationHistory?: Record<Epoch, StoredKeyRotationPacket>;
   pendingRotationAcks?: Record<Epoch, AuthorId[]>;
   memberAnnouncements?: Record<AuthorId, StoredMemberJoinedPacket>;
+  /** Owner-signed delegations granting Admin permissions. */
+  adminDelegations?: Record<AuthorId, AdminDelegation>;
+  /** Highest delegation version revoked per adminId (prevents replay of older delegations). */
+  revokedDelegationVersions?: Record<AuthorId, number>;
   labModeEnabled?: boolean;
   labSubmissions?: Record<
     string,

@@ -18,9 +18,13 @@ import {
 } from 'lucide-react';
 import { formatPublicKeyFingerprint } from '../engine/crypto';
 import type { JoinRequestPacket } from '../engine/keyExchangePackets';
-import { createRoomInviteUri, createSignedRoomInviteUri } from '../engine/qrInvite';
+import {
+  canMemberManageInvites,
+  createRoomInviteUri,
+  createSignedInviteForMember,
+} from '../engine/qrInvite';
 import { getActiveMemberCount, getConnectedPeerCount, getOrderedMessages } from '../engine/sync';
-import type { AuthorId, LocalIdentity, Member, RoomData } from '../engine/types';
+import type { AdminPermission, AuthorId, LocalIdentity, Member, RoomData } from '../engine/types';
 import { InviteQrCode } from './InviteQrCode';
 import { PeerAvatar } from './PeerAvatar';
 
@@ -41,6 +45,7 @@ interface RoomSettingsScreenProps {
   hostAlternateAddrs?: string[];
   hostEndpointId?: string | null;
   hostRelayUrl?: string | null;
+  hostRendezvousServer?: string | null;
   hostListenStatus?: string;
   isPinned?: boolean;
   inviteSecondsRemaining?: number;
@@ -59,6 +64,11 @@ interface RoomSettingsScreenProps {
   onLeaveRoom: (eraseHistory: boolean) => void;
   onToggleLabMode?: (enabled: boolean) => void;
   onSetMemberRole?: (memberId: AuthorId, role: 'teacher' | 'member') => void;
+  onSetAdminDelegation?: (
+    adminId: AuthorId,
+    permissions: AdminPermission[],
+    revoke: boolean,
+  ) => void;
   onRequestLocalhostShare?: (params: {
     targetId: AuthorId;
     port: number;
@@ -76,6 +86,7 @@ export function RoomSettingsScreen({
   hostAlternateAddrs = [],
   hostEndpointId = null,
   hostRelayUrl = null,
+  hostRendezvousServer = null,
   hostListenStatus,
   isPinned = false,
   inviteSecondsRemaining = 0,
@@ -94,9 +105,15 @@ export function RoomSettingsScreen({
   onLeaveRoom,
   onToggleLabMode,
   onSetMemberRole,
+  onSetAdminDelegation,
   onRequestLocalhostShare,
 }: RoomSettingsScreenProps) {
   const [confirmRemoveId, setConfirmRemoveId] = useState<AuthorId | null>(null);
+  const [editingAdminId, setEditingAdminId] = useState<AuthorId | null>(null);
+  const [draftAdminPerms, setDraftAdminPerms] = useState<AdminPermission[]>([
+    'generate_invites',
+    'manage_join_requests',
+  ]);
   const [confirmRekey, setConfirmRekey] = useState(false);
   const [confirmLeave, setConfirmLeave] = useState(false);
   const [copiedCode, setCopiedCode] = useState(false);
@@ -110,27 +127,39 @@ export function RoomSettingsScreen({
     Object.values(room.members).find((m) => m.id !== selfId && m.status === 'active')?.id ?? '',
   );
 
+  const isOwner = room.ownerId === selfId;
+  const selfDelegation = room.adminDelegations?.[selfId];
+  const hasActiveDelegation = Boolean(
+    room.members[selfId]?.status === 'active' &&
+      room.members[selfId]?.role === 'admin' &&
+      selfDelegation &&
+      selfDelegation.status !== 'revoked' &&
+      (selfDelegation.expiresAtMs === 0 || selfDelegation.expiresAtMs > Date.now()),
+  );
+  const canRemoveMembers =
+    isOwner || (hasActiveDelegation && Boolean(selfDelegation?.permissions.includes('remove_member')));
+  const canRotateKeys =
+    isOwner || (hasActiveDelegation && Boolean(selfDelegation?.permissions.includes('rotate_keys')));
+  const canManageInvites = canMemberManageInvites(room, selfId);
+
   const [signedQrUri, setSignedQrUri] = useState<string | null>(null);
   useEffect(() => {
     let cancelled = false;
-    if (!hostFingerprint || !room.inviteActive || !selfIdentity) {
+    if (!hostFingerprint || !room.inviteActive || !selfIdentity || !canManageInvites) {
       setSignedQrUri(null);
       return;
     }
-    void createSignedRoomInviteUri({
-      joinCode: room.joinCode,
+    void createSignedInviteForMember({
+      room,
+      selfIdentity,
       hostFingerprint,
-      hostPublicKeyJwk: selfIdentity.publicKeyJwk,
-      hostPrivateKeyJwk: selfIdentity.privateKeyJwk,
-      inviterName: selfIdentity.displayName,
-      expiresAtMs: Date.now() + Math.max(60_000, inviteSecondsRemaining * 1000),
-      roomName: room.name,
       hostAddr: hostListenAddr,
-      hostEndpointId: hostEndpointId ?? undefined,
-      hostRelayUrl: hostRelayUrl ?? undefined,
+      hostEndpointId,
+      hostRelayUrl,
+      rendezvousServer: hostRendezvousServer,
     })
       .then((res) => {
-        if (!cancelled) setSignedQrUri(res.uri);
+        if (!cancelled) setSignedQrUri(res?.uri ?? null);
       })
       .catch(() => {
         if (!cancelled) setSignedQrUri(null);
@@ -139,44 +168,51 @@ export function RoomSettingsScreen({
       cancelled = true;
     };
   }, [
+    canManageInvites,
     hostFingerprint,
+    room.roomId,
     room.inviteActive,
+    room.inviteExpiresAtMs,
     room.joinCode,
     room.name,
+    room.adminDelegations,
     selfIdentity,
     hostListenAddr,
     hostEndpointId,
     hostRelayUrl,
-    inviteSecondsRemaining,
+    hostRendezvousServer,
   ]);
 
   const inviteQrPayload = useMemo(() => {
-    if (!hostFingerprint || !room.inviteActive) return null;
+    if (!hostFingerprint || !room.inviteActive || !canManageInvites) return null;
     try {
       const base = createRoomInviteUri({
         joinCode: room.joinCode,
+        roomId: room.roomId,
         hostFingerprint,
         roomName: room.name,
         hostAddr: hostListenAddr,
         hostEndpointId: hostEndpointId ?? undefined,
         hostRelayUrl: hostRelayUrl ?? undefined,
+        rendezvousServer: hostRendezvousServer ?? undefined,
       });
       return signedQrUri ? { ...base, uri: signedQrUri } : base;
     } catch {
       return null;
     }
   }, [
+    canManageInvites,
     hostFingerprint,
     room.inviteActive,
     room.joinCode,
+    room.roomId,
     room.name,
     hostListenAddr,
     hostEndpointId,
     hostRelayUrl,
+    hostRendezvousServer,
     signedQrUri,
   ]);
-
-  const isOwner = room.ownerId === selfId;
   const members = Object.values(room.members);
   const activeCount = getActiveMemberCount(room);
   const connectedCount = getConnectedPeerCount(room, selfId);
@@ -417,124 +453,251 @@ export function RoomSettingsScreen({
 
                 <ul className="m-0 p-0 list-none divide-y" style={{ borderColor: 'var(--border)' }}>
                   {members.map((m) => {
+                    const memberDelegation = room.adminDelegations?.[m.id];
+                    const hasAdminRole =
+                      m.role === 'admin' &&
+                      memberDelegation &&
+                      memberDelegation.status !== 'revoked';
                     const roleText =
                       m.role === 'owner'
                         ? 'Owner'
-                        : m.role === 'teacher'
-                          ? 'Teacher'
-                          : 'Member';
+                        : m.role === 'admin'
+                          ? 'Admin'
+                          : m.role === 'teacher'
+                            ? 'Teacher'
+                            : 'Member';
+                    const canRemoveThisMember =
+                      m.status === 'active' &&
+                      m.id !== room.ownerId &&
+                      m.id !== selfId &&
+                      (isOwner || (canRemoveMembers && m.role !== 'admin'));
+                    const permOptions: Array<{ id: AdminPermission; label: string }> = [
+                      { id: 'generate_invites', label: 'Invites & QR' },
+                      { id: 'manage_join_requests', label: 'Approve / reject joins' },
+                      { id: 'remove_member', label: 'Remove members' },
+                      { id: 'rotate_keys', label: 'Rotate keys' },
+                      { id: 'promote_member', label: 'Promote' },
+                      { id: 'demote_admin', label: 'Demote' },
+                    ];
                     return (
                       <li
                         key={m.id}
-                        className="py-3 flex flex-wrap items-center justify-between gap-3 border-b last:border-b-0"
+                        className="py-3 flex flex-col gap-2.5 border-b last:border-b-0"
                         style={{ borderColor: 'var(--border)' }}
                       >
-                        <div className="flex items-center gap-3 min-w-[180px]">
-                          <PeerAvatar id={m.id} name={m.displayName} size="md" />
-                          <div className="min-w-0">
-                            <div
-                              className={`text-[13.5px] font-semibold truncate ${
-                                m.status === 'removed' ? 'line-through opacity-60' : ''
-                              }`}
-                            >
-                              {m.displayName}
-                              {m.id === selfId ? ' (you)' : ''}
-                            </div>
-                            <div className="font-mono text-[11px]" style={{ color: 'var(--muted)' }}>
-                              {m.id.slice(0, 4)} {m.id.slice(4, 8)}
+                        <div className="flex flex-wrap items-center justify-between gap-3">
+                          <div className="flex items-center gap-3 min-w-[180px]">
+                            <PeerAvatar id={m.id} name={m.displayName} size="md" />
+                            <div className="min-w-0">
+                              <div
+                                className={`text-[13.5px] font-semibold truncate ${
+                                  m.status === 'removed' ? 'line-through opacity-60' : ''
+                                }`}
+                              >
+                                {m.displayName}
+                                {m.id === selfId ? ' (you)' : ''}
+                              </div>
+                              <div className="font-mono text-[11px]" style={{ color: 'var(--muted)' }}>
+                                {m.id.slice(0, 4)} {m.id.slice(4, 8)}
+                                {hasAdminRole && memberDelegation.permissions.length > 0
+                                  ? ` · ${memberDelegation.permissions.join(', ')}`
+                                  : ''}
+                              </div>
                             </div>
                           </div>
-                        </div>
 
-                        <div className="flex items-center gap-3">
-                          <span
-                            className="px-2 py-0.5 rounded-[5px] border text-[11px] font-medium"
-                            style={{
-                              borderColor:
-                                m.role === 'owner' || m.role === 'teacher'
-                                  ? 'var(--accent-fill)'
-                                  : 'var(--border)',
-                              color:
-                                m.role === 'owner'
-                                  ? 'var(--accent-text)'
-                                  : m.role === 'teacher'
-                                    ? 'var(--info)'
-                                    : 'var(--muted)',
-                              backgroundColor: 'var(--bg)',
-                            }}
-                          >
-                            {roleText}
-                          </span>
-                          <div className="min-w-[92px]">{renderPresenceBadge(m)}</div>
-                        </div>
-
-                        <div className="flex items-center gap-2 shrink-0">
-                          {m.id === selfId ? (
-                            <span className="text-xs" style={{ color: 'var(--muted)' }}>
-                              Owner authority
+                          <div className="flex items-center gap-3">
+                            <span
+                              className="px-2 py-0.5 rounded-[5px] border text-[11px] font-medium"
+                              style={{
+                                borderColor:
+                                  m.role === 'owner' || m.role === 'admin' || m.role === 'teacher'
+                                    ? 'var(--accent-fill)'
+                                    : 'var(--border)',
+                                color:
+                                  m.role === 'owner' || m.role === 'admin'
+                                    ? 'var(--accent-text)'
+                                    : m.role === 'teacher'
+                                      ? 'var(--info)'
+                                      : 'var(--muted)',
+                                backgroundColor: 'var(--bg)',
+                              }}
+                            >
+                              {roleText}
                             </span>
-                          ) : isOwner && m.status === 'active' ? (
-                            <>
-                              {room.labModeEnabled && onSetMemberRole && (
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    onSetMemberRole(
-                                      m.id,
-                                      m.role === 'teacher' ? 'member' : 'teacher',
-                                    )
-                                  }
-                                  className="px-2.5 py-1.5 text-xs font-medium rounded-[7px] hover:bg-[var(--hover)] cursor-pointer bg-transparent border-0"
-                                  style={{ color: 'var(--text)' }}
-                                >
-                                  {m.role === 'teacher' ? 'Set participant' : 'Make teacher'}
-                                </button>
-                              )}
+                            <div className="min-w-[92px]">{renderPresenceBadge(m)}</div>
+                          </div>
 
-                              {confirmRemoveId === m.id ? (
-                                <div className="flex items-center gap-2">
+                          <div className="flex items-center gap-2 shrink-0">
+                            {m.id === selfId ? (
+                              <span className="text-xs" style={{ color: 'var(--muted)' }}>
+                                {isOwner ? 'Owner authority' : hasActiveDelegation ? 'Delegated Admin' : 'Member'}
+                              </span>
+                            ) : m.status === 'active' ? (
+                              <>
+                                {isOwner && onSetAdminDelegation && (
                                   <button
                                     type="button"
                                     onClick={() => {
-                                      onRemoveMember(m.id);
-                                      setConfirmRemoveId(null);
+                                      if (editingAdminId === m.id) {
+                                        setEditingAdminId(null);
+                                      } else {
+                                        setEditingAdminId(m.id);
+                                        setDraftAdminPerms(
+                                          hasAdminRole && memberDelegation.permissions.length > 0
+                                            ? [...memberDelegation.permissions]
+                                            : ['generate_invites', 'manage_join_requests'],
+                                        );
+                                      }
                                     }}
-                                    className="px-3 py-1.5 text-xs font-semibold rounded-[7px] border inline-flex items-center gap-1.5 cursor-pointer"
+                                    className="px-2.5 py-1.5 text-xs font-medium rounded-[7px] border cursor-pointer"
                                     style={{
-                                      borderColor: 'var(--danger)',
-                                      color: 'var(--danger)',
+                                      borderColor: 'var(--border)',
+                                      color: 'var(--text)',
                                       backgroundColor: 'var(--bg)',
                                     }}
                                   >
-                                    <KeyRound className="w-3.5 h-3.5" />
-                                    <span>Remove &amp; rotate key</span>
+                                    {m.role === 'admin' ? 'Manage Admin' : 'Make Admin'}
                                   </button>
+                                )}
+
+                                {isOwner && room.labModeEnabled && onSetMemberRole && (
                                   <button
                                     type="button"
-                                    onClick={() => setConfirmRemoveId(null)}
-                                    className="px-2 py-1.5 text-xs rounded-[7px] cursor-pointer bg-transparent border-0"
-                                    style={{ color: 'var(--muted)' }}
+                                    onClick={() =>
+                                      onSetMemberRole(
+                                        m.id,
+                                        m.role === 'teacher' ? 'member' : 'teacher',
+                                      )
+                                    }
+                                    className="px-2.5 py-1.5 text-xs font-medium rounded-[7px] hover:bg-[var(--hover)] cursor-pointer bg-transparent border-0"
+                                    style={{ color: 'var(--text)' }}
                                   >
-                                    Cancel
+                                    {m.role === 'teacher' ? 'Set participant' : 'Make teacher'}
                                   </button>
-                                </div>
-                              ) : (
+                                )}
+
+                                {canRemoveThisMember &&
+                                  (confirmRemoveId === m.id ? (
+                                    <div className="flex items-center gap-2">
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          onRemoveMember(m.id);
+                                          setConfirmRemoveId(null);
+                                        }}
+                                        className="px-3 py-1.5 text-xs font-semibold rounded-[7px] border inline-flex items-center gap-1.5 cursor-pointer"
+                                        style={{
+                                          borderColor: 'var(--danger)',
+                                          color: 'var(--danger)',
+                                          backgroundColor: 'var(--bg)',
+                                        }}
+                                      >
+                                        <KeyRound className="w-3.5 h-3.5" />
+                                        <span>Remove &amp; rotate key</span>
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => setConfirmRemoveId(null)}
+                                        className="px-2 py-1.5 text-xs rounded-[7px] cursor-pointer bg-transparent border-0"
+                                        style={{ color: 'var(--muted)' }}
+                                      >
+                                        Cancel
+                                      </button>
+                                    </div>
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      onClick={() => setConfirmRemoveId(m.id)}
+                                      className="px-3 py-1.5 text-xs font-semibold rounded-[7px] border cursor-pointer"
+                                      style={{
+                                        borderColor: 'var(--danger)',
+                                        color: 'var(--danger)',
+                                        backgroundColor: 'transparent',
+                                      }}
+                                    >
+                                      Remove
+                                    </button>
+                                  ))}
+                              </>
+                            ) : null}
+                          </div>
+                        </div>
+
+                        {isOwner && editingAdminId === m.id && onSetAdminDelegation && (
+                          <div
+                            className="p-3 rounded-[9px] border space-y-2.5"
+                            style={{ backgroundColor: 'var(--bg)', borderColor: 'var(--border)' }}
+                          >
+                            <div className="text-xs font-semibold">
+                              Signed Admin Permissions for {m.displayName}
+                            </div>
+                            <div className="flex flex-wrap gap-2">
+                              {permOptions.map((opt) => {
+                                const checked = draftAdminPerms.includes(opt.id);
+                                return (
+                                  <label
+                                    key={opt.id}
+                                    className="inline-flex items-center gap-1.5 text-xs px-2 py-1 rounded-[6px] border cursor-pointer"
+                                    style={{ borderColor: 'var(--border)' }}
+                                  >
+                                    <input
+                                      type="checkbox"
+                                      checked={checked}
+                                      onChange={() =>
+                                        setDraftAdminPerms((prev) =>
+                                          prev.includes(opt.id)
+                                            ? prev.filter((p) => p !== opt.id)
+                                            : [...prev, opt.id],
+                                        )
+                                      }
+                                    />
+                                    <span>{opt.label}</span>
+                                  </label>
+                                );
+                              })}
+                            </div>
+                            <div className="flex flex-wrap items-center gap-2">
+                              <button
+                                type="button"
+                                disabled={draftAdminPerms.length === 0}
+                                onClick={() => {
+                                  onSetAdminDelegation(m.id, draftAdminPerms, false);
+                                  setEditingAdminId(null);
+                                }}
+                                className="h-8 px-3 rounded-[7px] text-xs font-semibold cursor-pointer border-0 disabled:opacity-50"
+                                style={{ backgroundColor: 'var(--accent-fill)', color: '#fff' }}
+                              >
+                                Sign &amp; grant Admin
+                              </button>
+                              {m.role === 'admin' && (
                                 <button
                                   type="button"
-                                  onClick={() => setConfirmRemoveId(m.id)}
-                                  className="px-3 py-1.5 text-xs font-semibold rounded-[7px] border cursor-pointer"
+                                  onClick={() => {
+                                    onSetAdminDelegation(m.id, [], true);
+                                    setEditingAdminId(null);
+                                  }}
+                                  className="h-8 px-3 rounded-[7px] border text-xs font-semibold cursor-pointer"
                                   style={{
                                     borderColor: 'var(--danger)',
                                     color: 'var(--danger)',
                                     backgroundColor: 'transparent',
                                   }}
                                 >
-                                  Remove
+                                  Revoke Admin
                                 </button>
                               )}
-                            </>
-                          ) : null}
-                        </div>
+                              <button
+                                type="button"
+                                onClick={() => setEditingAdminId(null)}
+                                className="h-8 px-2 text-xs cursor-pointer bg-transparent border-0"
+                                style={{ color: 'var(--muted)' }}
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          </div>
+                        )}
                       </li>
                     );
                   })}
@@ -761,7 +924,7 @@ export function RoomSettingsScreen({
                   </div>
 
                   <div className="flex flex-wrap items-center gap-2">
-                    {isOwner &&
+                    {(isOwner || canRotateKeys) &&
                       (confirmRekey ? (
                         <div className="flex items-center gap-1.5">
                           <button
@@ -866,7 +1029,8 @@ export function RoomSettingsScreen({
                 )}
               </div>
 
-              {room.inviteActive && inviteSecondsRemaining > 0 ? (
+              {canManageInvites ? (
+                room.inviteActive && inviteSecondsRemaining > 0 ? (
                 <>
                   {inviteQrPayload && (
                     <div className="flex justify-center pt-1">
@@ -962,6 +1126,7 @@ export function RoomSettingsScreen({
                     </div>
                   )}
 
+                  {canManageInvites && (
                   <div className="pt-2 border-t flex items-center justify-between gap-2 text-xs" style={{ borderColor: 'var(--border)' }}>
                     <button
                       type="button"
@@ -971,18 +1136,17 @@ export function RoomSettingsScreen({
                     >
                       Close invite
                     </button>
-                    {isOwner && (
-                      <button
-                        type="button"
-                        onClick={onResetJoinCode}
-                        className="inline-flex items-center gap-1.5 px-2 py-1 rounded-[6px] hover:bg-[var(--hover)] cursor-pointer bg-transparent border-0 font-medium"
-                        style={{ color: 'var(--text)' }}
-                      >
-                        <RefreshCw className="w-3.5 h-3.5" />
-                        <span>Reset code</span>
-                      </button>
-                    )}
+                    <button
+                      type="button"
+                      onClick={onResetJoinCode}
+                      className="inline-flex items-center gap-1.5 px-2 py-1 rounded-[6px] hover:bg-[var(--hover)] cursor-pointer bg-transparent border-0 font-medium"
+                      style={{ color: 'var(--text)' }}
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" />
+                      <span>Reset code</span>
+                    </button>
                   </div>
+                  )}
                 </>
               ) : (
                 <div className="space-y-3">
@@ -1001,6 +1165,11 @@ export function RoomSettingsScreen({
                     Open invite mode
                   </button>
                 </div>
+              )
+              ) : (
+                <p className="text-xs m-0" style={{ color: 'var(--muted)' }}>
+                  Only the room owner or a delegated Admin can generate QR invitations or view join codes.
+                </p>
               )}
             </aside>
           </div>

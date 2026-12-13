@@ -191,7 +191,7 @@ describe('Phase 4 - Secure Member Removal and Room-Key Rotation', () => {
         newKeyBase64: newKey,
         newJoinCode: newCode,
       }),
-    ).rejects.toThrow(/Only the room owner/);
+    ).rejects.toThrow(/(?:Only the room owner|authority)/);
 
     // Forged rotation signed by Bob but claiming senderId = host fails verification.
     const forgedRoom: RoomData = {
@@ -212,7 +212,7 @@ describe('Phase 4 - Secure Member Removal and Room-Key Rotation', () => {
     });
     await expect(
       verifyKeyRotation({ room, packet: forgedByBob, identity: carol }),
-    ).rejects.toThrow(/owner/);
+    ).rejects.toThrow(/unauthorized|owner|remove_member/i);
 
     const spoofedSender = { ...forgedByBob, senderId: host.authorId };
     await expect(
@@ -1112,7 +1112,7 @@ describe('Phase 4 Fixes - Issue 3: Self-Removal Notice Verification', () => {
         packet: { ...rot2, senderId: bob.authorId },
         identity: mallory,
       }),
-    ).rejects.toThrow(/owner/);
+    ).rejects.toThrow(/(?:owner|unauthorized)/);
 
     // Wrong room.
     await expect(

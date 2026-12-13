@@ -177,6 +177,7 @@ pub fn build_endpoint_addr(
 /// Quinn-based transport implementation.
 pub struct QuinnTransport {
     endpoint: Endpoint,
+    endpoint_v6: Option<Endpoint>,
     registry: Arc<ConnectionRegistry>,
     connections: Arc<AsyncMutex<HashMap<(String, TrafficLane), Connection>>>,
     local_endpoint_id: String,
@@ -186,9 +187,11 @@ pub struct QuinnTransport {
     /// Serializes network-change rebinds so the advertised port and the cached
     /// reflexive candidates always describe the same socket.
     network_change_lock: AsyncMutex<()>,
-    /// Local UDP port currently advertised. Shared with the periodic interface
+    /// Local IPv4 UDP port currently advertised. Shared with the periodic interface
     /// refresher because a network change can rebind the endpoint to a new port.
     bound_port: Arc<AtomicU16>,
+    /// Local IPv6 UDP port currently advertised (`0` if IPv6 UDP is unavailable).
+    bound_v6_port: Arc<AtomicU16>,
     identity_cert: CertificateDer<'static>,
     identity_key: Vec<u8>,
     /// Optional TURN client for relay fallback when direct connections fail.
@@ -199,6 +202,116 @@ pub struct QuinnTransport {
     relay_config: RelayConfig,
     /// Relayed candidate (`ip:port`) advertised to peers when TURN is active.
     relayed_addr_str: Arc<std::sync::RwLock<Option<String>>>,
+}
+
+fn bind_ipv6_endpoint(
+    endpoint_config: &EndpointConfig,
+    server_config: &ServerConfig,
+) -> Option<(u16, Endpoint)> {
+    let sock = UdpSocket::bind("[::]:0").ok()?;
+    sock.set_nonblocking(true).ok()?;
+    let port = sock.local_addr().ok()?.port();
+    let endpoint = Endpoint::new(
+        endpoint_config.clone(),
+        Some(server_config.clone()),
+        sock,
+        Arc::new(quinn::TokioRuntime),
+    )
+    .ok()?;
+    Some((port, endpoint))
+}
+
+fn spawn_accept_loop(
+    accept_endpoint: Endpoint,
+    accept_conns: Arc<AsyncMutex<HashMap<(String, TrafficLane), Connection>>>,
+    accept_on_packet: Arc<dyn Fn(IncomingP2pPacket) + Send + Sync + 'static>,
+    accept_turn_slot: Arc<std::sync::RwLock<Option<Arc<turn::TurnClient>>>>,
+    peer_slots: Arc<Semaphore>,
+) {
+    tokio::spawn(async move {
+        while let Some(incoming) = accept_endpoint.accept().await {
+            let Ok(permit) = Arc::clone(&peer_slots).try_acquire_owned() else {
+                drop(incoming);
+                continue;
+            };
+            let conns = Arc::clone(&accept_conns);
+            let on_packet = Arc::clone(&accept_on_packet);
+            let turn = accept_turn_slot.read().ok().and_then(|g| g.clone());
+
+            tokio::spawn(async move {
+                let _permit = permit;
+                let conn = match incoming.await {
+                    Ok(c) => c,
+                    Err(_) => return,
+                };
+
+                let lane = match conn.handshake_data() {
+                    Some(data) => {
+                        match data.downcast_ref::<quinn::crypto::rustls::HandshakeData>() {
+                            Some(hd) if hd.protocol.as_deref() == Some(DEVCHAT_ALPN_BULK) => {
+                                TrafficLane::Bulk
+                            }
+                            _ => TrafficLane::Control,
+                        }
+                    }
+                    None => TrafficLane::Control,
+                };
+
+                let remote_eid = conn
+                    .peer_identity()
+                    .and_then(|data| {
+                        data.downcast_ref::<Vec<CertificateDer<'static>>>()
+                            .and_then(|chain| chain.first())
+                            .and_then(|cert| cert_endpoint_id(cert.as_ref()))
+                    })
+                    .unwrap_or_else(|| conn.remote_address().to_string());
+                conns
+                    .lock()
+                    .await
+                    .insert((remote_eid.clone(), lane), conn.clone());
+
+                loop {
+                    let (_send_stream, mut recv_stream) = match conn.accept_bi().await {
+                        Ok(s) => s,
+                        Err(_) => break,
+                    };
+
+                    let limit = max_bytes_for_lane(lane).saturating_add(1);
+                    let data = match tokio::time::timeout(
+                        P2P_STREAM_IO_TIMEOUT,
+                        recv_stream.read_to_end(limit),
+                    )
+                    .await
+                    {
+                        Ok(Ok(d)) => d,
+                        _ => break,
+                    };
+                    if data.is_empty() || data.len() > max_bytes_for_lane(lane) {
+                        break;
+                    }
+
+                    let packet_json = match String::from_utf8(data) {
+                        Ok(s) => s,
+                        Err(_) => break,
+                    };
+                    let path_kind = match &turn {
+                        Some(client) if client.should_relay(conn.remote_address()) => {
+                            TransportPathKind::ExternalRelay
+                        }
+                        _ => detect_conn_path(&conn).0,
+                    };
+
+                    on_packet(IncomingP2pPacket {
+                        packet_json,
+                        sender_endpoint_id: remote_eid.clone(),
+                        lane,
+                        path_kind,
+                        source_addr: conn.remote_address().to_string(),
+                    });
+                }
+            });
+        }
+    });
 }
 
 /// Initialize TURN client and socket, or fall back to direct UDP mode.
@@ -439,7 +552,14 @@ impl QuinnTransport {
             )
             .await?;
 
-        let mut initial_addrs = collect_interface_addrs(bound_port.load(Ordering::Relaxed));
+        let v6_setup = bind_ipv6_endpoint(&endpoint_config, &server_config);
+        let bound_v6_port = Arc::new(AtomicU16::new(v6_setup.as_ref().map(|(p, _)| *p).unwrap_or(0)));
+        let endpoint_v6 = v6_setup.map(|(_, ep)| ep);
+
+        let mut initial_addrs = collect_interface_addrs(
+            bound_port.load(Ordering::Relaxed),
+            bound_v6_port.load(Ordering::Relaxed),
+        );
         for rendered in &reflexive_strings {
             if !initial_addrs.contains(rendered) {
                 initial_addrs.push(rendered.clone());
@@ -465,101 +585,26 @@ impl QuinnTransport {
         let local_relay_urls =
             Arc::new(std::sync::RwLock::new(relay_urls_for_config(&relay_config)));
 
-        let on_packet_cb = Arc::new(on_packet);
-
-        // Start accept loop.
-        let accept_endpoint = endpoint.clone();
-        let accept_conns = Arc::clone(&connections);
-        let accept_on_packet = Arc::clone(&on_packet_cb);
-        let accept_turn_slot = Arc::clone(&turn_client_slot);
+        let on_packet_cb: Arc<dyn Fn(IncomingP2pPacket) + Send + Sync + 'static> =
+            Arc::new(on_packet);
         let peer_slots = Arc::new(Semaphore::new(MAX_P2P_PEERS));
 
-        tokio::spawn(async move {
-            while let Some(incoming) = accept_endpoint.accept().await {
-                let Ok(permit) = Arc::clone(&peer_slots).try_acquire_owned() else {
-                    drop(incoming);
-                    continue;
-                };
-                let conns = Arc::clone(&accept_conns);
-                let on_packet = Arc::clone(&accept_on_packet);
-                let turn = accept_turn_slot.read().ok().and_then(|g| g.clone());
-
-                tokio::spawn(async move {
-                    let _permit = permit;
-                    let conn = match incoming.await {
-                        Ok(c) => c,
-                        Err(_) => return,
-                    };
-
-                    // Get negotiated ALPN from handshake data.
-                    let lane = match conn.handshake_data() {
-                        Some(data) => {
-                            match data.downcast_ref::<quinn::crypto::rustls::HandshakeData>() {
-                                Some(hd) if hd.protocol.as_deref() == Some(DEVCHAT_ALPN_BULK) => {
-                                    TrafficLane::Bulk
-                                }
-                                _ => TrafficLane::Control,
-                            }
-                        }
-                        None => TrafficLane::Control,
-                    };
-
-                    // Learn the peer's identity from its mutual-TLS certificate.
-                    let remote_eid = conn
-                        .peer_identity()
-                        .and_then(|data| {
-                            data.downcast_ref::<Vec<CertificateDer<'static>>>()
-                                .and_then(|chain| chain.first())
-                                .and_then(|cert| cert_endpoint_id(cert.as_ref()))
-                        })
-                        .unwrap_or_else(|| conn.remote_address().to_string());
-                    conns
-                        .lock()
-                        .await
-                        .insert((remote_eid.clone(), lane), conn.clone());
-
-                    loop {
-                        let (_send_stream, mut recv_stream) = match conn.accept_bi().await {
-                            Ok(s) => s,
-                            Err(_) => break,
-                        };
-
-                        let limit = max_bytes_for_lane(lane).saturating_add(1);
-                        let data = match tokio::time::timeout(
-                            P2P_STREAM_IO_TIMEOUT,
-                            recv_stream.read_to_end(limit),
-                        )
-                        .await
-                        {
-                            Ok(Ok(d)) => d,
-                            _ => break,
-                        };
-                        if data.is_empty() || data.len() > max_bytes_for_lane(lane) {
-                            break;
-                        }
-
-                        let packet_json = match String::from_utf8(data) {
-                            Ok(s) => s,
-                            Err(_) => break,
-                        };
-                        let path_kind = match &turn {
-                            Some(client) if client.should_relay(conn.remote_address()) => {
-                                TransportPathKind::ExternalRelay
-                            }
-                            _ => detect_conn_path(&conn).0,
-                        };
-
-                        on_packet(IncomingP2pPacket {
-                            packet_json,
-                            sender_endpoint_id: remote_eid.clone(),
-                            lane,
-                            path_kind,
-                            source_addr: conn.remote_address().to_string(),
-                        });
-                    }
-                });
-            }
-        });
+        spawn_accept_loop(
+            endpoint.clone(),
+            Arc::clone(&connections),
+            Arc::clone(&on_packet_cb),
+            Arc::clone(&turn_client_slot),
+            Arc::clone(&peer_slots),
+        );
+        if let Some(ep_v6) = endpoint_v6.as_ref() {
+            spawn_accept_loop(
+                ep_v6.clone(),
+                Arc::clone(&connections),
+                Arc::clone(&on_packet_cb),
+                Arc::clone(&turn_client_slot),
+                Arc::clone(&peer_slots),
+            );
+        }
 
         // Periodically refresh the advertised LAN interface addresses while
         // preserving cached STUN reflexive candidates. The port is read through
@@ -567,11 +612,15 @@ impl QuinnTransport {
         let refresh_addrs = Arc::clone(&local_direct_addrs);
         let refresh_reflexive = Arc::clone(&reflexive_cache);
         let refresh_port = Arc::clone(&bound_port);
+        let refresh_v6_port = Arc::clone(&bound_v6_port);
         let refresh_relayed = Arc::clone(&relayed_addr_str);
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(15)).await;
-                let mut next = collect_interface_addrs(refresh_port.load(Ordering::Relaxed));
+                let mut next = collect_interface_addrs(
+                    refresh_port.load(Ordering::Relaxed),
+                    refresh_v6_port.load(Ordering::Relaxed),
+                );
                 if let Ok(reflexive) = refresh_reflexive.read() {
                     for addr in reflexive.iter() {
                         if !next.contains(addr) {
@@ -599,6 +648,7 @@ impl QuinnTransport {
 
         Ok(Self {
             endpoint,
+            endpoint_v6,
             registry,
             connections,
             local_endpoint_id: identity_endpoint_id,
@@ -607,6 +657,7 @@ impl QuinnTransport {
             local_relay_urls,
             network_change_lock: AsyncMutex::new(()),
             bound_port,
+            bound_v6_port,
             identity_cert,
             identity_key,
             turn_client: turn_client_slot,
@@ -639,8 +690,19 @@ impl QuinnTransport {
             .unwrap_or_default()
     }
 
+    pub fn local_relayed_addr(&self) -> Option<String> {
+        self.relayed_addr_str
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
+    }
+
     pub fn bound_port(&self) -> u16 {
         self.bound_port.load(Ordering::Relaxed)
+    }
+
+    pub fn bound_v6_port(&self) -> u16 {
+        self.bound_v6_port.load(Ordering::Relaxed)
     }
 
     /// Spawn a task that reports address changes to `callback` whenever the
@@ -680,18 +742,31 @@ impl QuinnTransport {
             return Err(QuinnError::PacketTooLarge(packet.len()));
         }
 
-        if endpoint_addr.direct_addrs.is_empty() {
+        let ordered_addrs = order_dial_candidates(
+            &endpoint_addr.direct_addrs,
+            endpoint_addr.relayed_addr,
+            self.endpoint_v6.is_some(),
+        );
+        if ordered_addrs.is_empty() {
+            self.registry.update_peer_state(
+                author_id,
+                Some(endpoint_addr.endpoint_id.clone()),
+                PeerConnectionState::Unreachable,
+                &[],
+                endpoint_addr.relay_url.clone(),
+                Some("no reachable peer addresses provided".into()),
+                unix_now_ms(),
+            );
             return Err(QuinnError::InvalidEndpointId(
-                "no direct addresses provided".into(),
+                "no direct or relayed addresses provided".into(),
             ));
         }
 
         // Proactively authorize known public peers on the allocation: a TURN
         // server drops inbound datagrams from an address without a permission,
         // so the *accepting* side must install it before the peer dials us.
-        // Failure is harmless (the send path still tries direct first).
         if let Some(client) = self.turn_client.read().ok().and_then(|g| g.clone()) {
-            for target_addr in &endpoint_addr.direct_addrs {
+            for target_addr in &ordered_addrs {
                 if is_publicly_routable(target_addr.ip()) {
                     let client = Arc::clone(&client);
                     let ip = target_addr.ip();
@@ -702,13 +777,39 @@ impl QuinnTransport {
             }
         }
 
-        // Try candidate addresses in order (LAN first as advertised) and use the
-        // first connection that completes the identity-pinned handshake. A single
-        // stalled candidate must not consume the whole send, so every attempt is
-        // bounded individually and by the shared budget.
+        // Try cached connection first (and evict + redial if stale).
+        if let Some(cached) = self.take_cached_connection(&endpoint_addr.endpoint_id, lane).await {
+            if send_over_connection(&cached, packet).await.is_ok() {
+                let mut path_kind = detect_conn_path(&cached).0;
+                if self
+                    .turn_client
+                    .read()
+                    .ok()
+                    .and_then(|g| g.clone())
+                    .map(|client| client.should_relay(cached.remote_address()))
+                    .unwrap_or(false)
+                {
+                    path_kind = TransportPathKind::ExternalRelay;
+                }
+                self.record_connected_path(author_id, &endpoint_addr.endpoint_id, &cached, path_kind);
+                return Ok(path_kind);
+            }
+            // Stale pooled connection: evict and close before trying live candidates.
+            {
+                let mut conns = self.connections.lock().await;
+                if let Some(existing) = conns.get(&(endpoint_addr.endpoint_id.clone(), lane)) {
+                    if existing.stable_id() == cached.stable_id() {
+                        conns.remove(&(endpoint_addr.endpoint_id.clone(), lane));
+                    }
+                }
+            }
+            cached.close(0u32.into(), b"stale-stream-evicted");
+        }
+
+        // Priority order: LAN direct -> Direct IPv4 (NAT/STUN) -> Direct IPv6 -> TURN relayed addr.
         let deadline = Instant::now() + P2P_TOTAL_CONNECT_BUDGET;
         let mut last_err = None;
-        for target_addr in &endpoint_addr.direct_addrs {
+        for target_addr in &ordered_addrs {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 last_err.get_or_insert_with(|| {
@@ -719,7 +820,7 @@ impl QuinnTransport {
             let attempt_budget = remaining.min(P2P_CANDIDATE_TIMEOUT);
             match tokio::time::timeout(
                 attempt_budget,
-                self.get_or_create_connection(
+                self.dial_and_cache_connection(
                     author_id,
                     &endpoint_addr.endpoint_id,
                     lane,
@@ -729,21 +830,38 @@ impl QuinnTransport {
             .await
             {
                 Ok(Ok(conn)) => {
-                    let (mut send, _recv) = conn.open_bi().await?;
-                    send.write_all(packet.as_bytes()).await?;
-                    send.finish()?;
-                    let path_kind = if self
-                        .turn_client
-                        .read()
-                        .ok()
-                        .and_then(|g| g.clone())
-                        .map(|client| client.should_relay(*target_addr))
-                        .unwrap_or(false)
-                    {
+                    if let Err(err) = send_over_connection(&conn, packet).await {
+                        let mut conns = self.connections.lock().await;
+                        if conns
+                            .get(&(endpoint_addr.endpoint_id.clone(), lane))
+                            .map(|c| c.stable_id() == conn.stable_id())
+                            .unwrap_or(false)
+                        {
+                            conns.remove(&(endpoint_addr.endpoint_id.clone(), lane));
+                        }
+                        conn.close(0u32.into(), b"send-failed");
+                        last_err = Some(err);
+                        continue;
+                    }
+                    let is_relayed_candidate = Some(*target_addr) == endpoint_addr.relayed_addr
+                        || self
+                            .turn_client
+                            .read()
+                            .ok()
+                            .and_then(|g| g.clone())
+                            .map(|client| client.should_relay(*target_addr))
+                            .unwrap_or(false);
+                    let path_kind = if is_relayed_candidate {
                         TransportPathKind::ExternalRelay
                     } else {
                         detect_conn_path(&conn).0
                     };
+                    self.record_connected_path(
+                        author_id,
+                        &endpoint_addr.endpoint_id,
+                        &conn,
+                        path_kind,
+                    );
                     return Ok(path_kind);
                 }
                 Ok(Err(err)) => last_err = Some(err),
@@ -755,24 +873,18 @@ impl QuinnTransport {
             }
         }
 
-        // Do not fake a relayed success by writing raw application bytes to the
-        // TURN server. With the abstract-socket adapter installed, retry the
-        // public candidates through the allocation instead: this reaches peers
-        // whose relayed address was not recognisable as a relay endpoint and
-        // whose reflexive path is blocked by a symmetric NAT.
+        // Fall back to forcing our local TURN allocation to dial the peer's public IPv4 candidates.
         if let Some(client) = self.turn_client.read().ok().and_then(|g| g.clone()) {
             if client.relayed_addr().is_some() {
                 let relay_deadline = Instant::now() + P2P_TOTAL_CONNECT_BUDGET;
-                for target_addr in &endpoint_addr.direct_addrs {
-                    if !is_publicly_routable(target_addr.ip()) {
+                for target_addr in &ordered_addrs {
+                    if !target_addr.is_ipv4() || !is_publicly_routable(target_addr.ip()) {
                         continue;
                     }
                     let remaining = relay_deadline.saturating_duration_since(Instant::now());
                     if remaining.is_zero() {
                         break;
                     }
-                    // Both allocations must hold a permission for the other
-                    // side's address or the TURN server drops inbound datagrams.
                     let permission_budget = remaining.min(Duration::from_secs(3));
                     if tokio::time::timeout(
                         permission_budget,
@@ -792,7 +904,7 @@ impl QuinnTransport {
                     let attempt_budget = remaining.min(P2P_CANDIDATE_TIMEOUT);
                     match tokio::time::timeout(
                         attempt_budget,
-                        self.get_or_create_connection(
+                        self.dial_and_cache_connection(
                             author_id,
                             &endpoint_addr.endpoint_id,
                             lane,
@@ -802,9 +914,25 @@ impl QuinnTransport {
                     .await
                     {
                         Ok(Ok(conn)) => {
-                            let (mut send, _recv) = conn.open_bi().await?;
-                            send.write_all(packet.as_bytes()).await?;
-                            send.finish()?;
+                            if let Err(err) = send_over_connection(&conn, packet).await {
+                                let mut conns = self.connections.lock().await;
+                                if conns
+                                    .get(&(endpoint_addr.endpoint_id.clone(), lane))
+                                    .map(|c| c.stable_id() == conn.stable_id())
+                                    .unwrap_or(false)
+                                {
+                                    conns.remove(&(endpoint_addr.endpoint_id.clone(), lane));
+                                }
+                                conn.close(0u32.into(), b"turn-send-failed");
+                                last_err = Some(err);
+                                continue;
+                            }
+                            self.record_connected_path(
+                                author_id,
+                                &endpoint_addr.endpoint_id,
+                                &conn,
+                                TransportPathKind::ExternalRelay,
+                            );
                             return Ok(TransportPathKind::ExternalRelay);
                         }
                         Ok(Err(err)) => last_err = Some(err),
@@ -818,9 +946,96 @@ impl QuinnTransport {
             }
         }
 
-        Err(last_err.unwrap_or_else(|| {
+        let err = last_err.unwrap_or_else(|| {
             QuinnError::Endpoint("all peer candidate addresses failed".to_string())
-        }))
+        });
+        self.registry.update_peer_state(
+            author_id,
+            Some(endpoint_addr.endpoint_id),
+            PeerConnectionState::Unreachable,
+            &[],
+            endpoint_addr.relay_url,
+            Some(err.to_string()),
+            unix_now_ms(),
+        );
+        Err(err)
+    }
+
+    async fn take_cached_connection(
+        &self,
+        endpoint_id: &str,
+        lane: TrafficLane,
+    ) -> Option<Connection> {
+        let mut conns = self.connections.lock().await;
+        let key = (endpoint_id.to_string(), lane);
+        if let Some(conn) = conns.get(&key) {
+            if conn.close_reason().is_none() {
+                return Some(conn.clone());
+            }
+            conns.remove(&key);
+        }
+        None
+    }
+
+    async fn dial_and_cache_connection(
+        &self,
+        _author_id: &str,
+        endpoint_id: &str,
+        lane: TrafficLane,
+        target_addr: SocketAddr,
+    ) -> Result<Connection, QuinnError> {
+        let endpoint = if target_addr.is_ipv6() {
+            self.endpoint_v6.as_ref().ok_or_else(|| {
+                QuinnError::Endpoint("IPv6 UDP transport unavailable on host".to_string())
+            })?
+        } else {
+            &self.endpoint
+        };
+
+        let client_config =
+            build_client_config(endpoint_id, &self.identity_cert, &self.identity_key)?;
+        let connecting = endpoint
+            .connect_with(client_config, target_addr, "devchat.local")
+            .map_err(|e| QuinnError::Endpoint(e.to_string()))?;
+        let conn = tokio::time::timeout(P2P_CONNECT_TIMEOUT, connecting)
+            .await
+            .map_err(|_| QuinnError::Endpoint("P2P connection timed out".to_string()))??;
+
+        let key = (endpoint_id.to_string(), lane);
+        let superseded = {
+            let mut conns = self.connections.lock().await;
+            conns.insert(key, conn.clone())
+        };
+        if let Some(old) = superseded {
+            if old.close_reason().is_none() && old.stable_id() != conn.stable_id() {
+                old.close(0u32.into(), b"superseded-by-better-path");
+            }
+        }
+        Ok(conn)
+    }
+
+    fn record_connected_path(
+        &self,
+        author_id: &str,
+        endpoint_id: &str,
+        conn: &Connection,
+        path_kind: TransportPathKind,
+    ) {
+        let (_, rtt_ms, relay_url) = detect_conn_path(conn);
+        let state = PeerConnectionState::from_path(path_kind);
+        self.registry.update_peer_state(
+            author_id,
+            Some(endpoint_id.to_string()),
+            state,
+            &[PathCandidate {
+                kind: path_kind,
+                rtt_ms: rtt_ms.unwrap_or(0),
+                healthy: true,
+            }],
+            relay_url,
+            None,
+            unix_now_ms(),
+        );
     }
 
     /// Compatibility alias matching the previous mesh handle API.
@@ -833,77 +1048,6 @@ impl QuinnTransport {
     ) -> Result<TransportPathKind, QuinnError> {
         self.connect_and_send(author_id, endpoint_addr, lane, packet)
             .await
-    }
-
-    async fn get_or_create_connection(
-        &self,
-        author_id: &str,
-        endpoint_id: &str,
-        lane: TrafficLane,
-        target_addr: SocketAddr,
-    ) -> Result<Connection, QuinnError> {
-        let key = (endpoint_id.to_string(), lane);
-
-        {
-            let conns = self.connections.lock().await;
-            if let Some(conn) = conns.get(&key) {
-                if conn.close_reason().is_none() {
-                    return Ok(conn.clone());
-                }
-            }
-        }
-
-        // Pin the peer's self-signed certificate to its announced endpoint ID.
-        let client_config =
-            build_client_config(endpoint_id, &self.identity_cert, &self.identity_key)?;
-        let connecting = self
-            .endpoint
-            .connect_with(client_config, target_addr, "devchat.local")
-            .map_err(|e| QuinnError::Endpoint(e.to_string()))?;
-        let conn = tokio::time::timeout(P2P_CONNECT_TIMEOUT, connecting)
-            .await
-            .map_err(|_| QuinnError::Endpoint("P2P connection timed out".to_string()))??;
-
-        // Safe connection replacement: if a pooled connection already exists for
-        // this (peer, lane) — e.g. an older relayed path — close it once the new
-        // (typically direct) connection is established, so the superior path
-        // takes over without leaking or double-serving streams.
-        let superseded = {
-            let mut conns = self.connections.lock().await;
-            conns.insert(key, conn.clone())
-        };
-        if let Some(old) = superseded {
-            if old.close_reason().is_none() && old.stable_id() != conn.stable_id() {
-                old.close(0u32.into(), b"superseded-by-better-path");
-            }
-        }
-
-        let (mut path_kind, rtt_ms, relay_url) = detect_conn_path(&conn);
-        if self
-            .turn_client
-            .read()
-            .ok()
-            .and_then(|g| g.clone())
-            .map(|client| client.should_relay(target_addr))
-            .unwrap_or(false)
-        {
-            path_kind = TransportPathKind::ExternalRelay;
-        }
-        self.registry.update_peer_state(
-            author_id,
-            Some(endpoint_id.to_string()),
-            PeerConnectionState::DirectConnection,
-            &[PathCandidate {
-                kind: path_kind,
-                rtt_ms: rtt_ms.unwrap_or(0),
-                healthy: true,
-            }],
-            relay_url,
-            None,
-            unix_now_ms(),
-        );
-
-        Ok(conn)
     }
 
     pub async fn disconnect_peer(&self, endpoint_id: &str, author_id: &str) {
@@ -977,6 +1121,17 @@ impl QuinnTransport {
             }
         }
         self.bound_port.store(port, Ordering::Relaxed);
+        if let Some(ep_v6) = self.endpoint_v6.as_ref() {
+            if let Ok(v6_sock) = UdpSocket::bind("[::]:0") {
+                if v6_sock.set_nonblocking(true).is_ok() {
+                    if let Ok(local_v6) = v6_sock.local_addr() {
+                        if ep_v6.rebind(v6_sock).is_ok() {
+                            self.bound_v6_port.store(local_v6.port(), Ordering::Relaxed);
+                        }
+                    }
+                }
+            }
+        }
         if let Ok(mut guard) = self.reflexive_addrs.write() {
             *guard = reflexive;
         }
@@ -986,7 +1141,10 @@ impl QuinnTransport {
     /// Recomputes the advertised candidate list from live interfaces and the
     /// cached reflexive candidates for the current socket.
     fn refresh_advertised_addrs(&self) {
-        let mut next = collect_interface_addrs(self.bound_port.load(Ordering::Relaxed));
+        let mut next = collect_interface_addrs(
+            self.bound_port.load(Ordering::Relaxed),
+            self.bound_v6_port.load(Ordering::Relaxed),
+        );
         if let Ok(reflexive) = self.reflexive_addrs.read() {
             for addr in reflexive.iter() {
                 if !next.contains(addr) {
@@ -1008,6 +1166,9 @@ impl QuinnTransport {
 
     pub async fn close(&self) {
         self.endpoint.close(0u32.into(), b"shutdown");
+        if let Some(ep_v6) = self.endpoint_v6.as_ref() {
+            ep_v6.close(0u32.into(), b"shutdown");
+        }
     }
 }
 
@@ -1159,9 +1320,59 @@ fn build_transport_config() -> Arc<TransportConfig> {
 
 fn relay_urls_for_config(config: &RelayConfig) -> Vec<String> {
     match config.mode {
-        RelayConfigMode::Custom => config.custom_relay_urls.clone(),
+        RelayConfigMode::Custom => config
+            .custom_relay_urls
+            .iter()
+            .map(|u| u.split('?').next().unwrap_or(u).to_string())
+            .collect(),
         _ => Vec::new(),
     }
+}
+
+async fn send_over_connection(conn: &Connection, packet: &str) -> Result<(), QuinnError> {
+    let (mut send, _recv) = conn.open_bi().await?;
+    send.write_all(packet.as_bytes()).await?;
+    send.finish()?;
+    Ok(())
+}
+
+/// Orders dial candidates according to the connection strategy:
+/// 1) LAN direct -> 2) Direct IPv4 -> 3) Direct IPv6 (when local IPv6 socket exists) -> 4) TURN relayed.
+fn order_dial_candidates(
+    direct_addrs: &[SocketAddr],
+    relayed_addr: Option<SocketAddr>,
+    ipv6_supported: bool,
+) -> Vec<SocketAddr> {
+    let mut lan = Vec::new();
+    let mut direct_v4 = Vec::new();
+    let mut direct_v6 = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+
+    for &addr in direct_addrs {
+        if Some(addr) == relayed_addr || !seen.insert(addr) {
+            continue;
+        }
+        if addr.is_ipv6() && !ipv6_supported {
+            continue;
+        }
+        match classify_ip_path(addr) {
+            TransportPathKind::LanDirect => lan.push(addr),
+            TransportPathKind::DirectIpv4 => direct_v4.push(addr),
+            TransportPathKind::DirectIpv6 => direct_v6.push(addr),
+            _ => direct_v4.push(addr),
+        }
+    }
+
+    let mut ordered = Vec::with_capacity(lan.len() + direct_v4.len() + direct_v6.len() + 1);
+    ordered.extend(lan);
+    ordered.extend(direct_v4);
+    ordered.extend(direct_v6);
+    if let Some(relayed) = relayed_addr {
+        if (relayed.is_ipv4() || ipv6_supported) && seen.insert(relayed) {
+            ordered.push(relayed);
+        }
+    }
+    ordered
 }
 
 /// Parses a `turn:` URL into (host, port, username, password).
@@ -1210,19 +1421,34 @@ fn parse_turn_url(url: &str) -> Result<(String, u16, String, String), QuinnError
     Ok((host.to_string(), port, username, password))
 }
 
-fn collect_interface_addrs(port: u16) -> Vec<String> {
+fn collect_interface_addrs(v4_port: u16, v6_port: u16) -> Vec<String> {
     let mut out = Vec::new();
-    let Ok(interfaces) = if_addrs::get_if_addrs() else {
-        return out;
-    };
-    for iface in interfaces {
-        if iface.is_loopback() {
+    for iface in devchat_core::interface::enumerate_lan_interfaces() {
+        if !iface.is_up || iface.is_loopback {
             continue;
         }
-        let sa = SocketAddr::new(iface.ip(), port);
-        let rendered = sa.to_string();
-        if !out.contains(&rendered) {
-            out.push(rendered);
+        let trimmed_v4 = iface.ipv4.trim();
+        if !trimmed_v4.is_empty() && v4_port > 0 {
+            if let Ok(ip) = trimmed_v4.parse::<IpAddr>() {
+                if !ip.is_loopback() && !ip.is_unspecified() {
+                    let rendered = SocketAddr::new(ip, v4_port).to_string();
+                    if !out.contains(&rendered) {
+                        out.push(rendered);
+                    }
+                }
+            }
+        }
+        if v6_port > 0 {
+            if let Some(ref raw_v6) = iface.ipv6 {
+                if let Ok(ip) = raw_v6.trim().parse::<IpAddr>() {
+                    if ip.is_ipv6() && !ip.is_loopback() && !ip.is_unspecified() {
+                        let rendered = SocketAddr::new(ip, v6_port).to_string();
+                        if !out.contains(&rendered) {
+                            out.push(rendered);
+                        }
+                    }
+                }
+            }
         }
     }
     out
@@ -1930,5 +2156,108 @@ mod tests {
                 "{private} must not be routed through a public relay"
             );
         }
+    }
+
+    #[test]
+    fn orders_dial_candidates_lan_v4_v6_relayed() {
+        let lan: SocketAddr = "192.168.1.50:42000".parse().unwrap();
+        let pub_v4: SocketAddr = "198.51.100.12:42000".parse().unwrap();
+        let pub_v6: SocketAddr = "[2001:db8::42]:42000".parse().unwrap();
+        let relayed: SocketAddr = "203.0.113.99:49152".parse().unwrap();
+
+        // Feed them in reverse order with duplicate entries; output must preserve
+        // strategy priority: LAN -> Direct IPv4 -> Direct IPv6 -> TURN Relayed.
+        let ordered = order_dial_candidates(
+            &[relayed, pub_v6, pub_v4, lan, pub_v4],
+            Some(relayed),
+            true,
+        );
+        assert_eq!(ordered, vec![lan, pub_v4, pub_v6, relayed]);
+
+        // When IPv6 is disabled/unsupported locally, IPv6 candidates are skipped.
+        let v4_only = order_dial_candidates(&[pub_v6, pub_v4, lan], Some(relayed), false);
+        assert_eq!(v4_only, vec![lan, pub_v4, relayed]);
+    }
+
+    #[tokio::test]
+    async fn evicts_dead_pooled_connection_and_falls_back_to_backup_candidate() {
+        let b1 = QuinnTransport::start(
+            &[11u8; 32],
+            RelayConfig::default(),
+            Arc::new(ConnectionRegistry::new(false)),
+            |_| {},
+        )
+        .await
+        .expect("b1 starts");
+        let port1 = b1.bound_port();
+        let eid = b1.endpoint_id_string();
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let b2 = QuinnTransport::start(
+            &[11u8; 32],
+            RelayConfig::default(),
+            Arc::new(ConnectionRegistry::new(false)),
+            move |pkt| {
+                let _ = tx.send(pkt);
+            },
+        )
+        .await
+        .expect("b2 starts with same identity");
+        let port2 = b2.bound_port();
+
+        let a = QuinnTransport::start(
+            &[12u8; 32],
+            RelayConfig::default(),
+            Arc::new(ConnectionRegistry::new(false)),
+            |_| {},
+        )
+        .await
+        .expect("a starts");
+
+        // Warm pool with connection to b1.
+        a.connect_and_send_json(
+            "peer-b",
+            EndpointAddr {
+                endpoint_id: eid.clone(),
+                direct_addrs: vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port1)],
+                relay_url: None,
+                relayed_addr: None,
+            },
+            TrafficLane::Control,
+            r#"{"type":"first"}"#,
+        )
+        .await
+        .expect("first send to b1 succeeds");
+
+        // Abruptly close b1 without clean disconnect on `a`: `a` must evict the
+        // dead pooled connection and fail over cleanly to `b2`'s address.
+        b1.close().await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        a.connect_and_send_json(
+            "peer-b",
+            EndpointAddr {
+                endpoint_id: eid,
+                direct_addrs: vec![
+                    SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port1),
+                    SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port2),
+                ],
+                relay_url: None,
+                relayed_addr: None,
+            },
+            TrafficLane::Control,
+            r#"{"type":"recovered"}"#,
+        )
+        .await
+        .expect("fallback send to b2 succeeds after pooled eviction");
+
+        let pkt = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("b2 receives fallback packet")
+            .expect("packet exists");
+        assert_eq!(pkt.packet_json, r#"{"type":"recovered"}"#);
+
+        a.close().await;
+        b2.close().await;
     }
 }

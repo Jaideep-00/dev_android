@@ -39,6 +39,7 @@
         <activity
             android:name=".QrScannerActivity"
             android:exported="false"
+            android:launchMode="singleTop"
             android:label="Scan DevChat QR"
             android:theme="@style/Theme.devchat_desktop" />
 
