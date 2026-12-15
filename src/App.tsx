@@ -6911,8 +6911,16 @@ export default function App() {
           try {
             const rawWs = JSON.parse(candidateJson) as Partial<PersistedWorkspace>;
             if (rawWs.identity?.authorId === restored.authorId && rawWs.rooms) {
-              recoveredRooms = rawWs.rooms;
-              recoveredActiveRoomId = rawWs.activeRoomId ?? null;
+              recoveredRooms = Object.fromEntries(
+                Object.entries(rawWs.rooms).map(([roomId, room]) => [
+                  roomId,
+                  sanitizeSelfMemberInRoom(room, restored),
+                ]),
+              ) as Record<RoomId, RoomData>;
+              recoveredActiveRoomId =
+                rawWs.activeRoomId && recoveredRooms[rawWs.activeRoomId]
+                  ? rawWs.activeRoomId
+                  : Object.keys(recoveredRooms)[0] ?? null;
             }
           } catch {
             // Preserve clean room isolation if stored JSON is unreadable
