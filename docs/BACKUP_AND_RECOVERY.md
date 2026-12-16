@@ -20,10 +20,11 @@ DevChat never exports unencrypted private keys to plain files.
 3. Store the JSON backup on offline/encrypted media.
 4. On a fresh device or recovery screen, click **Import encrypted backup**, select the JSON file, and enter the passphrase.
 
-## 2. Native Local Vault (`devchat.sqlite3` + Windows DPAPI)
+## 2. Native Local Vault (`devchat.db` / `devchat.sqlite3` + OS Key Vault)
 
-- Desktop workspace state (identity keys, room epochs, messages, sync counters) is stored inside `%LOCALAPPDATA%\DevChat\devchat.sqlite3` (`workspace_state` table) encrypted using **Windows DPAPI** (`CryptProtectData` with `CRYPTPROTECT_UI_FORBIDDEN`).
-- **Crash / Interrupted Write Protection:** Saves execute inside SQLite transactions (`save_workspace_json`) and fail closed before modifying committed state if payload validation (`> 16 MiB`) or DPAPI sealing fails. Uncommitted partial writes roll back automatically on restart, and `reconcileWorkspaceOnRestart` resets in-flight `'sending'` states to retryable `'pending'` without duplicating sequences.
+- **Android (`devchat.db` + Android Keystore):** Android workspace state is stored inside the app-private SQLite database (`devchat.db`, `workspace_state` table) encrypted using a hardware/OS-backed AES-256-GCM key (`DevChatVaultKey_v1`) managed by `AndroidKeystoreVault.kt`. Auto-backup excludes private vault/key data (`data_extraction_rules.xml`), and staged reset (`execute_staged_android_reset`) tracks recoverable failures via `get_account_reset_status`.
+- **Desktop (`devchat.sqlite3` + Windows DPAPI):** Desktop workspace state is stored inside `%LOCALAPPDATA%\DevChat\devchat.sqlite3` (`workspace_state` table) encrypted using **Windows DPAPI** (`CryptProtectData` with `CRYPTPROTECT_UI_FORBIDDEN`).
+- **Crash / Interrupted Write Protection:** Saves execute inside SQLite transactions (`save_workspace_json`) and fail closed before modifying committed state if payload validation (`> 16 MiB`) or vault sealing fails. Uncommitted partial writes roll back automatically on restart, and `reconcileWorkspaceOnRestart` resets in-flight `'sending'` states to retryable `'pending'` without duplicating sequences.
 - **Corrupted Vault Handling:** If stored workspace data is damaged or tampered with outside DevChat, startup enters explicit recovery mode (`storageRecovery`) preserving the damaged vault instead of silently overwriting it.
 
 ## 3. Room Key Loss & Emergency Re-Keying

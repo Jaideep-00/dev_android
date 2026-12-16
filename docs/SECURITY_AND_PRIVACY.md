@@ -13,7 +13,7 @@
 | Identity & Authorship | **ECDSA P-256 (`SHA-256`)** | Every identity derives a deterministic 128-bit `authorId` from its SHA-256 public-key fingerprint (`deriveAuthorId`). Messages and control packets verify both signature validity and public-key-to-author binding. |
 | Room Confidentiality | **AES-256-GCM** | Every message and every `24 KiB` file chunk uses a fresh 96-bit random IV and authenticated additional data (`roomId:epoch:senderId:seq` or chunk metadata binding). Plaintext messages over `28 KiB` are rejected pre-encryption so encrypted UDP frames stay within `65,000` bytes. |
 | Key Exchange & Removal | **ECDH P-256 + HKDF-SHA256 / AES-256-GCM** | Room keys never cross the wire in plaintext. Host approvals bind `roomId`, `requestId`, `requesterId`, and `epoch`, require join-code HMAC proof + host fingerprint check, and exclude removed members permanently on epoch rotation or emergency re-key. |
-| At-Rest Storage | **Windows DPAPI + SQLite FTS5** | Local desktop state is sealed with Windows DPAPI per-user protection. Browser fallback mode uses AES-GCM device-key encryption. |
+| At-Rest Storage | **Android Keystore / Windows DPAPI + SQLite FTS5** | Local workspace state is sealed via Android Keystore (`AES-256-GCM`, app-private `devchat.db`) on Android or Windows DPAPI per-user protection on Desktop. Browser fallback uses AES-GCM wrapping. |
 | Terminal CLI Bridge | **Loopback TCP + Constant-Time Token** | `devchat-cli` communicates exclusively with `127.0.0.1`, verifies a 64-hex token in constant time, and still requires explicit desktop confirmation inside an active room. |
 
 ## 3. Safe File & Localhost Sharing Rules

@@ -129,74 +129,131 @@ impl<'a> ReplayAndSpoolBackend for StoreBackedReplaySpool<'a> {
 fn persist_required_notice_to_store(
     store: &Arc<Mutex<Result<LocalStore, String>>>,
     evt: &VerifiedEvent,
-) {
+) -> Result<(), String> {
     if let VerifiedEvent::UnknownSenderNeedsLogSync { room_id, sender_id } = evt {
-        if let Ok(guard) = store.lock() {
-            if let Ok(db) = guard.as_ref() {
-                let _ = db.record_pending_sync_notice(room_id, sender_id, unix_now_ms());
-            }
-        }
+        let guard = store
+            .lock()
+            .map_err(|_| "Local store lock error.".to_string())?;
+        let db = guard.as_ref().map_err(|e| e.clone())?;
+        db.record_pending_sync_notice(room_id, sender_id, unix_now_ms())
+            .map_err(|e| e.to_string())?;
     }
+    Ok(())
 }
 
-fn flush_verifier_events_with_emitter<F>(
+fn flush_verifier_events_with_ops<FRecord, FLoad, FAck, FEmit>(
     verifier: &Arc<Mutex<IncomingVerifier>>,
-    store: &Arc<Mutex<Result<LocalStore, String>>>,
-    mut emit_fn: F,
+    mut record_fn: FRecord,
+    mut load_fn: FLoad,
+    mut ack_fn: FAck,
+    mut emit_fn: FEmit,
 ) -> bool
 where
-    F: FnMut(&VerifiedEvent) -> Result<(), String>,
+    FRecord: FnMut(&VerifiedEvent) -> Result<(), String>,
+    FLoad: FnMut(usize) -> Result<Vec<(String, String)>, String>,
+    FAck: FnMut(&str, &str) -> Result<bool, String>,
+    FEmit: FnMut(&VerifiedEvent) -> Result<(), String>,
 {
     const MAX_FLUSH_PER_PASS: usize = 256;
+    let mut needs_retry = false;
+    let mut delivered_sync: std::collections::HashSet<(String, String)> =
+        std::collections::HashSet::new();
+
     for _ in 0..MAX_FLUSH_PER_PASS {
         let notice = {
             let Ok(mut guard) = verifier.lock() else {
-                break;
+                return true;
             };
             guard.pop_notice()
         };
         let Some(evt) = notice else {
             break;
         };
+
+        if let VerifiedEvent::UnknownSenderNeedsLogSync {
+            ref room_id,
+            ref sender_id,
+        } = evt
+        {
+            if !delivered_sync.insert((room_id.clone(), sender_id.clone())) {
+                if let Err(err) = ack_fn(room_id, sender_id) {
+                    eprintln!("[devchat] failed to acknowledge duplicate pending sync notice: {err}");
+                    needs_retry = true;
+                }
+                continue;
+            }
+        }
+
         if emit_fn(&evt).is_err() {
+            if let VerifiedEvent::UnknownSenderNeedsLogSync {
+                ref room_id,
+                ref sender_id,
+            } = evt
+            {
+                delivered_sync.remove(&(room_id.clone(), sender_id.clone()));
+            }
             let overflow = {
                 let Ok(mut guard) = verifier.lock() else {
-                    persist_required_notice_to_store(store, &evt);
+                    if let Err(err) = record_fn(&evt) {
+                        eprintln!("[devchat] failed to persist un-emitted required notice: {err}");
+                    }
                     return true;
                 };
                 guard.requeue_notice_front(evt).err()
             };
             if let Some(overflow_evt) = overflow {
-                persist_required_notice_to_store(store, &overflow_evt);
+                if let Err(err) = record_fn(&overflow_evt) {
+                    eprintln!("[devchat] failed to persist overflowing required notice: {err}");
+                }
             }
             return true;
+        }
+
+        if let VerifiedEvent::UnknownSenderNeedsLogSync {
+            ref room_id,
+            ref sender_id,
+        } = evt
+        {
+            if let Err(err) = ack_fn(room_id, sender_id) {
+                eprintln!("[devchat] failed to acknowledge delivered pending sync notice: {err}");
+                needs_retry = true;
+            }
         }
     }
 
-    let durable_notices: Vec<(String, String)> = store
-        .lock()
-        .ok()
-        .and_then(|g| g.as_ref().ok().and_then(|db| db.load_pending_sync_notices(64).ok()))
-        .unwrap_or_default();
-    for (room_id, sender_id) in durable_notices {
-        let evt = VerifiedEvent::UnknownSenderNeedsLogSync {
-            room_id: room_id.clone(),
-            sender_id: sender_id.clone(),
-        };
-        if emit_fn(&evt).is_err() {
-            return true;
-        }
-        if let Ok(guard) = store.lock() {
-            if let Ok(db) = guard.as_ref() {
-                let _ = db.ack_pending_sync_notice(&room_id, &sender_id);
+    match load_fn(64) {
+        Ok(durable_notices) => {
+            for (room_id, sender_id) in durable_notices {
+                if !delivered_sync.insert((room_id.clone(), sender_id.clone())) {
+                    if let Err(err) = ack_fn(&room_id, &sender_id) {
+                        eprintln!("[devchat] failed to acknowledge duplicate durable sync notice: {err}");
+                        needs_retry = true;
+                    }
+                    continue;
+                }
+                let evt = VerifiedEvent::UnknownSenderNeedsLogSync {
+                    room_id: room_id.clone(),
+                    sender_id: sender_id.clone(),
+                };
+                if emit_fn(&evt).is_err() {
+                    return true;
+                }
+                if let Err(err) = ack_fn(&room_id, &sender_id) {
+                    eprintln!("[devchat] failed to acknowledge durable sync notice after delivery: {err}");
+                    needs_retry = true;
+                }
             }
+        }
+        Err(err) => {
+            eprintln!("[devchat] failed to load durable pending sync notices: {err}");
+            needs_retry = true;
         }
     }
 
     for _ in 0..MAX_FLUSH_PER_PASS {
         let next = {
             let Ok(mut guard) = verifier.lock() else {
-                break;
+                return true;
             };
             guard.queue.pop_one()
         };
@@ -205,14 +262,43 @@ where
         };
         if emit_fn(&evt).is_err() {
             if let Ok(mut guard) = verifier.lock() {
-                // If another peer concurrently filled the in-memory queue while emit failed,
-                // verified messages remain safely stored in SQLite `verified_message_spool`.
                 let _ = guard.queue.requeue_front(&peer_id, byte_len, evt);
             }
             return true;
         }
     }
-    false
+    needs_retry
+}
+
+fn flush_verifier_events_with_emitter<F>(
+    verifier: &Arc<Mutex<IncomingVerifier>>,
+    store: &Arc<Mutex<Result<LocalStore, String>>>,
+    emit_fn: F,
+) -> bool
+where
+    F: FnMut(&VerifiedEvent) -> Result<(), String>,
+{
+    flush_verifier_events_with_ops(
+        verifier,
+        |evt| persist_required_notice_to_store(store, evt),
+        |limit| {
+            let guard = store
+                .lock()
+                .map_err(|_| "Local store lock error.".to_string())?;
+            let db = guard.as_ref().map_err(|e| e.clone())?;
+            db.load_pending_sync_notices(limit)
+                .map_err(|e| e.to_string())
+        },
+        |room_id, sender_id| {
+            let guard = store
+                .lock()
+                .map_err(|_| "Local store lock error.".to_string())?;
+            let db = guard.as_ref().map_err(|e| e.clone())?;
+            db.ack_pending_sync_notice(room_id, sender_id)
+                .map_err(|e| e.to_string())
+        },
+        emit_fn,
+    )
 }
 
 fn schedule_verifier_flush_retry(
@@ -272,21 +358,28 @@ fn process_inbound_with_verifier(
     ctx: IngressContext,
 ) {
     let backend = StoreBackedReplaySpool(store);
-    let overflow_evt = if let Ok(mut guard) = verifier.lock() {
+    let (persist_candidate, overflow_evt) = if let Ok(mut guard) = verifier.lock() {
         let immediate = guard.verify_and_enqueue_bytes(packet_json.as_bytes(), &ctx, &backend);
         if matches!(
             immediate,
             VerifiedEvent::UnknownSenderNeedsLogSync { .. } | VerifiedEvent::Rejected { .. }
         ) {
-            guard.push_notice(immediate).err()
+            let persist = if matches!(immediate, VerifiedEvent::UnknownSenderNeedsLogSync { .. }) {
+                Some(immediate.clone())
+            } else {
+                None
+            };
+            (persist, guard.push_notice(immediate).err())
         } else {
-            None
+            (None, None)
         }
     } else {
-        None
+        (None, None)
     };
-    if let Some(evt) = overflow_evt {
-        persist_required_notice_to_store(store, &evt);
+    if let Some(evt) = persist_candidate.or(overflow_evt) {
+        if let Err(err) = persist_required_notice_to_store(store, &evt) {
+            eprintln!("[devchat] failed to persist inbound required notice: {err}");
+        }
     }
     flush_verifier_events_to_app(app_handle, verifier, store);
 }
@@ -1240,7 +1333,7 @@ fn sync_verifier_rooms(
     rooms: Vec<VerifierRoomSnapshot>,
 ) -> Result<(), String> {
     let backend = StoreBackedReplaySpool(&state.store);
-    let mut overflow_notices = Vec::new();
+    let mut required_notices_to_persist = Vec::new();
     {
         let mut guard = state
             .verifier
@@ -1250,42 +1343,91 @@ fn sync_verifier_rooms(
         let drained = guard.drain_reverified_unknown(None, unix_now_ms() as u64, &backend);
         for evt in drained {
             if matches!(evt, VerifiedEvent::Rejected { .. } | VerifiedEvent::UnknownSenderNeedsLogSync { .. }) {
+                if matches!(evt, VerifiedEvent::UnknownSenderNeedsLogSync { .. }) {
+                    required_notices_to_persist.push(evt.clone());
+                }
                 if let Err(overflow) = guard.push_notice(evt) {
-                    overflow_notices.push(overflow);
+                    if !matches!(overflow, VerifiedEvent::UnknownSenderNeedsLogSync { .. }) {
+                        continue;
+                    }
+                    if !required_notices_to_persist.iter().any(|existing| matches!(
+                        (existing, &overflow),
+                        (
+                            VerifiedEvent::UnknownSenderNeedsLogSync { room_id: r1, sender_id: s1 },
+                            VerifiedEvent::UnknownSenderNeedsLogSync { room_id: r2, sender_id: s2 },
+                        ) if r1 == r2 && s1 == s2
+                    )) {
+                        required_notices_to_persist.push(overflow);
+                    }
                 }
             }
         }
     }
-    for overflow in overflow_notices {
-        persist_required_notice_to_store(&state.store, &overflow);
+    for req in required_notices_to_persist {
+        if let Err(err) = persist_required_notice_to_store(&state.store, &req) {
+            eprintln!("[devchat] failed to persist reverified required notice: {err}");
+        }
     }
     flush_verifier_events_to_app(&app, &state.verifier, &state.store);
     Ok(())
 }
 
-#[tauri::command]
-fn drain_verifier_events(state: State<'_, AppState>) -> Result<Vec<VerifiedEvent>, String> {
+fn drain_verifier_events_with_store(
+    verifier: &Arc<Mutex<IncomingVerifier>>,
+    store: &Arc<Mutex<Result<LocalStore, String>>>,
+) -> Result<Vec<VerifiedEvent>, String> {
+    let durable = {
+        let guard = store
+            .lock()
+            .map_err(|_| "Local store lock error.".to_string())?;
+        match guard.as_ref() {
+            Ok(db) => db
+                .load_pending_sync_notices(64)
+                .map_err(|e| format!("Failed to load pending sync notices: {e}"))?,
+            Err(_) => Vec::new(),
+        }
+    };
+
     let mut out = {
-        let mut guard = state
-            .verifier
+        let mut guard = verifier
             .lock()
             .map_err(|_| "Verifier lock error.".to_string())?;
         let mut items = guard.drain_notices(64);
         items.extend(guard.queue.pop_batch(256));
         items
     };
-    if let Ok(guard) = state.store.lock() {
+
+    let mut seen_sync: std::collections::HashSet<(String, String)> = out
+        .iter()
+        .filter_map(|evt| match evt {
+            VerifiedEvent::UnknownSenderNeedsLogSync { room_id, sender_id } => {
+                Some((room_id.clone(), sender_id.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+
+    if !durable.is_empty() {
+        let guard = store
+            .lock()
+            .map_err(|_| "Local store lock error.".to_string())?;
         if let Ok(db) = guard.as_ref() {
-            if let Ok(durable) = db.load_pending_sync_notices(64) {
-                for (room_id, sender_id) in durable {
-                    if db.ack_pending_sync_notice(&room_id, &sender_id).unwrap_or(false) {
-                        out.push(VerifiedEvent::UnknownSenderNeedsLogSync { room_id, sender_id });
-                    }
+            for (room_id, sender_id) in durable {
+                if let Err(err) = db.ack_pending_sync_notice(&room_id, &sender_id) {
+                    return Err(format!("Failed to acknowledge pending sync notice: {err}"));
+                }
+                if seen_sync.insert((room_id.clone(), sender_id.clone())) {
+                    out.push(VerifiedEvent::UnknownSenderNeedsLogSync { room_id, sender_id });
                 }
             }
         }
     }
     Ok(out)
+}
+
+#[tauri::command]
+fn drain_verifier_events(state: State<'_, AppState>) -> Result<Vec<VerifiedEvent>, String> {
+    drain_verifier_events_with_store(&state.verifier, &state.store)
 }
 
 #[tauri::command]
@@ -2732,7 +2874,7 @@ mod tests {
                     sender_id: format!("peer-{i}"),
                 };
                 if let Err(overflow) = guard.push_notice(evt) {
-                    persist_required_notice_to_store(&store, &overflow);
+                    persist_required_notice_to_store(&store, &overflow).unwrap();
                 }
             }
         }
@@ -2761,6 +2903,80 @@ mod tests {
         );
         assert!(delivered_senders.contains(&"peer-0".to_string()));
         assert!(delivered_senders.contains(&format!("peer-{}", devchat_net::verifier::MAX_REQUIRED_SYNC_NOTICES + 1)));
+    }
+
+    #[test]
+    fn durable_notices_handle_db_write_read_ack_errors_restart_and_duplicates() {
+        let locked_store: Arc<Mutex<Result<LocalStore, String>>> =
+            Arc::new(Mutex::new(Err("disk io error".to_string())));
+        let evt = VerifiedEvent::UnknownSenderNeedsLogSync {
+            room_id: "r-err".to_string(),
+            sender_id: "p-err".to_string(),
+        };
+        assert!(persist_required_notice_to_store(&locked_store, &evt).is_err());
+
+        let verifier = Arc::new(Mutex::new(devchat_net::verifier::IncomingVerifier::new(
+            devchat_net::verifier::QueueLimits::android(),
+        )));
+        let read_fail_retry = flush_verifier_events_with_ops(
+            &verifier,
+            |_| Ok(()),
+            |_| Err("sqlite read busy".to_string()),
+            |_, _| Ok(true),
+            |_| Ok(()),
+        );
+        assert!(read_fail_retry);
+
+        verifier.lock().unwrap().push_notice(evt.clone()).unwrap();
+        let mut ack_fail_delivered = 0usize;
+        let ack_fail_retry = flush_verifier_events_with_ops(
+            &verifier,
+            |_| Ok(()),
+            |_| Ok(vec![("r-err".to_string(), "p-err".to_string())]),
+            |_, _| Err("sqlite ack locked".to_string()),
+            |_| {
+                ack_fail_delivered += 1;
+                Ok(())
+            },
+        );
+        assert!(ack_fail_retry);
+        assert_eq!(ack_fail_delivered, 1);
+
+        let db_path = std::env::temp_dir().join(format!(
+            "devchat-and-notice-restart-{}-{}.db",
+            std::process::id(),
+            unix_now_ms()
+        ));
+        {
+            let opened = Arc::new(Mutex::new(Ok(LocalStore::open(&db_path).unwrap())));
+            persist_required_notice_to_store(&opened, &evt).unwrap();
+            persist_required_notice_to_store(&opened, &evt).unwrap();
+        }
+        let reopened_store = Arc::new(Mutex::new(Ok(LocalStore::open(&db_path).unwrap())));
+        let fresh_verifier = Arc::new(Mutex::new(devchat_net::verifier::IncomingVerifier::new(
+            devchat_net::verifier::QueueLimits::android(),
+        )));
+        fresh_verifier.lock().unwrap().push_notice(evt.clone()).unwrap();
+        let drained = drain_verifier_events_with_store(&fresh_verifier, &reopened_store).unwrap();
+        assert_eq!(drained.len(), 1);
+        assert!(matches!(
+            &drained[0],
+            VerifiedEvent::UnknownSenderNeedsLogSync { room_id, sender_id }
+                if room_id == "r-err" && sender_id == "p-err"
+        ));
+        assert!(drain_verifier_events_with_store(&fresh_verifier, &reopened_store)
+            .unwrap()
+            .is_empty());
+
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(db_path.with_file_name(format!(
+            "{}-wal",
+            db_path.file_name().unwrap().to_string_lossy()
+        )));
+        let _ = std::fs::remove_file(db_path.with_file_name(format!(
+            "{}-shm",
+            db_path.file_name().unwrap().to_string_lossy()
+        )));
     }
 
     #[test]
