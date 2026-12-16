@@ -1158,9 +1158,59 @@ mod tests {
         std::env::temp_dir().join(format!("devchat_test_{label}_{nanos}.db"))
     }
 
+    struct TestAeadVault {
+        key_base64: String,
+    }
+
+    impl TestAeadVault {
+        fn random() -> Self {
+            Self {
+                key_base64: devchat_crypto::generate_room_key_base64(),
+            }
+        }
+    }
+
+    impl SecretVault for TestAeadVault {
+        fn backend_name(&self) -> &'static str {
+            "test-xchacha20-poly1305"
+        }
+
+        fn is_os_backed(&self) -> bool {
+            false
+        }
+
+        fn protect(&self, plaintext: &[u8]) -> Result<Vec<u8>, devchat_crypto::CryptoError> {
+            let ct = devchat_crypto::encrypt_room_payload(
+                &self.key_base64,
+                b"devchat-store-test-aead-v1",
+                plaintext,
+            )?;
+            Ok(ct.into_bytes())
+        }
+
+        fn unprotect(&self, ciphertext: &[u8]) -> Result<Vec<u8>, devchat_crypto::CryptoError> {
+            let hex_str = std::str::from_utf8(ciphertext)
+                .map_err(|_| devchat_crypto::CryptoError::DecryptionFailed)?;
+            devchat_crypto::decrypt_room_payload(
+                &self.key_base64,
+                b"devchat-store-test-aead-v1",
+                hex_str,
+            )
+        }
+    }
+
+    fn test_vault() -> Arc<dyn SecretVault> {
+        let default_vault = platform_default_vault();
+        if default_vault.is_os_backed() {
+            default_vault
+        } else {
+            Arc::new(TestAeadVault::random())
+        }
+    }
+
     #[test]
     fn saves_loads_and_searches_fts5() {
-        let store = LocalStore::open_in_memory().unwrap();
+        let store = LocalStore::open_in_memory_with_vault(test_vault()).unwrap();
         store
             .save_workspace_json(r#"{"theme":"dark"}"#, 1_700_000_000_000)
             .unwrap();
@@ -1218,10 +1268,12 @@ mod tests {
                 .unwrap();
         }
 
+        let vault = test_vault();
+
         // Opening with LocalStore migrates legacy rows, scrubs plaintext tables,
         // and hydrates in-memory FTS5 search.
         {
-            let store = LocalStore::open(&db_path).unwrap();
+            let store = LocalStore::open_with_vault(&db_path, Arc::clone(&vault)).unwrap();
             store
                 .index_message(
                     "b:2",
@@ -1244,9 +1296,9 @@ mod tests {
             assert_eq!(new_hits[0].author_name, "Bob");
         }
 
-        // Re-opening after restart preserves searchability from DPAPI-protected store.
+        // Re-opening after restart preserves searchability from protected store.
         {
-            let reopened = LocalStore::open(&db_path).unwrap();
+            let reopened = LocalStore::open_with_vault(&db_path, Arc::clone(&vault)).unwrap();
             assert_eq!(
                 reopened
                     .search_room_fts("room-legacy", "NEW_PROTECTED_MESSAGE_TOKEN_12345", 10)
@@ -1273,7 +1325,7 @@ mod tests {
 
     #[test]
     fn corrupted_workspace_blob_fails_closed_with_error() {
-        let store = LocalStore::open_in_memory().unwrap();
+        let store = LocalStore::open_in_memory_with_vault(test_vault()).unwrap();
         store
             .conn
             .execute(
@@ -1286,7 +1338,7 @@ mod tests {
 
     #[test]
     fn enforces_store_input_and_limit_bounds() {
-        let store = LocalStore::open_in_memory().unwrap();
+        let store = LocalStore::open_in_memory_with_vault(test_vault()).unwrap();
         assert!(matches!(
             store.save_workspace_json("", 1),
             Err(StoreError::InvalidInput(_))
@@ -1322,7 +1374,7 @@ mod tests {
 
     #[test]
     fn preserves_existing_workspace_when_oversized_save_is_rejected() {
-        let store = LocalStore::open_in_memory().unwrap();
+        let store = LocalStore::open_in_memory_with_vault(test_vault()).unwrap();
         let original = r#"{"version":2,"rooms":{"r1":"preserved"}}"#;
         store.save_workspace_json(original, 1_000).unwrap();
 
@@ -1355,7 +1407,7 @@ mod tests {
 
     #[test]
     fn fts5_handles_unicode_special_chars_isolation_and_deletion_safely() {
-        let store = LocalStore::open_in_memory().unwrap();
+        let store = LocalStore::open_in_memory_with_vault(test_vault()).unwrap();
 
         // Room A has Unicode, hyphenated filenames, code syntax, and a max-length valid message body
         store
@@ -1439,9 +1491,10 @@ mod tests {
     fn interrupted_write_rollback_preserves_previous_workspace_across_reopen() {
         let db_path = unique_temp_db_path("phase9_crash_rollback");
         let original = r#"{"version":2,"rooms":{"r1":{"currentEpoch":2,"localNextSeq":4}}}"#;
+        let vault = test_vault();
 
         {
-            let store = LocalStore::open(&db_path).unwrap();
+            let store = LocalStore::open_with_vault(&db_path, Arc::clone(&vault)).unwrap();
             store.save_workspace_json(original, 1_000).unwrap();
 
             // Simulate an interrupted write transaction that drops before commit.
@@ -1459,7 +1512,7 @@ mod tests {
 
         // Reopen from disk after simulated crash and verify original committed state survived.
         {
-            let reopened = LocalStore::open(&db_path).unwrap();
+            let reopened = LocalStore::open_with_vault(&db_path, Arc::clone(&vault)).unwrap();
             assert_eq!(
                 reopened.load_workspace_json().unwrap().as_deref(),
                 Some(original)
@@ -1474,7 +1527,7 @@ mod tests {
     #[test]
     fn indexes_and_searches_large_message_history_within_bounds() {
         let db_path = unique_temp_db_path("phase13_perf_fts");
-        let store = LocalStore::open(&db_path).unwrap();
+        let store = LocalStore::open_with_vault(&db_path, test_vault()).unwrap();
 
         let index_start = std::time::Instant::now();
         for seq in 1..=1000u32 {
@@ -1888,7 +1941,7 @@ mod tests {
 
     #[test]
     fn pending_sync_notices_deduplicate_survive_failure_and_ack_cleanly() {
-        let store = LocalStore::open_in_memory().unwrap();
+        let store = LocalStore::open_in_memory_with_vault(test_vault()).unwrap();
         assert!(store.record_pending_sync_notice("room-1", "alice", 1000).unwrap());
         assert!(!store.record_pending_sync_notice("room-1", "alice", 1001).unwrap());
         assert!(store.record_pending_sync_notice("room-1", "bob", 1002).unwrap());
