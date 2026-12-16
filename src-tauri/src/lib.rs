@@ -738,6 +738,20 @@ async fn retry_vault_unlock(
     Ok(true)
 }
 
+fn remove_file_if_exists(path: &Path) -> Result<(), String> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => {
+            let name = path
+                .file_name()
+                .and_then(|value| value.to_str())
+                .unwrap_or("workspace file");
+            Err(format!("Unable to remove {name} during account reset: {err}"))
+        }
+    }
+}
+
 #[tauri::command]
 async fn clear_workspace(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     // Always perform full database, Android Keystore DEK, and P2P transport key
@@ -755,7 +769,11 @@ async fn clear_workspace(app: tauri::AppHandle, state: State<'_, AppState>) -> R
             None => resolve_db_path(&app)?,
         }
     };
-    if let Ok(mut db_guard) = state.db_path.lock() {
+    {
+        let mut db_guard = state
+            .db_path
+            .lock()
+            .map_err(|_| "Database path lock error.".to_string())?;
         *db_guard = Ok(path.clone());
     }
 
@@ -772,20 +790,28 @@ async fn clear_workspace(app: tauri::AppHandle, state: State<'_, AppState>) -> R
         *store_guard = Err("Workspace recovery reset in progress.".to_string());
     }
 
-    for candidate in [
+    let db_name = path
+        .file_name()
+        .ok_or_else(|| "Database path has no filename during account reset.".to_string())?
+        .to_string_lossy();
+    let files_to_remove = [
         path.clone(),
-        path.with_file_name("devchat.db-wal"),
-        path.with_file_name("devchat.db-shm"),
+        path.with_file_name(format!("{db_name}-wal")),
+        path.with_file_name(format!("{db_name}-shm")),
         path.with_file_name("devchat_p2p.key"),
         path.with_file_name("devchat_p2p.key.tmp"),
-    ] {
-        if candidate.exists() {
-            let _ = std::fs::remove_file(&candidate);
-        }
+    ];
+    for candidate in files_to_remove {
+        remove_file_if_exists(&candidate)?;
     }
+
     #[cfg(target_os = "android")]
     {
-        let _ = devchat_crypto::android_keystore::delete_vault_dek();
+        let deleted = devchat_crypto::android_keystore::delete_vault_dek()
+            .map_err(|err| format!("Unable to delete the Android Keystore vault key during account reset: {err}"))?;
+        if !deleted {
+            return Err("Android Keystore did not confirm deletion of the previous account key. Reset stopped to prevent identity reuse.".to_string());
+        }
     }
 
     let reopened = LocalStore::open(&path).map_err(|e| e.to_string())?;
@@ -2182,5 +2208,38 @@ mod tests {
             load_quarantined_bytes_in_dir(&qdir, "file_good0001").expect("load unsealed file");
         assert_eq!(loaded, payload);
         let _ = std::fs::remove_dir_all(&qdir);
+    }
+}
+
+
+#[cfg(test)]
+mod workspace_reset_cleanup_tests {
+    use super::*;
+
+    #[test]
+    fn reset_file_cleanup_removes_existing_files_and_accepts_missing_files() {
+        let temp = std::env::temp_dir().join(format!(
+            "devchat-reset-cleanup-{}-{}.tmp",
+            std::process::id(),
+            unix_now_ms()
+        ));
+        std::fs::write(&temp, b"test").expect("create test file");
+        remove_file_if_exists(&temp).expect("remove existing file");
+        assert!(!temp.exists());
+        remove_file_if_exists(&temp).expect("missing file should be harmless");
+    }
+
+    #[test]
+    fn reset_sidecar_names_follow_the_actual_database_filename() {
+        let db_path = std::path::Path::new("/tmp/custom-devchat.sqlite");
+        let db_name = db_path.file_name().unwrap().to_string_lossy();
+        assert_eq!(
+            db_path.with_file_name(format!("{db_name}-wal")),
+            std::path::PathBuf::from("/tmp/custom-devchat.sqlite-wal")
+        );
+        assert_eq!(
+            db_path.with_file_name(format!("{db_name}-shm")),
+            std::path::PathBuf::from("/tmp/custom-devchat.sqlite-shm")
+        );
     }
 }
