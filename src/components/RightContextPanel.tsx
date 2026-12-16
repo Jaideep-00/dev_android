@@ -14,11 +14,14 @@ import {
   X,
 } from 'lucide-react';
 import { formatHlcTime } from '../engine/clock';
+import { computeShortMemberFingerprintSync } from '../engine/crypto';
+import { deriveDailyCodesForAuthorizedViewer } from '../engine/dailyCodes';
 import {
   isPotentiallyExecutableFilename,
   type TransferProgressView,
 } from '../engine/fileTransfer';
 import { isValidGitHubRepoUrl } from '../engine/lanChannel';
+import { getMemberSlotLabel } from '../engine/memberSlot';
 import {
   canMemberManageInvites,
   createRoomInviteUri,
@@ -26,6 +29,7 @@ import {
 } from '../engine/qrInvite';
 import { formatBytes, formatEta, formatTransferSpeed, sanitizeWindowsFilename } from '../engine/safety';
 import { inspectGitDiffOrPatch, scanForSensitiveSecrets } from '../engine/standoutFeatures';
+import { formatShortConnectionStatus, type PeerTransportSnapshot } from '../engine/transport';
 import {
   FILE_CHUNK_RAW_BYTES,
   type AuthorId,
@@ -58,6 +62,7 @@ interface RightContextPanelProps {
   selfRendezvousServer?: string | null;
   hostFingerprint: string | null;
   allPeersOffline: boolean;
+  peerSnapshots?: PeerTransportSnapshot[];
   inviteSecondsRemaining: number;
   copiedInvite: boolean;
   orderedMessages: Message[];
@@ -97,6 +102,7 @@ export function RightContextPanel({
   selfRendezvousServer = null,
   hostFingerprint,
   allPeersOffline,
+  peerSnapshots = [],
   inviteSecondsRemaining,
   copiedInvite,
   orderedMessages,
@@ -182,17 +188,8 @@ export function RightContextPanel({
   const getPresenceMeta = (member: Member) => {
     if (member.status === 'removed') return { label: 'Removed', color: 'var(--danger)' };
     if (member.id === selfId) return { label: 'You', color: 'var(--success)' };
-    if (allPeersOffline) return { label: 'Offline', color: 'var(--muted)' };
-    switch (member.presence) {
-      case 'connected':
-        return { label: 'Connected', color: 'var(--success)' };
-      case 'reconnecting':
-        return { label: 'Reconnecting', color: 'var(--warning)' };
-      case 'nearby':
-        return { label: 'Nearby', color: 'var(--info)' };
-      default:
-        return { label: 'Offline', color: 'var(--muted)' };
-    }
+    const snap = peerSnapshots.find((s) => s.authorId === member.id) ?? null;
+    return formatShortConnectionStatus(snap, member.presence, allPeersOffline);
   };
 
   const renderFileInspector = (msg: Message) => {
@@ -573,10 +570,17 @@ export function RightContextPanel({
                   const presence = getPresenceMeta(member);
                   const roleLabel =
                     member.role === 'owner'
-                      ? 'Owner'
-                      : member.role === 'teacher'
-                        ? 'Teacher'
-                        : 'Member';
+                      ? 'Host'
+                      : member.role === 'admin'
+                        ? 'Admin'
+                        : member.role === 'teacher'
+                          ? 'Teacher'
+                          : 'Member';
+                  const shortFp = computeShortMemberFingerprintSync({
+                    publicKeyJwk: member.publicKeyJwk,
+                    authorId: member.id,
+                  });
+                  const slotLabel = getMemberSlotLabel(member, room.ownerId);
                   return (
                     <li key={member.id} className="flex items-center justify-between gap-2.5">
                       <div className="flex items-center gap-2.5 min-w-0">
@@ -588,11 +592,11 @@ export function RightContextPanel({
                             }`}
                             style={{ color: 'var(--text)' }}
                           >
-                            {member.displayName}
+                            {member.displayName} · <span className="font-mono font-normal">{shortFp}</span>
                             {member.id === selfId ? ' (you)' : ''}
                           </div>
                           <div className="text-[11px]" style={{ color: 'var(--muted)' }}>
-                            {roleLabel}
+                            {roleLabel} · <span className="font-mono">#{slotLabel}</span>
                           </div>
                         </div>
                       </div>
@@ -617,6 +621,27 @@ export function RightContextPanel({
               <div className="text-[11px] font-semibold tracking-wider uppercase" style={{ color: 'var(--muted)' }}>
                 Invite
               </div>
+              {(() => {
+                const daily = deriveDailyCodesForAuthorizedViewer({ room, selfId });
+                if (!daily) return null;
+                return (
+                  <div
+                    className="p-2.5 rounded-[7px] border space-y-1 text-[11px]"
+                    style={{ backgroundColor: 'var(--bg)', borderColor: 'var(--border)' }}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span style={{ color: 'var(--muted)' }}>Daily join ({daily.utcDate}Z)</span>
+                      <span className="font-mono font-semibold" style={{ color: 'var(--accent-text)' }}>
+                        {daily.dailyJoinCode}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span style={{ color: 'var(--muted)' }}>Daily security code</span>
+                      <span className="font-mono font-semibold">{daily.dailySecurityCode}</span>
+                    </div>
+                  </div>
+                );
+              })()}
 
               {room.inviteActive && inviteSecondsRemaining > 0 ? (
                 <div

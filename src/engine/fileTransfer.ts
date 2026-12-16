@@ -13,6 +13,12 @@ import { isValidEcP256PublicJwk } from './keyExchange';
 import type { LanWirePacket } from './lanChannel';
 import { sanitizeWindowsFilename } from './safety';
 import {
+  isAndroidTauriRuntime,
+  quarantineExportNativeFileSaf,
+  quarantineStoreNativeFile,
+  saveNativeFileSaf,
+} from './tauriBridge';
+import {
   FILE_CHUNK_CONCURRENCY,
   FILE_CHUNK_PIPELINE_LOW_WATER,
   FILE_CHUNK_RAW_BYTES,
@@ -62,7 +68,69 @@ const DANGEROUS_EXTENSIONS = new Set([
   'reg',
   'lnk',
   'dll',
+  'sys',
+  'apk',
+  'dex',
+  'so',
+  'jar',
+  'sh',
+  'bash',
+  'zsh',
+  'appimage',
+  'deb',
+  'rpm',
+  'dmg',
+  'pkg',
 ]);
+
+/**
+ * Inspects file header magic bytes to block executable binaries/APKs/scripts
+ * even when an attacker renames them to `.txt` or `.png`.
+ */
+export function inspectExecutableMagicBytes(bytes: Uint8Array): string | null {
+  if (bytes.byteLength >= 2 && bytes[0] === 0x4d && bytes[1] === 0x5a) {
+    return 'pe-executable';
+  }
+  if (
+    bytes.byteLength >= 4 &&
+    bytes[0] === 0x7f &&
+    bytes[1] === 0x45 &&
+    bytes[2] === 0x4c &&
+    bytes[3] === 0x46
+  ) {
+    return 'elf-binary';
+  }
+  if (bytes.byteLength >= 2 && bytes[0] === 0x23 && bytes[1] === 0x21) {
+    return 'shell-script';
+  }
+  if (bytes.byteLength >= 4) {
+    const b0 = bytes[0];
+    const b1 = bytes[1];
+    const b2 = bytes[2];
+    const b3 = bytes[3];
+    if (
+      (b0 === 0xfe && b1 === 0xed && b2 === 0xfa && (b3 === 0xce || b3 === 0xcf)) ||
+      ((b0 === 0xce || b0 === 0xcf) && b1 === 0xfa && b2 === 0xed && b3 === 0xfe) ||
+      (b0 === 0xca && b1 === 0xfe && b2 === 0xba && b3 === 0xbe)
+    ) {
+      return 'macho-or-java-binary';
+    }
+  }
+  if (
+    bytes.byteLength >= 4 &&
+    bytes[0] === 0x50 &&
+    bytes[1] === 0x4b &&
+    bytes[2] === 0x03 &&
+    bytes[3] === 0x04
+  ) {
+    const scanLimit = Math.min(bytes.byteLength, 65_536);
+    const headerAscii = new TextDecoder('latin1').decode(bytes.subarray(0, scanLimit));
+    if (headerAscii.includes('AndroidManifest.xml') || headerAscii.includes('classes.dex')) {
+      return 'android-apk';
+    }
+  }
+  return null;
+}
 
 export type FileAcceptPacket = Extract<LanWirePacket, { type: 'file_accept' }>;
 export type FileChunkReqPacket = Extract<LanWirePacket, { type: 'file_chunk_req' }>;
@@ -208,6 +276,13 @@ export async function validateOutgoingFileCandidate(params: {
   }
 
   const sanitizedName = sanitizeWindowsFilename(rawName);
+  if (isPotentiallyExecutableFilename(sanitizedName)) {
+    throw new Error(`Blocked executable/script file type ("${sanitizedName}").`);
+  }
+  const magicExec = inspectExecutableMagicBytes(bytes);
+  if (magicExec) {
+    throw new Error(`Blocked executable payload (${magicExec}) despite filename "${sanitizedName}".`);
+  }
   const mimeType = normalizeMimeType(params.mimeType);
   const hashHex = await computeBytesSha256Hex(bytes);
   const totalChunks = Math.ceil(size / chunkSize);
@@ -218,9 +293,6 @@ export async function validateOutgoingFileCandidate(params: {
   const warnings: string[] = [];
   if (sanitizedName !== rawName) {
     warnings.push(`Unsafe filename characters stripped; peers will receive "${sanitizedName}".`);
-  }
-  if (isPotentiallyExecutableFilename(sanitizedName)) {
-    warnings.push('Executable or script extension detected; recipients will never auto-open it.');
   }
 
   return {
@@ -269,10 +341,15 @@ export function validateIncomingFileOfferMetadata(
     throw new Error('Inconsistent totalChunks in file offer metadata.');
   }
 
+  const sanitizedName = sanitizeWindowsFilename(rawCandidate);
+  if (isPotentiallyExecutableFilename(sanitizedName)) {
+    throw new Error(`Blocked incoming executable/script file offer ("${sanitizedName}").`);
+  }
+
   return {
     fileId: kind.fileId,
     rawName: rawCandidate,
-    sanitizedName: sanitizeWindowsFilename(rawCandidate),
+    sanitizedName,
     size: kind.size,
     mimeType: normalizeMimeType(kind.mimeType),
     hashHex: kind.hash.toLowerCase(),
@@ -1314,6 +1391,15 @@ export class FileTransferManager {
           `SHA-256 integrity verification failed (expected ${entry.hashHex.slice(0, 12)}, got ${sha256Hex.slice(0, 12)}).`,
         );
       }
+      const magicExec = inspectExecutableMagicBytes(assembled);
+      if (magicExec) {
+        throw new Error(
+          `Blocked executable content (${magicExec}) disguised as "${entry.sanitizedName}".`,
+        );
+      }
+      if (isPotentiallyExecutableFilename(entry.sanitizedName)) {
+        throw new Error(`Blocked executable filename "${entry.sanitizedName}".`);
+      }
       entry.verifiedBytes = assembled;
       entry.assembledBuffer = null;
       entry.receivedBitset = new Uint8Array(0);
@@ -1586,13 +1672,52 @@ export async function hasEnoughStorageFor(sizeBytes: number): Promise<boolean> {
   }
 }
 
+export async function quarantineVerifiedFileNative(params: {
+  fileId: string;
+  sha256Hex: string;
+  sanitizedFileName: string;
+  bytes: Uint8Array;
+}): Promise<string | null> {
+  if (isPotentiallyExecutableFilename(params.sanitizedFileName)) {
+    throw new Error(`Blocked executable file type ("${params.sanitizedFileName}").`);
+  }
+  const magicExec = inspectExecutableMagicBytes(params.bytes);
+  if (magicExec) {
+    throw new Error(`Blocked executable magic bytes (${magicExec}).`);
+  }
+  const base64 = fastBytesToBase64(params.bytes);
+  return quarantineStoreNativeFile({
+    fileId: params.fileId,
+    expectedSha256Hex: params.sha256Hex,
+    sanitizedFilename: sanitizeWindowsFilename(params.sanitizedFileName),
+    bytesBase64: base64,
+  });
+}
+
 export async function saveVerifiedFileWithPicker(params: {
+  fileId?: string;
   bytes: Uint8Array;
   sanitizedFileName: string;
   mimeType?: string;
 }): Promise<{ saved: boolean; cancelled?: boolean; fileName: string; error?: string }> {
   const safeName = sanitizeWindowsFilename(params.sanitizedFileName);
   const safeMime = normalizeMimeType(params.mimeType);
+
+  if (isPotentiallyExecutableFilename(safeName)) {
+    return {
+      saved: false,
+      fileName: safeName,
+      error: `Blocked executable/script file type ("${safeName}").`,
+    };
+  }
+  const magicExec = inspectExecutableMagicBytes(params.bytes);
+  if (magicExec) {
+    return {
+      saved: false,
+      fileName: safeName,
+      error: `Blocked executable content (${magicExec}).`,
+    };
+  }
 
   // Refuse writes that would exceed the device's free space (with a small
   // headroom margin). Fail open when the API is unavailable so constrained
@@ -1603,6 +1728,36 @@ export async function saveVerifiedFileWithPicker(params: {
       fileName: safeName,
       error: 'Not enough free disk space for this file.',
     };
+  }
+
+  if (isAndroidTauriRuntime()) {
+    try {
+      if (params.fileId) {
+        const exported = await quarantineExportNativeFileSaf({
+          fileId: params.fileId,
+          sanitizedFilename: safeName,
+          mimeType: safeMime,
+        });
+        if (exported) {
+          return { saved: true, fileName: safeName };
+        }
+      }
+      const fallbackSaved = await saveNativeFileSaf({
+        filename: safeName,
+        mimeType: safeMime,
+        bytesBase64: fastBytesToBase64(params.bytes),
+      });
+      if (fallbackSaved) {
+        return { saved: true, fileName: safeName };
+      }
+      return { saved: false, cancelled: true, fileName: safeName };
+    } catch (err) {
+      return {
+        saved: false,
+        fileName: safeName,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
   }
 
   const pickerWin = typeof window !== 'undefined' ? (window as unknown as SaveFilePickerWindow) : null;

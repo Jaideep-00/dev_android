@@ -1,4 +1,5 @@
 import { GraduationCap, MessageSquare, Settings, ShieldCheck, Terminal } from 'lucide-react';
+import { computeShortMemberFingerprintSync } from '../engine/crypto';
 import { PeerAvatar } from './PeerAvatar';
 
 export type NavRailSection = 'rooms' | 'lab' | 'security' | 'settings';
@@ -130,7 +131,7 @@ export function NavRail({
         <button
           type="button"
           onClick={() => onSelectSection('settings')}
-          title={`${identityName} (${identityId.slice(0, 8)})`}
+          title={`${identityName} · ${computeShortMemberFingerprintSync({ authorId: identityId })} (${identityId.slice(0, 8)})`}
           className="rounded-full p-0.5 cursor-pointer border-2 transition-colors"
           style={{
             borderColor: activeSection === 'settings' ? 'var(--accent-fill)' : 'transparent',

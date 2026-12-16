@@ -476,6 +476,209 @@ export async function evaluateNativePeerRelay(
   }
 }
 
+export interface VerifierPublicJwk {
+  kty: string;
+  crv: string;
+  x: string;
+  y: string;
+}
+
+export interface VerifierMemberSnapshot {
+  id: string;
+  displayName: string;
+  status: string;
+  joinedEpoch: number;
+  removedEpoch?: number | null;
+  publicKeyJwk?: VerifierPublicJwk | null;
+  highestSeq?: number | null;
+}
+
+export interface VerifierRoomSnapshot {
+  roomId: string;
+  currentEpoch: number;
+  keys: Record<number, string>;
+  members: Record<string, VerifierMemberSnapshot>;
+}
+
+export interface VerifiedRustMessage {
+  spoolId: string;
+  messageId: string;
+  roomId: string;
+  epoch: number;
+  authorId: string;
+  authorName: string;
+  sequence: number;
+  hlc: { physicalMs: number; logical: number };
+  kindJson: string;
+  replyToJson?: string | null;
+  plaintextBody: string;
+  ciphertextHex: string;
+  signatureHex: string;
+  sourceAddr: string;
+  pathKind: TransportPathKind;
+  senderEndpointId?: string | null;
+}
+
+export interface VerifiedRustControlEvent {
+  packetType: string;
+  roomId?: string | null;
+  senderId: string;
+  packetJson: string;
+  sourceAddr: string;
+  lane: TrafficLane;
+  pathKind: TransportPathKind;
+  senderEndpointId?: string | null;
+}
+
+export type VerifiedRustEvent =
+  | ({ kind: 'message' } & VerifiedRustMessage)
+  | ({ kind: 'control' } & VerifiedRustControlEvent)
+  | { kind: 'unknown_sender_needs_log_sync'; roomId: string; senderId: string }
+  | { kind: 'rejected'; reason: string; roomId?: string | null; senderId?: string | null };
+
+export interface SpooledVerifiedRecord {
+  spoolId: string;
+  roomId: string;
+  messageId: string;
+  authorId: string;
+  verifiedJson: string;
+  receivedAtMs: number;
+}
+
+export async function syncNativeVerifierRooms(rooms: VerifierRoomSnapshot[]): Promise<void> {
+  if (!isTauriRuntime()) return;
+  try {
+    await invoke('sync_verifier_rooms', { rooms });
+  } catch {
+    // Non-fatal in mock/non-tauri environments
+  }
+}
+
+export async function markNativeVerifierSyncActive(roomId: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  try {
+    await invoke('mark_verifier_sync_active', { roomId });
+  } catch {
+    // Ignore
+  }
+}
+
+export async function loadNativeSpooledMessages(): Promise<SpooledVerifiedRecord[]> {
+  if (!isTauriRuntime()) return [];
+  try {
+    return await invoke<SpooledVerifiedRecord[]>('load_spooled_verified_messages');
+  } catch {
+    return [];
+  }
+}
+
+export async function ackNativeSpooledMessage(spoolId: string): Promise<boolean> {
+  if (!isTauriRuntime()) return false;
+  try {
+    return await invoke<boolean>('ack_spooled_verified_message', { spoolId });
+  } catch {
+    return false;
+  }
+}
+
+export async function recordNativeVerifierSeenMessage(
+  roomId: string,
+  senderId: string,
+  messageId: string,
+): Promise<boolean> {
+  if (!isTauriRuntime()) return false;
+  try {
+    return await invoke<boolean>('record_verifier_seen_message', {
+      roomId,
+      senderId,
+      messageId,
+    });
+  } catch {
+    return false;
+  }
+}
+
+export async function subscribeNativeVerifiedEvents(
+  onEvent: (event: VerifiedRustEvent) => void,
+): Promise<UnlistenFn | null> {
+  if (!isTauriRuntime()) return null;
+  try {
+    return await listen<VerifiedRustEvent>('devchat://verified-event', (event) => {
+      onEvent(event.payload);
+    });
+  } catch {
+    return null;
+  }
+}
+
+export function isAndroidTauriRuntime(): boolean {
+  return (
+    isTauriRuntime() &&
+    typeof navigator !== 'undefined' &&
+    /Android/i.test(navigator.userAgent)
+  );
+}
+
+export async function quarantineStoreNativeFile(params: {
+  fileId: string;
+  expectedSha256Hex: string;
+  sanitizedFilename: string;
+  bytesBase64: string;
+}): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  return await invoke<string>('quarantine_store_file', {
+    fileId: params.fileId,
+    expectedSha256Hex: params.expectedSha256Hex,
+    sanitizedFilename: params.sanitizedFilename,
+    bytesBase64: params.bytesBase64,
+  });
+}
+
+export async function quarantineReadNativeFileForSave(fileId: string): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  return await invoke<string>('quarantine_read_for_save', { fileId });
+}
+
+export async function quarantineExportNativeFileSaf(params: {
+  fileId: string;
+  sanitizedFilename: string;
+  mimeType: string;
+}): Promise<boolean> {
+  if (!isTauriRuntime()) return false;
+  return await invoke<boolean>('quarantine_export_saf', {
+    fileId: params.fileId,
+    sanitizedFilename: params.sanitizedFilename,
+    mimeType: params.mimeType,
+  });
+}
+
+export async function quarantineDeleteNativeFile(fileId: string): Promise<boolean> {
+  if (!isTauriRuntime()) return false;
+  return await invoke<boolean>('quarantine_delete_file', { fileId });
+}
+
+export async function punchNativeP2pPeer(directAddrs: string[]): Promise<number> {
+  if (!isTauriRuntime() || directAddrs.length === 0) return 0;
+  try {
+    return await invoke<number>('punch_p2p_peer', { directAddrs });
+  } catch {
+    return 0;
+  }
+}
+
+export async function saveNativeFileSaf(params: {
+  filename: string;
+  mimeType: string;
+  bytesBase64: string;
+}): Promise<boolean> {
+  if (!isTauriRuntime()) return false;
+  return await invoke<boolean>('save_file_saf', {
+    filename: params.filename,
+    mimeType: params.mimeType,
+    bytesBase64: params.bytesBase64,
+  });
+}
+
 export async function subscribeNativeP2pPackets(
   onPacket: (parsedPacket: unknown, meta: Omit<IncomingP2pEvent, 'packetJson'>) => void,
 ): Promise<UnlistenFn | null> {

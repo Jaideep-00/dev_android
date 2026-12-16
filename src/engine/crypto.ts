@@ -1,4 +1,7 @@
+import { sha256 } from '@noble/hashes/sha2.js';
 import { MAX_TEXT_MESSAGE_BYTES, type AuthorId, type LocalIdentity, type RoomId } from './types';
+
+const SHORT_FINGERPRINT_ALPHABET = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
 
 export function bytesToHex(bytes: Uint8Array): string {
   return Array.from(bytes)
@@ -226,6 +229,62 @@ export function parsePublicKeyFingerprint(raw: string): string | null {
 export function formatPublicKeyFingerprint(fingerprintHex: string): string {
   const clean = normalizePublicKeyFingerprint(fingerprintHex).toUpperCase();
   return clean.match(/.{1,4}/g)?.join('-') ?? clean;
+}
+
+/**
+ * Encodes the leading 30 bits of a SHA-256 public-key digest (or verified AuthorId,
+ * which is its first 128 bits) into a deterministic 6-character Crockford Base32
+ * fingerprint, e.g. `7KQ2M9`.
+ */
+export function shortFingerprintFromDigestHex(hexStr: string): string {
+  const clean = normalizePublicKeyFingerprint(hexStr);
+  if (!/^[0-9a-f]{8,}$/.test(clean)) return '000000';
+  const top32 = Number.parseInt(clean.slice(0, 8), 16) >>> 0;
+  let bits = top32 >>> 2; // 30 bits = 6 Base32 symbols
+  const chars = new Array<string>(6);
+  for (let i = 5; i >= 0; i -= 1) {
+    chars[i] = SHORT_FINGERPRINT_ALPHABET[bits & 0x1f];
+    bits >>>= 5;
+  }
+  return chars.join('');
+}
+
+/**
+ * Synchronously derives a member's 6-character public-key fingerprint (`7KQ2M9`)
+ * directly from their EC P-256 public key when available (falling back to the
+ * verified 128-bit `authorId` prefix only for legacy records without a JWK).
+ */
+export function computeShortMemberFingerprintSync(input: {
+  publicKeyJwk?: JsonWebKey;
+  authorId?: AuthorId;
+}): string {
+  const jwk = input.publicKeyJwk;
+  if (
+    jwk &&
+    jwk.kty === 'EC' &&
+    jwk.crv === 'P-256' &&
+    typeof jwk.x === 'string' &&
+    typeof jwk.y === 'string'
+  ) {
+    const pubRaw = SHARED_TEXT_ENCODER.encode(JSON.stringify({ x: jwk.x, y: jwk.y }));
+    const digest = sha256(pubRaw);
+    return shortFingerprintFromDigestHex(bytesToHex(digest));
+  }
+  return shortFingerprintFromDigestHex(input.authorId ?? '');
+}
+
+/** Derives a member's 6-character public-key fingerprint asynchronously via Web Crypto. */
+export async function computeShortMemberFingerprint(publicKeyJwk: JsonWebKey): Promise<string> {
+  const full = await computePublicKeyFingerprint(publicKeyJwk);
+  return shortFingerprintFromDigestHex(full);
+}
+
+/** Formats a member label alongside their immutable public-key fingerprint (e.g. `Ravi · 7KQ2M9`). */
+export function formatMemberWithFingerprint(
+  displayName: string,
+  input: { publicKeyJwk?: JsonWebKey; authorId?: AuthorId },
+): string {
+  return `${displayName} · ${computeShortMemberFingerprintSync(input)}`;
 }
 
 /**

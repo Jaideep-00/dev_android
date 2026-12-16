@@ -580,17 +580,37 @@ describe('Phase 10.4–10.5 – Cancellation, safe resume, unauthorized recipien
       ),
     ).toThrow(/Maximum concurrent incoming downloads/);
 
-    // Path traversal, reserved Windows device names, executable warnings, and malicious MIME types
+    // Path traversal, reserved Windows device names, executable blocking, and malicious MIME types
     const traversal = await validateOutgoingFileCandidate({
-      rawName: '..\\..\\Windows\\System32\\CON.exe',
+      rawName: '..\\..\\Windows\\System32\\CON.txt',
       size: 10,
       mimeType: 'text/html<script>alert(1)</script>',
       bytes: makePatternBytes(10),
     });
-    expect(traversal.sanitizedName).toBe('_CON.exe');
+    expect(traversal.sanitizedName).toBe('_CON.txt');
     expect(traversal.mimeType).toBe('application/octet-stream');
     expect(traversal.warning).toContain('Unsafe filename');
-    expect(traversal.warning).toContain('Executable');
+    await expect(
+      validateOutgoingFileCandidate({
+        rawName: '..\\..\\evil.exe',
+        size: 10,
+        bytes: makePatternBytes(10),
+      }),
+    ).rejects.toThrow(/Blocked executable/);
+    await expect(
+      validateOutgoingFileCandidate({
+        rawName: 'disguised.png',
+        size: 4,
+        bytes: new Uint8Array([0x4d, 0x5a, 0x90, 0x00]),
+      }),
+    ).rejects.toThrow(/pe-executable/);
+    await expect(
+      validateOutgoingFileCandidate({
+        rawName: 'disguised-elf.bin',
+        size: 4,
+        bytes: new Uint8Array([0x7f, 0x45, 0x4c, 0x46]),
+      }),
+    ).rejects.toThrow(/elf-binary/);
     expect(normalizeMimeType('application/json; charset=utf-8')).toBe('application/octet-stream');
     expect(normalizeMimeType('text/plain')).toBe('text/plain');
 

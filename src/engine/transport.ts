@@ -166,3 +166,49 @@ export function formatConnectionStateLabel(snapshot?: PeerTransportSnapshot | nu
       return snapshot.lastError ? `Unreachable (${snapshot.lastError})` : 'Unreachable';
   }
 }
+
+/**
+ * Concise truthful path/liveness badge label derived from live transport snapshots.
+ * Never treats a stored member list entry alone as online.
+ */
+export function formatShortConnectionStatus(
+  snapshot: PeerTransportSnapshot | undefined | null,
+  memberPresence: 'connected' | 'nearby' | 'reconnecting' | 'offline' | undefined,
+  allPeersOffline: boolean,
+): { label: string; color: string } {
+  if (allPeersOffline) {
+    return { label: 'Offline', color: 'var(--muted)' };
+  }
+  if (snapshot) {
+    switch (snapshot.state) {
+      case 'discovering':
+      case 'connecting':
+      case 'authenticating':
+      case 'reconnecting':
+        return { label: 'Connecting', color: 'var(--warning)' };
+      case 'direct_connection':
+        if (snapshot.activePath === 'lan_direct') {
+          return { label: 'LAN direct', color: 'var(--success)' };
+        }
+        return { label: 'Direct P2P', color: 'var(--success)' };
+      case 'external_relay':
+        return { label: 'TURN relay', color: 'var(--info)' };
+      case 'peer_relay':
+        return { label: 'Peer relay', color: 'var(--info)' };
+      case 'unreachable':
+        return { label: 'Unreachable', color: 'var(--danger)' };
+      case 'offline':
+        return { label: 'Offline', color: 'var(--muted)' };
+    }
+  }
+  switch (memberPresence) {
+    case 'connected':
+      return { label: 'LAN direct', color: 'var(--success)' };
+    case 'nearby':
+      return { label: 'LAN', color: 'var(--info)' };
+    case 'reconnecting':
+      return { label: 'Connecting', color: 'var(--warning)' };
+    default:
+      return { label: 'Offline', color: 'var(--muted)' };
+  }
+}

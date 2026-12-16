@@ -64,6 +64,25 @@ import {
   isolateWorkspaceForRestoredIdentity,
   sanitizeSelfMemberInRoom,
 } from './engine/identityIsolation';
+import {
+  GENESIS_MEMBER_LOG_HASH,
+  MAX_MEMBER_LOG_SYNC_ENTRIES,
+  computeMemberLogEntryHash,
+  createSignedMemberLogEntry,
+  mergeAndApplyMemberLog,
+} from './engine/memberLog';
+import {
+  createHistorySharePacket,
+  verifyAndDecryptHistorySharePacket,
+} from './engine/historyShare';
+import {
+  PENDING_JOIN_TTL_MS,
+  getDuePendingJoins,
+  markPendingJoinOutcome,
+  recordPendingJoinRetryAttempt,
+  upsertPendingJoin,
+} from './engine/pendingJoin';
+import { normalizeRoomMemberSlots } from './engine/memberSlot';
 import { deriveBlindedJoinCodeTag, generateJoinCode } from './engine/joinCode';
 import { isValidEcP256PublicJwk, sameEcPublicKey } from './engine/keyExchange';
 import { signMessage, verifyMessage } from './engine/messageAuth';
@@ -119,6 +138,7 @@ import {
   getCatchUpPacketsForPeer,
   getPendingRotationPacketsForRetry,
   markRotationAcked,
+  unwrapDelegatedAdminSecret,
   verifyAndUnwrapJoinAccept,
   verifyJoinChallengePacket,
   verifyJoinRejectPacket,
@@ -161,6 +181,7 @@ import {
   buildFileCancelPacket,
   buildFileChunkReqPacket,
   encryptAndSignFileChunk,
+  quarantineVerifiedFileNative,
   runWithConcurrency,
   saveVerifiedFileWithPicker,
   validateIncomingFileOfferMetadata,
@@ -186,6 +207,7 @@ import {
   INITIAL_DIAGNOSTICS,
 } from './engine/seed';
 import {
+  ackNativeSpooledMessage,
   announceNativeRendezvous,
   checkNativeRendezvousHealth,
   clearNativeWorkspace,
@@ -195,23 +217,31 @@ import {
   getNativePeerConnections,
   getNativeRuntimeInfo,
   indexNativeMessageFts,
+  isAndroidTauriRuntime,
   isTauriRuntime,
   listNativeWindowsAdapters,
+  loadNativeSpooledMessages,
   loadNativeWorkspaceResult,
   lookupNativeRendezvousPeer,
   lookupNativeRendezvousRoom,
+  markNativeVerifierSyncActive,
   notifyNativeNetworkChanged,
+  punchNativeP2pPeer,
+  recordNativeVerifierSeenMessage,
   saveNativeWorkspaceResult,
   setNativeResourceProfile,
   subscribeCliFileOffers,
   subscribeNativeNetworkChanged,
   subscribeNativeP2pStatus,
   syncNativePeerRelayMembers,
+  syncNativeVerifierRooms,
   takeCliStagedFile,
   validateNativeLocalhostShare,
   evaluateNativePeerRelay,
   type NativeRuntimeInfo,
   type RelayConfig,
+  type VerifiedRustMessage,
+  type VerifierRoomSnapshot,
 } from './engine/tauriBridge';
 import {
   budgetForResourceProfile,
@@ -304,6 +334,7 @@ import {
   type NetworkInterfaceCandidate,
   type NotificationPreferences,
   type PinnedTaskStatus,
+  type ReplyReference,
   type RoomData,
   type RoomId,
   type SecretScanPreferences,
@@ -576,6 +607,8 @@ export default function App() {
   const [codeLanguage, setCodeLanguage] = useState('rust');
   const [copiedInvite, setCopiedInvite] = useState(false);
   const [composerNotice, setComposerNotice] = useState<string | null>(null);
+  const [replyTargetByRoom, setReplyTargetByRoom] = useState<Record<RoomId, ReplyReference | null>>({});
+  const [highlightedMessageId, setHighlightedMessageId] = useState<string | null>(null);
   const [dragActive, setDragActive] = useState(false);
   const [nowTick, setNowTick] = useState(() => Date.now());
 
@@ -769,6 +802,17 @@ export default function App() {
   const [nativeAdapters, setNativeAdapters] = useState<NetworkInterfaceCandidate[] | null>(null);
   const prevAllPeersOfflineRef = useRef<boolean>(false);
   const meshRef = useRef<BrowserLanMesh | null>(null);
+  const pendingPersistAckRef = useRef<
+    Array<{
+      spoolId?: string;
+      roomId: RoomId;
+      targetId: AuthorId;
+      messageId: string;
+      epoch: number;
+      sequence: number;
+    }>
+  >([]);
+  const spooledBootRecoveredRef = useRef<boolean>(false);
   const logEndRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
@@ -1977,8 +2021,38 @@ export default function App() {
             const msg = res.error || 'Failed to save workspace securely.';
             setPersistenceError(msg);
             setComposerNotice(msg);
+            // Critical durability rule: NEVER ACK or clear spool if durable persistence failed.
           } else {
             setPersistenceError(null);
+            const ackBatch = pendingPersistAckRef.current.splice(0);
+            const activeId = stateRef.current.identity;
+            const currentMesh = meshRef.current;
+            const offline = stateRef.current.allPeersOffline;
+            for (const item of ackBatch) {
+              if (item.spoolId && isTauriRuntime()) {
+                void ackNativeSpooledMessage(item.spoolId);
+              }
+              if (
+                activeId &&
+                currentMesh &&
+                !offline &&
+                item.targetId !== activeId.authorId
+              ) {
+                try {
+                  const ack = await buildMessageAckPacket({
+                    roomId: item.roomId,
+                    targetId: item.targetId,
+                    messageId: item.messageId,
+                    epoch: item.epoch,
+                    sequence: item.sequence,
+                    senderIdentity: activeId,
+                  });
+                  void sendControlEverywhere(currentMesh, ack, [item.targetId]);
+                } catch {
+                  // Will be retried cleanly on subsequent sync if needed
+                }
+              }
+            }
           }
         })
         .catch((err) => {
@@ -2003,82 +2077,172 @@ export default function App() {
     }, 900);
   }, []);
 
-  // Real multi-tab LAN mesh over BroadcastChannel
+  // Keep Rust in-process IncomingVerifier synchronized with active room keys and verified member log state.
+  useEffect(() => {
+    if (!ready || !isTauriRuntime()) return;
+    const snapshots: VerifierRoomSnapshot[] = Object.values(rooms).map((r) => {
+      const keys: Record<number, string> = {};
+      for (const [epStr, rec] of Object.entries(r.keys)) {
+        keys[Number(epStr)] = rec.keyBase64;
+      }
+      const members: VerifierRoomSnapshot['members'] = {};
+      for (const [mId, m] of Object.entries(r.members)) {
+        const jwk = m.publicKeyJwk;
+        members[mId] = {
+          id: m.id,
+          displayName: m.displayName,
+          status: m.status,
+          joinedEpoch: m.joinedEpoch,
+          removedEpoch: m.removedEpoch ?? null,
+          publicKeyJwk:
+            jwk && jwk.kty === 'EC' && jwk.crv === 'P-256' && typeof jwk.x === 'string' && typeof jwk.y === 'string'
+              ? { kty: 'EC', crv: 'P-256', x: jwk.x, y: jwk.y }
+              : null,
+          highestSeq: r.logs[mId]?.highestContiguous ?? 0,
+        };
+      }
+      return {
+        roomId: r.roomId,
+        currentEpoch: r.currentEpoch,
+        keys,
+        members,
+      };
+    });
+    void syncNativeVerifierRooms(snapshots);
+  }, [ready, rooms]);
+
+  // Recover any Rust-verified messages spooled on disk before a previous crash/shutdown and flush ACKs after durable save.
+  useEffect(() => {
+    if (!ready || !identity || !isTauriRuntime() || spooledBootRecoveredRef.current) return;
+    spooledBootRecoveredRef.current = true;
+    void loadNativeSpooledMessages().then((spooled) => {
+      if (spooled.length === 0) return;
+      setRooms((prev) => {
+        let updated = prev;
+        for (const rec of spooled) {
+          const room = updated[rec.roomId];
+          if (!room) continue;
+          try {
+            const vm = JSON.parse(rec.verifiedJson) as VerifiedRustMessage;
+            const parsedKind = JSON.parse(vm.kindJson) as Message['kind'];
+            const msg: Message = {
+              id: vm.messageId,
+              roomId: vm.roomId,
+              epoch: vm.epoch,
+              authorId: vm.authorId,
+              authorName: vm.authorName,
+              sequence: vm.sequence,
+              hlc: vm.hlc,
+              kind: parsedKind,
+              body: vm.plaintextBody,
+              ciphertextHex: vm.ciphertextHex,
+              signatureHex: vm.signatureHex,
+              verified: true,
+              deliveredTo: 1,
+            };
+            const res = ingestMessage(room, stateRef.current.diagnostics, msg, true, false);
+            if (res.accepted) {
+              updated = { ...updated, [rec.roomId]: res.room };
+            }
+            pendingPersistAckRef.current.push({
+              spoolId: rec.spoolId,
+              roomId: vm.roomId,
+              targetId: vm.authorId,
+              messageId: vm.messageId,
+              epoch: vm.epoch,
+              sequence: vm.sequence,
+            });
+          } catch {
+            // Skip unreadable spool entry
+          }
+        }
+        return updated;
+      });
+    });
+  }, [ready, identity]);
+
+  // Real multi-tab LAN mesh over BroadcastChannel + Rust Verified Incoming Pipeline in Tauri
   useEffect(() => {
     if (!ready) return;
 
     const guard = new NetworkPacketGuard({ deferReplayCommit: true });
+    const notePeerActivity = (roomId: RoomId, peerId: AuthorId) => {
+      const me = stateRef.current.identity;
+      const currentRoom = stateRef.current.rooms[roomId];
+      const currentMesh = meshRef.current;
+      if (!me || !currentRoom) return;
+      const now = Date.now();
+      const res = syncCoordinatorRef.current.recordPeerActivity(currentRoom, peerId, now);
+      if (res.room !== currentRoom || res.reconnected) {
+        setRooms((prev) => {
+          const latest = prev[roomId];
+          if (!latest) return prev;
+          const latestRes = syncCoordinatorRef.current.recordPeerActivity(latest, peerId, now);
+          const updatedRoom = res.reconnected
+            ? requeueUnackedMessagesOnReconnect(latestRes.room, me.authorId, now).room
+            : latestRes.room;
+          return updatedRoom === latest ? prev : { ...prev, [roomId]: updatedRoom };
+        });
+      }
+      if (
+        res.reconnected &&
+        currentMesh &&
+        !stateRef.current.allPeersOffline &&
+        syncCoordinatorRef.current.shouldSendSync(`recon:${roomId}:${peerId}`, now)
+      ) {
+        if (isTauriRuntime()) {
+          void markNativeVerifierSyncActive(roomId);
+        }
+        void sendControlEverywhere(
+          currentMesh,
+          {
+            type: 'have',
+            senderId: me.authorId,
+            summary: buildHaveSummary(res.room),
+          },
+          [peerId],
+        );
+        void sendControlEverywhere(
+          currentMesh,
+          createSyncRequest({
+            senderId: me.authorId,
+            targetId: peerId,
+            roomId,
+            currentEpoch: res.room.currentEpoch,
+            memberLogVersion: res.room.memberLog?.length ?? 0,
+          }),
+          [peerId],
+        );
+        for (const unacked of Object.values(res.room.messages)
+          .filter(
+            (m) =>
+              m.authorId === me.authorId &&
+              m.epoch === res.room.currentEpoch &&
+              (m.deliveryStatus === 'pending' ||
+                m.deliveryStatus === 'failed' ||
+                (m.deliveryStatus === 'sent' && !(m.ackedBy ?? []).includes(peerId))),
+          )
+          .sort((a, b) => a.sequence - b.sequence)
+          .slice(0, 16)) {
+          const prep = prepareDataPacketForSend(me.authorId, roomId, unacked);
+          if (prep.ok) {
+            void sendControlEverywhere(currentMesh, prep.packet, [peerId]);
+          }
+        }
+        for (const fileId of fileTransferManagerRef.current.listInboundResumableForSender(
+          roomId,
+          peerId,
+        )) {
+          void requestMissingFileChunks(roomId, peerId, fileId);
+        }
+        pulseSync(roomId);
+      }
+    };
     const mesh = new BrowserLanMesh((pkt: LanWirePacket, meta?: IncomingPacketMeta) => {
       const { identity: me, rooms: currentRooms, activeRoomId: currentActive, screen: currentScreen } =
         stateRef.current;
       if (!me) return;
       if ('senderId' in pkt && pkt.senderId === me.authorId) return;
-
-      const notePeerActivity = (roomId: RoomId, peerId: AuthorId) => {
-        const currentRoom = stateRef.current.rooms[roomId];
-        if (!currentRoom) return;
-        const now = Date.now();
-        const res = syncCoordinatorRef.current.recordPeerActivity(currentRoom, peerId, now);
-        if (res.room !== currentRoom || res.reconnected) {
-          setRooms((prev) => {
-            const latest = prev[roomId];
-            if (!latest) return prev;
-            const latestRes = syncCoordinatorRef.current.recordPeerActivity(latest, peerId, now);
-            const updatedRoom = res.reconnected
-              ? requeueUnackedMessagesOnReconnect(latestRes.room, me.authorId, now).room
-              : latestRes.room;
-            return updatedRoom === latest ? prev : { ...prev, [roomId]: updatedRoom };
-          });
-        }
-        if (
-          res.reconnected &&
-          !stateRef.current.allPeersOffline &&
-          syncCoordinatorRef.current.shouldSendSync(`recon:${roomId}:${peerId}`, now)
-        ) {
-          void sendControlEverywhere(
-            mesh,
-            {
-              type: 'have',
-              senderId: me.authorId,
-              summary: buildHaveSummary(res.room),
-            },
-            [peerId],
-          );
-          void sendControlEverywhere(
-            mesh,
-            createSyncRequest({
-              senderId: me.authorId,
-              targetId: peerId,
-              roomId,
-              currentEpoch: res.room.currentEpoch,
-            }),
-            [peerId],
-          );
-          for (const unacked of Object.values(res.room.messages)
-            .filter(
-              (m) =>
-                m.authorId === me.authorId &&
-                m.epoch === res.room.currentEpoch &&
-                (m.deliveryStatus === 'pending' ||
-                  m.deliveryStatus === 'failed' ||
-                  (m.deliveryStatus === 'sent' && !(m.ackedBy ?? []).includes(peerId))),
-            )
-            .sort((a, b) => a.sequence - b.sequence)
-            .slice(0, 16)) {
-            const prep = prepareDataPacketForSend(me.authorId, roomId, unacked);
-            if (prep.ok) {
-              void sendControlEverywhere(mesh, prep.packet, [peerId]);
-            }
-          }
-          for (const fileId of fileTransferManagerRef.current.listInboundResumableForSender(
-            roomId,
-            peerId,
-          )) {
-            void requestMissingFileChunks(roomId, peerId, fileId);
-          }
-          pulseSync(roomId);
-        }
-      };
 
       if (pkt.type === 'hello') {
         void (async () => {
@@ -2570,6 +2734,9 @@ export default function App() {
           (wants.length > 0 || collabWants.length > 0) &&
           syncCoordinatorRef.current.shouldSendSync(`want:${room.roomId}:${pkt.senderId}`, now)
         ) {
+          if (isTauriRuntime()) {
+            void markNativeVerifierSyncActive(room.roomId);
+          }
           void sendControlEverywhere(
             mesh,
             {
@@ -2692,6 +2859,9 @@ export default function App() {
                     ? { directAddrs: upserted.directAddrs }
                     : {}),
                 };
+              }
+              if (isTauriRuntime() && upserted && upserted.directAddrs.length > 0) {
+                void punchNativeP2pPeer(upserted.directAddrs);
               }
             }
             for (const room of verdict.rooms) {
@@ -3029,6 +3199,10 @@ export default function App() {
             return;
           }
           guard.commitReplay(pkt);
+          markPendingJoinOutcome(me.authorId, pkt.requestId, 'rejected', {
+            error: pkt.reason || 'Join request declined.',
+            nowMs: Date.now(),
+          });
           const resolver = pendingJoinResolversRef.current.get(pkt.requestId);
           if (!resolver) return;
           pending.cancelTimeout?.();
@@ -3068,7 +3242,7 @@ export default function App() {
               if (target.members[member.id]) return prev;
               return {
                 ...prev,
-                [pkt.roomId]: {
+                [pkt.roomId]: normalizeRoomMemberSlots({
                   ...target,
                   members: {
                     ...target.members,
@@ -3082,7 +3256,7 @@ export default function App() {
                     ...(target.memberAnnouncements ?? {}),
                     [member.id]: pkt,
                   },
-                },
+                }),
               };
             });
             const srTargets = Array.from(new Set([pkt.senderId, room.ownerId])).filter(
@@ -3220,8 +3394,28 @@ export default function App() {
         const sender = room.members[pkt.senderId];
         if (!sender || sender.status !== 'active') return;
         const requesterEpoch = pkt.currentEpoch ?? room.currentEpoch;
-        for (const catchUp of getCatchUpPacketsForPeer(room, pkt.senderId, requesterEpoch)) {
-          void sendControlEverywhere(mesh, catchUp, [pkt.senderId]);
+        if (requesterEpoch && requesterEpoch > 0) {
+          for (const catchUp of getCatchUpPacketsForPeer(room, pkt.senderId, requesterEpoch)) {
+            void sendControlEverywhere(mesh, catchUp, [pkt.senderId]);
+          }
+        }
+        const fromLogVer = Math.max(1, (pkt.memberLogVersion ?? 0) + 1);
+        const missingLogEntries = (room.memberLog ?? [])
+          .filter((entry) => entry.entryVersion >= fromLogVer)
+          .slice(0, MAX_MEMBER_LOG_SYNC_ENTRIES);
+        if (missingLogEntries.length > 0) {
+          void sendControlEverywhere(
+            mesh,
+            {
+              type: 'member_log_sync',
+              senderId: me.authorId,
+              targetId: pkt.senderId,
+              roomId: room.roomId,
+              fromVersion: fromLogVer,
+              entries: missingLogEntries,
+            },
+            [pkt.senderId],
+          );
         }
         void (async () => {
           try {
@@ -3369,10 +3563,28 @@ export default function App() {
             pulseSync(pkt.roomId);
           } else if (outcome.status === 'completed') {
             inFlightFileWindowsRef.current.delete(pkt.fileId);
+            if (isTauriRuntime()) {
+              try {
+                await quarantineVerifiedFileNative({
+                  fileId: pkt.fileId,
+                  sha256Hex: outcome.sha256Hex,
+                  sanitizedFileName: outcome.sanitizedName,
+                  bytes: outcome.bytes,
+                });
+              } catch (qErr) {
+                fileTransferManagerRef.current.cancelTransfer(pkt.fileId);
+                syncTransferView(pkt.fileId, true);
+                updateFileOfferMessageState(pkt.roomId, pkt.fileId, 'offered');
+                setComposerNotice(
+                  qErr instanceof Error ? qErr.message : 'File blocked by quarantine policy.',
+                );
+                return;
+              }
+            }
             syncTransferView(pkt.fileId, true);
             updateFileOfferMessageState(pkt.roomId, pkt.fileId, 'stored');
             setComposerNotice(
-              `File "${outcome.sanitizedName}" verified (SHA-256 matched). Click Save file… to choose its destination.`,
+              `File "${outcome.sanitizedName}" verified (SHA-256 matched) & quarantined. Click Save… to export.`,
             );
             pulseSync(pkt.roomId);
           } else if (outcome.status === 'failed') {
@@ -3559,6 +3771,10 @@ export default function App() {
             const delegation = await verifyAdminDelegationPacket({ room, packet: pkt });
             guard.commitReplay(pkt);
             const isRevoke = delegation.status === 'revoked' || delegation.permissions.length === 0;
+            const unwrappedAdminSecret =
+              !isRevoke && pkt.adminId === me.authorId
+                ? await unwrapDelegatedAdminSecret({ identity: me, packet: pkt }).catch(() => null)
+                : null;
             setRooms((prev) => {
               const target = prev[pkt.roomId];
               if (!target || target.currentEpoch !== pkt.epoch) return prev;
@@ -3569,10 +3785,15 @@ export default function App() {
               } else {
                 nextDelegations[pkt.adminId] = delegation;
               }
+              const nextSecret =
+                isRevoke && pkt.adminId === me.authorId
+                  ? undefined
+                  : unwrappedAdminSecret ?? target.adminSecretBase64;
               return {
                 ...prev,
                 [pkt.roomId]: {
                   ...target,
+                  adminSecretBase64: nextSecret,
                   adminDelegations: nextDelegations,
                   revokedDelegationVersions: {
                     ...(target.revokedDelegationVersions ?? {}),
@@ -3815,6 +4036,91 @@ export default function App() {
         return;
       }
 
+      if (pkt.type === 'member_log_sync') {
+        const room = currentRooms[pkt.roomId];
+        if (!room) return;
+        const sender = room.members[pkt.senderId];
+        if (!sender || sender.status !== 'active') {
+          setDiagnostics((d) => recordDrop(d, 'unknown_author'));
+          return;
+        }
+        void (async () => {
+          const merged = await mergeAndApplyMemberLog({
+            room,
+            incomingEntries: pkt.entries,
+          });
+          if (merged.rejectedCount > 0 && merged.appliedCount === 0) {
+            setDiagnostics((d) => recordDrop(d, 'invalid_signature'));
+            return;
+          }
+          if (merged.appliedCount > 0) {
+            guard.commitReplay(pkt);
+            setRooms((prev) => {
+              const target = prev[pkt.roomId];
+              if (!target) return prev;
+              return { ...prev, [pkt.roomId]: merged.room };
+            });
+            pulseSync(pkt.roomId);
+          }
+        })();
+        return;
+      }
+
+      if (pkt.type === 'history_share' && pkt.targetId === me.authorId) {
+        const room = currentRooms[pkt.roomId];
+        if (!room) return;
+        void (async () => {
+          try {
+            const { verifiedMessages, rejectedCount } = await verifyAndDecryptHistorySharePacket({
+              room,
+              packet: pkt,
+              recipientIdentity: me,
+            });
+            guard.commitReplay(pkt);
+            if (verifiedMessages.length > 0) {
+              setRooms((prev) => {
+                const target = prev[pkt.roomId];
+                if (!target) return prev;
+                let updated = target;
+                for (const m of verifiedMessages) {
+                  if (updated.messages[m.id]) continue;
+                  const nextLogs = { ...updated.logs };
+                  const authLog = nextLogs[m.authorId] ?? createEmptyLogState();
+                  const rec = recordSequence(authLog, m.sequence);
+                  nextLogs[m.authorId] = rec.next;
+                  updated = {
+                    ...updated,
+                    logs: nextLogs,
+                    messages: {
+                      ...updated.messages,
+                      [m.id]: m,
+                    },
+                  };
+                  if (isTauriRuntime()) {
+                    void indexNativeMessageFts(m.id, m.roomId, m.authorName, m.body);
+                    void recordNativeVerifierSeenMessage(m.roomId, m.authorId, m.id);
+                  }
+                }
+                if (rejectedCount > 0) {
+                  setDiagnostics((d) => ({
+                    ...d,
+                    droppedInvalidSignature: d.droppedInvalidSignature + rejectedCount,
+                  }));
+                }
+                return { ...prev, [pkt.roomId]: updated };
+              });
+              setComposerNotice(
+                `Received ${verifiedMessages.length} signed historical message(s) in ${room.name}.`,
+              );
+              pulseSync(pkt.roomId);
+            }
+          } catch {
+            setDiagnostics((d) => recordDrop(d, 'invalid_signature'));
+          }
+        })();
+        return;
+      }
+
       if (pkt.type === 'roster_sync') {
         const room = currentRooms[pkt.roomId];
         if (!room) return;
@@ -3853,6 +4159,156 @@ export default function App() {
         return;
       }
     }, {
+      onVerifiedMessage: (vm) => {
+        const { identity: me, rooms: currentRooms, activeRoomId: currentActive, screen: currentScreen } =
+          stateRef.current;
+        if (!me) return;
+        const room = currentRooms[vm.roomId];
+        if (!room) return;
+        let parsedKind: Message['kind'];
+        try {
+          parsedKind = JSON.parse(vm.kindJson) as Message['kind'];
+        } catch {
+          setDiagnostics((d) => recordDrop(d, 'invalid_sequence'));
+          return;
+        }
+        if (vm.senderEndpointId && vm.authorId !== me.authorId) {
+          const upserted = peerEndpointDirectoryRef.current.upsertDirectPeer({
+            authorId: vm.authorId,
+            endpointId: vm.senderEndpointId,
+            roomIds: [vm.roomId],
+            source: 'hello',
+            nowMs: Date.now(),
+          });
+          if (upserted) {
+            peerP2pEndpointsRef.current[vm.authorId] = {
+              endpointId: upserted.endpointId,
+              ...(upserted.relayUrl ? { relayUrl: upserted.relayUrl } : {}),
+              ...(upserted.directAddrs.length > 0 ? { directAddrs: upserted.directAddrs } : {}),
+            };
+          }
+        }
+        notePeerActivity(vm.roomId, vm.authorId);
+        const isViewing =
+          (currentScreen === 'room' || currentScreen === 'lab') && currentActive === vm.roomId;
+        let parsedReplyTo: ReplyReference | undefined;
+        if (vm.replyToJson) {
+          try {
+            const candidate = JSON.parse(vm.replyToJson) as ReplyReference;
+            if (
+              candidate &&
+              typeof candidate.messageId === 'string' &&
+              typeof candidate.preview === 'string'
+            ) {
+              parsedReplyTo = candidate;
+            }
+          } catch {
+            // ignore malformed reply hint
+          }
+        }
+        const messageForIngest: Message = {
+          id: vm.messageId,
+          roomId: vm.roomId,
+          epoch: vm.epoch,
+          authorId: vm.authorId,
+          authorName: vm.authorName,
+          sequence: vm.sequence,
+          hlc: vm.hlc,
+          kind: parsedKind,
+          body: vm.plaintextBody,
+          ...(parsedReplyTo ? { replyTo: parsedReplyTo } : {}),
+          ciphertextHex: vm.ciphertextHex,
+          signatureHex: vm.signatureHex,
+          verified: true,
+          deliveredTo: 1,
+        };
+        if (vm.authorId !== me.authorId) {
+          pendingPersistAckRef.current.push({
+            spoolId: vm.spoolId,
+            roomId: vm.roomId,
+            targetId: vm.authorId,
+            messageId: vm.messageId,
+            epoch: vm.epoch,
+            sequence: vm.sequence,
+          });
+        }
+        setRooms((prev) => {
+          const target = prev[vm.roomId];
+          if (!target) return prev;
+          const res = ingestMessage(
+            target,
+            stateRef.current.diagnostics,
+            messageForIngest,
+            true,
+            isViewing,
+          );
+          if (!res.accepted) {
+            if (res.dropReason) {
+              const reason = res.dropReason;
+              queueMicrotask(() => setDiagnostics((d) => recordDrop(d, reason)));
+            }
+            return prev;
+          }
+          if (isTauriRuntime()) {
+            const indexBody =
+              messageForIngest.kind.type === 'file_offer'
+                ? `${messageForIngest.body} ${messageForIngest.kind.name} ${messageForIngest.kind.rawName} ${messageForIngest.kind.mimeType ?? ''}`.trim()
+                : messageForIngest.body;
+            void indexNativeMessageFts(
+              messageForIngest.id,
+              messageForIngest.roomId,
+              messageForIngest.authorName,
+              indexBody,
+            );
+          }
+          return { ...prev, [vm.roomId]: res.room };
+        });
+        pulseSync(vm.roomId);
+      },
+      onUnknownSenderNeedsLogSync: (roomId, _senderId) => {
+        setDiagnostics((d) => recordDrop(d, 'unknown_author'));
+        const me = stateRef.current.identity;
+        const room = stateRef.current.rooms[roomId];
+        const currentMesh = meshRef.current;
+        if (!me || !room || !currentMesh) return;
+        const now = Date.now();
+        if (syncCoordinatorRef.current.shouldSendSync(`unklog:${roomId}`, now, 2500)) {
+          const targets = Object.values(room.members)
+            .filter((m) => m.id !== me.authorId && m.status === 'active')
+            .map((m) => m.id);
+          if (targets.length > 0) {
+            if (isTauriRuntime()) {
+              void markNativeVerifierSyncActive(roomId);
+            }
+            void sendControlEverywhere(
+              currentMesh,
+              createSyncRequest({
+                senderId: me.authorId,
+                targetId: room.ownerId !== me.authorId ? room.ownerId : targets[0],
+                roomId,
+                currentEpoch: room.currentEpoch,
+                memberLogVersion: room.memberLog?.length ?? 0,
+              }),
+              targets,
+            );
+          }
+        }
+      },
+      onRustRejected: (reason) => {
+        if (reason === 'oversized_packet' || reason === 'invalid_payload_schema') {
+          setDiagnostics((d) => recordDrop(d, 'oversized_body'));
+        } else if (reason === 'duplicate_message') {
+          setDiagnostics((d) => recordDrop(d, 'duplicate'));
+        } else if (reason === 'removed_author' || reason === 'missing_room_key') {
+          setDiagnostics((d) => recordDrop(d, 'removed_author'));
+        } else if (reason === 'unknown_author') {
+          setDiagnostics((d) => recordDrop(d, 'unknown_author'));
+        } else if (reason === 'invalid_signature' || reason === 'decryption_failed') {
+          setDiagnostics((d) => recordDrop(d, 'invalid_signature'));
+        } else {
+          setDiagnostics((d) => recordDrop(d, 'invalid_sequence'));
+        }
+      },
       guard,
       onRejected: (reason) => {
         if (reason === 'oversized') {
@@ -3942,6 +4398,7 @@ export default function App() {
               targetId: primaryTarget,
               roomId: room.roomId,
               currentEpoch: room.currentEpoch,
+              memberLogVersion: room.memberLog?.length ?? 0,
             }),
             room.ownerId !== me.authorId ? [room.ownerId, ...roomTargets] : roomTargets,
           );
@@ -4107,6 +4564,48 @@ export default function App() {
             }
           })();
         }
+      }
+
+      const dueJoins = getDuePendingJoins({
+        authorId: me.authorId,
+        joinedRoomIds: new Set(Object.keys(stateRef.current.rooms)),
+        nowMs: now,
+      });
+      for (const pendingEntry of dueJoins.slice(0, 2)) {
+        recordPendingJoinRetryAttempt(me.authorId, pendingEntry.requestId, now);
+        void (async () => {
+          try {
+            const req = await createJoinRequest({
+              identity: me,
+              canonicalCode: pendingEntry.canonicalCode,
+              requestId: pendingEntry.requestId,
+              timestampMs: now,
+              endpointId: nativeEndpointIdRef.current,
+              relayUrl: nativeRelayUrlRef.current,
+              directAddrs: sanitizeDirectSocketAddrs(nativeDirectAddrsRef.current),
+            });
+            pendingJoinMetaRef.current.set(pendingEntry.requestId, {
+              canonicalCode: pendingEntry.canonicalCode,
+              expectedHostFingerprint: pendingEntry.expectedHostFingerprint,
+            });
+            if (pendingEntry.manualAddr && isTauriRuntime()) {
+              void currentMesh.sendUnicast(pendingEntry.manualAddr, req);
+            }
+            if (pendingEntry.p2pHint?.endpointId && isTauriRuntime()) {
+              void currentMesh.sendP2p({
+                authorId: 'join-host',
+                endpointId: pendingEntry.p2pHint.endpointId,
+                relayUrl: pendingEntry.p2pHint.relayUrl ?? null,
+                directAddrs: [],
+                lane: 'control',
+                packet: req,
+              });
+            }
+            currentMesh.send(req);
+          } catch {
+            // Bounded retry caps expired attempts cleanly.
+          }
+        })();
       }
 
       const budget = budgetForResourceProfile(stateRef.current.resourceProfile);
@@ -4549,6 +5048,7 @@ export default function App() {
       id: identity.authorId,
       displayName: identity.displayName,
       role: 'owner',
+      slot: 'host',
       status: 'active',
       joinedEpoch: 1,
       presence: 'connected',
@@ -4562,7 +5062,10 @@ export default function App() {
       ...(githubRepoUrl ? { githubRepoUrl } : {}),
       ownerId: identity.authorId,
       currentEpoch: 1,
+      nextMemberSlot: 1,
       joinCode,
+      adminSecretBase64: generateRoomKeyBase64(),
+      allowHistoryOnJoin: false,
       inviteActive: true,
       inviteExpiresAtMs: now + 5 * 60_000,
       muted: false,
@@ -4574,6 +5077,8 @@ export default function App() {
         1: { epoch: 1, keyBase64: roomKey, createdAtMs: now },
       },
       members: { [ownerMember.id]: ownerMember },
+      memberLog: [],
+      memberLogHeadHash: GENESIS_MEMBER_LOG_HASH,
       logs: {},
       messages: {},
       clock: createClock(now),
@@ -4599,6 +5104,9 @@ export default function App() {
       expectedRequestId: packet.requestId,
     });
     pendingJoinMetaRef.current.delete(packet.requestId);
+    markPendingJoinOutcome(me.authorId, packet.requestId, 'accepted', {
+      roomId: joinedRoom.roomId,
+    });
     setPendingHostVerification(null);
     setRooms((prev) => {
       const existing = prev[joinedRoom.roomId];
@@ -4607,11 +5115,12 @@ export default function App() {
       if (joinedRoom.currentEpoch < existing.currentEpoch) return prev;
       return {
         ...prev,
-        [joinedRoom.roomId]: {
+        [joinedRoom.roomId]: normalizeRoomMemberSlots({
           ...existing,
           name: joinedRoom.name,
           ownerId: joinedRoom.ownerId,
           currentEpoch: joinedRoom.currentEpoch,
+          ...(joinedRoom.nextMemberSlot ? { nextMemberSlot: joinedRoom.nextMemberSlot } : {}),
           joinCode: joinedRoom.joinCode,
           keys: { ...existing.keys, ...joinedRoom.keys },
           members: { ...existing.members, ...joinedRoom.members },
@@ -4623,7 +5132,7 @@ export default function App() {
             ...(existing.revokedDelegationVersions ?? {}),
             ...(joinedRoom.revokedDelegationVersions ?? {}),
           },
-        },
+        }),
       };
     });
     setActiveRoomId(joinedRoom.roomId);
@@ -4664,6 +5173,7 @@ export default function App() {
           targetId: packet.senderId,
           roomId: joinedRoom.roomId,
           currentEpoch: joinedRoom.currentEpoch,
+          memberLogVersion: joinedRoom.memberLog?.length ?? 0,
         }),
         [packet.senderId],
       );
@@ -4820,16 +5330,31 @@ export default function App() {
         senderIdentity: host,
         member: joiner,
       });
+      const addLogEntry = await createSignedMemberLogEntry({
+        room,
+        actorIdentity: host,
+        operation: 'add_member',
+        targetMemberId: joiner.id,
+        targetDisplayName: joiner.displayName,
+        targetSlot: joiner.slot,
+        targetPublicKeyJwk: joiner.publicKeyJwk,
+      });
       setRooms((prev) => {
         const target = prev[item.roomId];
         if (!target) return prev;
         if (target.members[item.request.senderId]?.status === 'active') return prev;
         if (target.members[item.request.senderId]?.status === 'removed') return prev;
+        const nextLogChain = [...(target.memberLog ?? []), addLogEntry];
         return {
           ...prev,
-          [item.roomId]: {
+          [item.roomId]: normalizeRoomMemberSlots({
             ...target,
+            ...(accept.roomMeta.nextMemberSlot
+              ? { nextMemberSlot: accept.roomMeta.nextMemberSlot }
+              : {}),
             members: { ...target.members, [joiner.id]: joiner },
+            memberLog: nextLogChain,
+            memberLogHeadHash: computeMemberLogEntryHash(addLogEntry),
             logs: {
               ...target.logs,
               [joiner.id]: target.logs[joiner.id] ?? createEmptyLogState(),
@@ -4838,7 +5363,7 @@ export default function App() {
               ...(target.memberAnnouncements ?? {}),
               [joiner.id]: announcement,
             },
-          },
+          }),
         };
       });
 
@@ -4849,12 +5374,38 @@ export default function App() {
       void sendControlEverywhere(
         meshRef.current,
         {
+          type: 'member_log_sync',
+          senderId: host.authorId,
+          roomId: room.roomId,
+          fromVersion: addLogEntry.entryVersion,
+          entries: [addLogEntry],
+        },
+        allRoomTargets.filter((id) => id !== host.authorId),
+      );
+      void sendControlEverywhere(
+        meshRef.current,
+        {
           type: 'have',
           senderId: host.authorId,
           summary: buildHaveSummary(room),
         },
         [joiner.id],
       );
+      if (room.allowHistoryOnJoin && meshRef.current) {
+        const roomWithJoiner: RoomData = {
+          ...room,
+          members: { ...room.members, [joiner.id]: joiner },
+        };
+        void createHistorySharePacket({
+          room: roomWithJoiner,
+          senderIdentity: host,
+          targetId: joiner.id,
+        }).then((histPkt) => {
+          if (histPkt && meshRef.current) {
+            void sendControlEverywhere(meshRef.current, histPkt, [joiner.id]);
+          }
+        });
+      }
       if (acceptDelivered) {
         setComposerNotice(
           `Approved ${item.request.displayName} (${formatPublicKeyFingerprint(item.joinerFingerprint).slice(0, 23)}…) to join ${room.name}.`,
@@ -4951,6 +5502,16 @@ export default function App() {
             permissions,
           });
       const verified = await verifyAdminDelegationPacket({ room, packet: pkt });
+      const adminLogEntry = await createSignedMemberLogEntry({
+        room,
+        actorIdentity: owner,
+        operation: revoke || verified.status === 'revoked' ? 'remove_admin' : 'add_admin',
+        targetMemberId: adminId,
+        permissions: verified.permissions,
+        delegationVersion: verified.version ?? pkt.version ?? 1,
+        delegationExpiresAtMs: verified.expiresAtMs,
+        timestampMs: verified.issuedAtMs,
+      });
       setRooms((prev) => {
         const target = prev[roomId];
         if (!target || target.currentEpoch !== pkt.epoch) return prev;
@@ -4971,6 +5532,8 @@ export default function App() {
                 ? { [adminId]: verified.version ?? pkt.version ?? 1 }
                 : {}),
             },
+            memberLog: [...(target.memberLog ?? []), adminLogEntry],
+            memberLogHeadHash: computeMemberLogEntryHash(adminLogEntry),
             members: {
               ...target.members,
               [adminId]: {
@@ -4986,6 +5549,17 @@ export default function App() {
         .map((m) => m.id);
       if (meshRef.current && activeTargets.length > 0) {
         void sendControlEverywhere(meshRef.current, pkt, activeTargets);
+        void sendControlEverywhere(
+          meshRef.current,
+          {
+            type: 'member_log_sync',
+            senderId: owner.authorId,
+            roomId,
+            fromVersion: adminLogEntry.entryVersion,
+            entries: [adminLogEntry],
+          },
+          activeTargets,
+        );
       }
       setComposerNotice(
         revoke
@@ -5100,13 +5674,14 @@ export default function App() {
     // 1. Check live multi-tab / LAN peers first
     if (meshRef.current) {
       const requestId = randomRoomId();
+      const reqStartMs = Date.now();
       let request: JoinRequestPacket;
       try {
         request = await createJoinRequest({
           identity,
           canonicalCode,
           requestId,
-          timestampMs: Date.now(),
+          timestampMs: reqStartMs,
           endpointId: nativeEndpointIdRef.current,
           relayUrl: nativeRelayUrlRef.current,
           directAddrs: sanitizeDirectSocketAddrs(nativeDirectAddrsRef.current),
@@ -5118,6 +5693,23 @@ export default function App() {
           message: err instanceof Error ? err.message : 'Invalid join code.',
         };
       }
+      upsertPendingJoin(
+        identity.authorId,
+        {
+          requestId,
+          ...(p2pHint?.roomId ? { roomIdHint: p2pHint.roomId } : {}),
+          canonicalCode,
+          expectedHostFingerprint: normalizedExpectedFp,
+          manualAddr,
+          p2pHint,
+          createdAtMs: reqStartMs,
+          expiresAtMs: reqStartMs + PENDING_JOIN_TTL_MS,
+          attemptCount: 0,
+          nextRetryAtMs: reqStartMs + 3_000,
+          status: 'pending',
+        },
+        reqStartMs,
+      );
 
       const waitMs = demoMatch ? 1500 : HOST_APPROVAL_TTL_MS;
       const tabResult = await new Promise<
@@ -5418,6 +6010,7 @@ export default function App() {
     roomId: RoomId,
     kind: MessageKind,
     body: string,
+    replyTo?: ReplyReference | null,
   ): Promise<{ acceptedLocal: boolean; transmitted: boolean }> {
     if (!identity) return { acceptedLocal: false, transmitted: false };
     if (removingRoomsRef.current.has(roomId)) {
@@ -5462,6 +6055,7 @@ export default function App() {
       hlc,
       kind,
       body,
+      ...(replyTo ? { replyTo } : {}),
       ciphertextHex,
       signatureHex: '',
       verified: true,
@@ -5748,13 +6342,53 @@ export default function App() {
     pulseSync(roomId);
   }
 
+  function handleStartReply(msg: Message) {
+    const rawPreview =
+      msg.kind.type === 'file_offer'
+        ? `[File: ${msg.kind.name}]`
+        : msg.body.replace(/\s+/g, ' ').trim();
+    const preview = rawPreview.length > 140 ? `${rawPreview.slice(0, 140)}…` : rawPreview;
+    setReplyTargetByRoom((prev) => ({
+      ...prev,
+      [msg.roomId]: {
+        messageId: msg.id,
+        preview: preview || '(message)',
+        authorName: msg.authorName,
+        timestampMs: msg.hlc.physicalMs,
+      },
+    }));
+  }
+
+  function handleJumpToReply(replyTo: ReplyReference) {
+    const room = activeRoom;
+    if (!room) return;
+    const existsInRoom = Boolean(room.messages[replyTo.messageId]);
+    const el =
+      typeof document !== 'undefined' ? document.getElementById(`message-${replyTo.messageId}`) : null;
+    if (existsInRoom && el) {
+      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      setHighlightedMessageId(replyTo.messageId);
+      window.setTimeout(() => {
+        setHighlightedMessageId((cur) => (cur === replyTo.messageId ? null : cur));
+      }, 1800);
+      return;
+    }
+    setComposerNotice(
+      `Referenced message (${replyTo.authorName ? `${replyTo.authorName}: ` : ''}"${replyTo.preview.slice(0, 48)}") is unavailable on this device.`,
+    );
+  }
+
   async function finalizeSendComposerMessage(roomId: RoomId, kind: MessageKind, body: string) {
-    const result = await appendLocalMessage(roomId, kind, body);
+    const replyTo = replyTargetByRoom[roomId] ?? null;
+    const result = await appendLocalMessage(roomId, kind, body, replyTo);
     if (result.acceptedLocal) {
       setDraft('');
       setCodeMode(false);
       setComposerLabKind('normal');
       setLabAnnouncementTitle('');
+      if (replyTo) {
+        setReplyTargetByRoom((prev) => ({ ...prev, [roomId]: null }));
+      }
     }
   }
 
@@ -6260,6 +6894,7 @@ export default function App() {
     if (msg.kind.state === 'stored' && verified) {
       try {
         const res = await saveVerifiedFileWithPicker({
+          fileId: offerMeta.fileId,
           bytes: verified.bytes,
           sanitizedFileName: verified.sanitizedName,
           mimeType: verified.mimeType,
@@ -6476,6 +7111,19 @@ export default function App() {
       ? Object.keys(latestRoom.members)
       : [];
     void sendControlEverywhere(meshRef.current, result.rotationPacket, targetIds);
+    if (result.memberLogEntry) {
+      void sendControlEverywhere(
+        meshRef.current,
+        {
+          type: 'member_log_sync',
+          senderId: activeIdentity.authorId,
+          roomId,
+          fromVersion: result.memberLogEntry.entryVersion,
+          entries: [result.memberLogEntry],
+        },
+        targetIds.filter((id) => id !== activeIdentity.authorId),
+      );
+    }
     void sendControlEverywhere(
       meshRef.current,
       buildDataPacket(activeIdentity.authorId, roomId, result.systemMessage),
@@ -6571,6 +7219,15 @@ export default function App() {
       const r = prev[roomId];
       if (!r) return prev;
       return { ...prev, [roomId]: { ...r, muted: !r.muted } };
+    });
+  }
+
+  function handleToggleAllowHistoryOnJoin(roomId: RoomId, enabled: boolean) {
+    const me = stateRef.current.identity;
+    if (!me) return;
+    commitRoomMutation(roomId, (r) => {
+      if (r.ownerId !== me.authorId) return null;
+      return { ...r, allowHistoryOnJoin: enabled };
     });
   }
 
@@ -7130,7 +7787,7 @@ export default function App() {
    * layout with a bottom navigation bar. At >= 768px the desktop layout is
    * rendered exactly as before.
    */
-  const isMobile = windowWidth < 768;
+  const isMobile = windowWidth < 768 || (isAndroidTauriRuntime() && windowWidth < 960);
   const showRoomsSidebar =
     screen === 'room' ||
     screen === 'create' ||
@@ -7547,6 +8204,9 @@ export default function App() {
                 void handleSetAdminDelegation(activeRoom.roomId, adminId, permissions, revoke)
               }
               onToggleMute={() => handleToggleMute(activeRoom.roomId)}
+              onToggleAllowHistoryOnJoin={(enabled) =>
+                handleToggleAllowHistoryOnJoin(activeRoom.roomId, enabled)
+              }
               onLeaveRoom={(erase) => handleLeaveRoom(activeRoom.roomId, erase)}
               onToggleLabMode={(enabled) => void handleToggleLabMode(activeRoom.roomId, enabled)}
               onSetMemberRole={(memberId, role) =>
@@ -8217,6 +8877,8 @@ export default function App() {
                       hasGapBefore={hasGapBefore}
                       highlightQuery={searchOpen ? searchQuery : undefined}
                       authorRole={activeRoom.members[msg.authorId]?.role}
+                      authorSlot={activeRoom.members[msg.authorId]?.slot}
+                      authorPublicKeyJwk={activeRoom.members[msg.authorId]?.publicKeyJwk}
                       selectedFileId={selectedFileId}
                       onSelectFile={(m) => {
                         if (m.kind.type === 'file_offer') {
@@ -8234,6 +8896,9 @@ export default function App() {
                       onCancelFile={(m) => void handleCancelFileTransfer(m)}
                       onResumeFile={(m) => void handleResumeFileTransfer(m)}
                       onRetryMessage={(m) => void handleRetryMessage(activeRoom.roomId, m.id)}
+                      onReplyMessage={(m) => handleStartReply(m)}
+                      onJumpToReply={(ref) => handleJumpToReply(ref)}
+                      isReplyTargetHighlighted={highlightedMessageId === msg.id}
                       canReviewLab={canManageLabAnnouncements(activeRoom, identity.authorId)}
                       labSubmissionStatus={activeRoom.labSubmissions?.[msg.id]?.status}
                       onReviewLabSubmission={(m) => void handleReviewLabSubmission(m)}
@@ -8433,6 +9098,42 @@ export default function App() {
                       </div>
                     </div>
                   )}
+                </div>
+              )}
+
+              {replyTargetByRoom[activeRoom.roomId] && (
+                <div
+                  role="region"
+                  aria-label="Replying to message"
+                  className="px-3 py-1.5 rounded-[8px] border-l-2 border flex items-center justify-between gap-2 text-xs"
+                  style={{
+                    backgroundColor: 'var(--bg)',
+                    borderColor: 'var(--border)',
+                    borderLeftColor: 'var(--accent-fill)',
+                  }}
+                >
+                  <div className="min-w-0">
+                    <span className="font-semibold" style={{ color: 'var(--accent-text)' }}>
+                      Replying to {replyTargetByRoom[activeRoom.roomId]?.authorName ?? 'message'}
+                    </span>
+                    <div className="truncate text-[11px]" style={{ color: 'var(--muted)' }}>
+                      {replyTargetByRoom[activeRoom.roomId]?.preview}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setReplyTargetByRoom((prev) => ({ ...prev, [activeRoom.roomId]: null }))
+                    }
+                    className="px-2 py-0.5 text-[11px] rounded border cursor-pointer shrink-0"
+                    style={{
+                      borderColor: 'var(--border)',
+                      color: 'var(--muted)',
+                      backgroundColor: 'var(--surface)',
+                    }}
+                  >
+                    Cancel
+                  </button>
                 </div>
               )}
 
@@ -8696,6 +9397,7 @@ export default function App() {
           selfRendezvousServer={rendezvousServer || null}
           hostFingerprint={activeRoomHostFingerprint}
           allPeersOffline={allPeersOffline}
+          peerSnapshots={peerTransportSnapshots}
           inviteSecondsRemaining={inviteSecondsRemaining}
           copiedInvite={copiedInvite}
           orderedMessages={orderedMessages}

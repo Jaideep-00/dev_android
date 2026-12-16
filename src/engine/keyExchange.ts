@@ -205,7 +205,7 @@ async function deriveWrappingKey(
  * room, epoch, recipient, and sender.
  */
 export function keyExchangeContext(
-  purpose: 'join_accept' | 'key_rotate',
+  purpose: 'join_accept' | 'key_rotate' | 'admin_secret' | 'history_share',
   roomId: RoomId,
   epoch: Epoch,
   recipientId: AuthorId,

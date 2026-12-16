@@ -361,6 +361,8 @@ export class NetworkPacketGuard {
       case 'admin_delegation':
       case 'admin_action':
       case 'roster_sync':
+      case 'member_log_sync':
+      case 'history_share':
         return bumpWindow(
           state.control,
           nowMs,
@@ -533,6 +535,16 @@ export class NetworkPacketGuard {
         return {
           key: `rs:${pkt.roomId}:${pkt.senderId}:${pkt.epoch}:${pkt.signatureHex.slice(0, 16)}`,
           ttlMs: 2_000,
+        };
+      case 'member_log_sync':
+        return {
+          key: `mls:${pkt.roomId}:${pkt.senderId}:${pkt.fromVersion}:${pkt.entries.length}`,
+          ttlMs: 2_000,
+        };
+      case 'history_share':
+        return {
+          key: `hs:${pkt.roomId}:${pkt.senderId}:${pkt.targetId}:${pkt.signatureHex.slice(0, 16)}`,
+          ttlMs: 10_000,
         };
     }
   }

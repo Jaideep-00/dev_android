@@ -202,15 +202,20 @@ pub struct QuinnTransport {
     relay_config: RelayConfig,
     /// Relayed candidate (`ip:port`) advertised to peers when TURN is active.
     relayed_addr_str: Arc<std::sync::RwLock<Option<String>>>,
+    /// Cloned UDP sockets used strictly to transmit lightweight hole-punching
+    /// probes in parallel with QUIC dialing or host connect-back.
+    punch_socket: Arc<std::sync::RwLock<Option<UdpSocket>>>,
+    punch_socket_v6: Arc<std::sync::RwLock<Option<UdpSocket>>>,
 }
 
 fn bind_ipv6_endpoint(
     endpoint_config: &EndpointConfig,
     server_config: &ServerConfig,
-) -> Option<(u16, Endpoint)> {
+) -> Option<(u16, Option<UdpSocket>, Endpoint)> {
     let sock = UdpSocket::bind("[::]:0").ok()?;
     sock.set_nonblocking(true).ok()?;
     let port = sock.local_addr().ok()?.port();
+    let punch_clone = sock.try_clone().ok();
     let endpoint = Endpoint::new(
         endpoint_config.clone(),
         Some(server_config.clone()),
@@ -218,7 +223,7 @@ fn bind_ipv6_endpoint(
         Arc::new(quinn::TokioRuntime),
     )
     .ok()?;
-    Some((port, endpoint))
+    Some((port, punch_clone, endpoint))
 }
 
 fn spawn_accept_loop(
@@ -543,7 +548,7 @@ impl QuinnTransport {
             Arc::new(AsyncMutex::new(HashMap::new()));
 
         // Initialize TURN client and socket
-        let (turn_client, _std_socket, bound_port, reflexive_strings, endpoint) =
+        let (turn_client, std_socket, bound_port, reflexive_strings, endpoint) =
             init_turn_or_direct(
                 &relay_config,
                 &endpoint_config,
@@ -552,9 +557,13 @@ impl QuinnTransport {
             )
             .await?;
 
+        let punch_socket = Arc::new(std::sync::RwLock::new(std_socket.try_clone().ok()));
         let v6_setup = bind_ipv6_endpoint(&endpoint_config, &server_config);
-        let bound_v6_port = Arc::new(AtomicU16::new(v6_setup.as_ref().map(|(p, _)| *p).unwrap_or(0)));
-        let endpoint_v6 = v6_setup.map(|(_, ep)| ep);
+        let bound_v6_port = Arc::new(AtomicU16::new(v6_setup.as_ref().map(|(p, _, _)| *p).unwrap_or(0)));
+        let punch_socket_v6 = Arc::new(std::sync::RwLock::new(
+            v6_setup.as_ref().and_then(|(_, s, _)| s.as_ref().and_then(|u| u.try_clone().ok())),
+        ));
+        let endpoint_v6 = v6_setup.map(|(_, _, ep)| ep);
 
         let mut initial_addrs = collect_interface_addrs(
             bound_port.load(Ordering::Relaxed),
@@ -663,6 +672,8 @@ impl QuinnTransport {
             turn_client: turn_client_slot,
             relayed_addr_str,
             relay_config,
+            punch_socket,
+            punch_socket_v6,
         })
     }
 
@@ -761,6 +772,19 @@ impl QuinnTransport {
                 "no direct or relayed addresses provided".into(),
             ));
         }
+
+        // Report Connecting truthfully and emit coordinated UDP hole-punch probes
+        // from the bound endpoint sockets before starting the QUIC dial sequence.
+        self.registry.update_peer_state(
+            author_id,
+            Some(endpoint_addr.endpoint_id.clone()),
+            PeerConnectionState::Connecting,
+            &[],
+            endpoint_addr.relay_url.clone(),
+            None,
+            unix_now_ms(),
+        );
+        let _ = self.send_hole_punch_probes(&ordered_addrs);
 
         // Proactively authorize known public peers on the allocation: a TURN
         // server drops inbound datagrams from an address without a permission,
@@ -1101,11 +1125,45 @@ impl QuinnTransport {
         self.refresh_advertised_addrs();
     }
 
+    /// Transmits lightweight non-QUIC UDP hole-punch probes from our live bound
+    /// IPv4/IPv6 sockets toward candidate addresses to open NAT mappings for
+    /// coordinated bidirectional traversal. Peers' QUIC endpoints discard short
+    /// unauthenticated datagrams safely with zero state allocation.
+    pub fn send_hole_punch_probes(&self, targets: &[SocketAddr]) -> usize {
+        const PUNCH_MAGIC: &[u8; 16] = b"DEVCHAT_PUNCH_v1";
+        let mut sent = 0usize;
+        for target in targets.iter().take(12) {
+            let ip = target.ip();
+            if target.port() == 0 || ip.is_unspecified() || ip.is_multicast() {
+                continue;
+            }
+            if target.is_ipv4() {
+                if let Ok(guard) = self.punch_socket.read() {
+                    if let Some(sock) = guard.as_ref() {
+                        if sock.send_to(PUNCH_MAGIC, *target).is_ok() {
+                            sent += 1;
+                        }
+                    }
+                }
+            } else if target.is_ipv6() {
+                if let Ok(guard) = self.punch_socket_v6.read() {
+                    if let Some(sock) = guard.as_ref() {
+                        if sock.send_to(PUNCH_MAGIC, *target).is_ok() {
+                            sent += 1;
+                        }
+                    }
+                }
+            }
+        }
+        sent
+    }
+
     /// Binds a new local socket, discovers its reflexive address, and hands it to
     /// Quinn so the endpoint keeps listening on a mapping that matches the
     /// current network.
     async fn rebind_with_fresh_stun(&self) -> Result<(), QuinnError> {
         let (std_socket, port, reflexive) = bind_socket_with_stun().await?;
+        let new_punch_v4 = std_socket.try_clone().ok();
         let turn_client = self.turn_client.read().ok().and_then(|g| g.clone());
         match turn_client {
             Some(client) => {
@@ -1120,13 +1178,20 @@ impl QuinnTransport {
                     .map_err(|e| QuinnError::Endpoint(format!("rebind failed: {e}")))?;
             }
         }
+        if let Ok(mut guard) = self.punch_socket.write() {
+            *guard = new_punch_v4;
+        }
         self.bound_port.store(port, Ordering::Relaxed);
         if let Some(ep_v6) = self.endpoint_v6.as_ref() {
             if let Ok(v6_sock) = UdpSocket::bind("[::]:0") {
                 if v6_sock.set_nonblocking(true).is_ok() {
                     if let Ok(local_v6) = v6_sock.local_addr() {
+                        let new_punch_v6 = v6_sock.try_clone().ok();
                         if ep_v6.rebind(v6_sock).is_ok() {
                             self.bound_v6_port.store(local_v6.port(), Ordering::Relaxed);
+                            if let Ok(mut guard) = self.punch_socket_v6.write() {
+                                *guard = new_punch_v6;
+                            }
                         }
                     }
                 }
@@ -2259,5 +2324,60 @@ mod tests {
 
         a.close().await;
         b2.close().await;
+    }
+
+    #[tokio::test]
+    async fn coordinated_udp_hole_punch_probes_do_not_disrupt_quic_delivery() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let b = QuinnTransport::start(
+            &[21u8; 32],
+            RelayConfig::default(),
+            Arc::new(ConnectionRegistry::new(false)),
+            move |pkt| {
+                let _ = tx.send(pkt);
+            },
+        )
+        .await
+        .expect("b starts");
+        let a = QuinnTransport::start(
+            &[22u8; 32],
+            RelayConfig::default(),
+            Arc::new(ConnectionRegistry::new(false)),
+            |_| {},
+        )
+        .await
+        .expect("a starts");
+
+        let b_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), b.bound_port());
+        let a_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), a.bound_port());
+
+        // Host fires punch probe toward joiner, joiner fires toward host, then QUIC delivers.
+        assert_eq!(b.send_hole_punch_probes(&[a_addr]), 1);
+        assert_eq!(a.send_hole_punch_probes(&[b_addr]), 1);
+
+        let path = a
+            .connect_and_send_json(
+                "peer-b",
+                EndpointAddr {
+                    endpoint_id: b.endpoint_id_string(),
+                    direct_addrs: vec![b_addr],
+                    relay_url: None,
+                    relayed_addr: None,
+                },
+                TrafficLane::Control,
+                r#"{"type":"punched_hello"}"#,
+            )
+            .await
+            .expect("deliver after coordinated punch probes");
+        assert_eq!(path, TransportPathKind::LanDirect);
+
+        let received = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("receive punched hello")
+            .expect("packet");
+        assert_eq!(received.packet_json, r#"{"type":"punched_hello"}"#);
+
+        a.close().await;
+        b.close().await;
     }
 }

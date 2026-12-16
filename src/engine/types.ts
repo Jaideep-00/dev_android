@@ -22,6 +22,7 @@ export type AuthorId = string; // hex fingerprint of signing public key
 export type RoomId = string; // 32-char hex (128-bit)
 export type Epoch = number;
 export type Sequence = number;
+export type MemberSlot = 'host' | `${number}`;
 
 export interface HlcTimestamp {
   physicalMs: number;
@@ -46,7 +47,6 @@ export type MessageKind =
       chunkSize?: number;
       isPatch?: boolean;
       state: 'offered' | 'fetching' | 'stored';
-      blobUrl?: string;
     }
   | { type: 'lab_announcement'; title: string; assignmentId: string }
   | {
@@ -58,6 +58,15 @@ export type MessageKind =
 
 export type MessageDeliveryStatus = 'pending' | 'sending' | 'sent' | 'delivered' | 'failed';
 
+export interface ReplyReference {
+  /** Original referenced message ID (`authorId:sequence`). */
+  messageId: string;
+  /** Safe truncated preview (display hint only; never treated as canonical signed text). */
+  preview: string;
+  authorName?: string;
+  timestampMs?: number;
+}
+
 export interface Message {
   id: string; // `${authorId}:${sequence}`
   roomId: RoomId;
@@ -68,6 +77,7 @@ export interface Message {
   hlc: HlcTimestamp;
   kind: MessageKind;
   body: string;
+  replyTo?: ReplyReference;
   ciphertextHex: string;
   signatureHex: string;
   verified: boolean;
@@ -99,6 +109,7 @@ export interface Member {
   id: AuthorId;
   displayName: string;
   role: MemberRole;
+  slot?: MemberSlot;
   status: 'active' | 'removed';
   joinedEpoch: Epoch;
   removedEpoch?: Epoch;
@@ -137,6 +148,30 @@ export type AdminPermission =
   | 'demote_admin'
   | 'remove_member'
   | 'rotate_keys';
+
+export type MemberLogOperation =
+  | 'add_member'
+  | 'remove_member'
+  | 'add_admin'
+  | 'remove_admin';
+
+export interface MemberLogEntry {
+  roomId: RoomId;
+  entryVersion: number;
+  prevHash: string;
+  operation: MemberLogOperation;
+  targetMemberId: AuthorId;
+  actorId: AuthorId;
+  epoch: Epoch;
+  timestampMs: number;
+  signatureHex: string;
+  targetDisplayName?: string;
+  targetSlot?: MemberSlot;
+  targetPublicKeyJwk?: JsonWebKey;
+  permissions?: AdminPermission[];
+  delegationVersion?: number;
+  delegationExpiresAtMs?: number;
+}
 
 export interface AuthorLogStateData {
   highestContiguous: Sequence;
@@ -263,7 +298,12 @@ export interface RoomData {
   githubRepoUrl?: string;
   ownerId: AuthorId;
   currentEpoch: Epoch;
+  nextMemberSlot?: number;
   joinCode: string;
+  /** Host/Admin-only secret for deriving rotating daily join & security codes (never shared with ordinary members). */
+  adminSecretBase64?: string;
+  /** Host setting: whether online members share pre-existing history (encrypted per joiner, no old keys) on admission. */
+  allowHistoryOnJoin?: boolean;
   inviteActive: boolean;
   inviteExpiresAtMs: number | null;
   muted: boolean;
@@ -289,6 +329,10 @@ export interface RoomData {
   adminDelegations?: Record<AuthorId, AdminDelegation>;
   /** Highest delegation version revoked per adminId (prevents replay of older delegations). */
   revokedDelegationVersions?: Record<AuthorId, number>;
+  /** Append-only, hash-linked, cryptographically signed membership & role log. */
+  memberLog?: MemberLogEntry[];
+  /** SHA-256 hex digest of the latest applied MemberLogEntry (or genesis zeros). */
+  memberLogHeadHash?: string;
   labModeEnabled?: boolean;
   labSubmissions?: Record<
     string,

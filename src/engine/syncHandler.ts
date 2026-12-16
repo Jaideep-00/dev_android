@@ -12,6 +12,7 @@ import {
   type SyncRequestPacket,
 } from './keyExchangePackets';
 import { buildDataPacket, type LanSendResult, type LanWirePacket } from './lanChannel';
+import { allocateNextMemberSlot, normalizeRoomMemberSlots, parseNumericMemberSlot } from './memberSlot';
 import { canonicalAdminDelegationPayload, stableStringify } from './messageAuth';
 import { createEmptyLogState } from './sync';
 import type {
@@ -264,6 +265,7 @@ export async function verifyRosterSyncPacket(params: {
       verifiedMembers[id] = {
         ...candidate,
         role: candidate.role === 'owner' ? 'member' : candidate.role,
+        slot: candidate.slot === 'host' ? undefined : candidate.slot,
       };
     } else {
       throw new Error(`Unauthenticated new member ${id} without signed announcement`);
@@ -331,7 +333,15 @@ export function applyVerifiedRosterSyncToRoom(
       continue;
     }
     if (!existing) {
-      nextMembers[id] = { ...candidate, presence: 'offline' };
+      const candidateSlotNum = parseNumericMemberSlot(candidate.slot);
+      const slotUsedByAny =
+        candidateSlotNum !== null &&
+        Object.values(nextMembers).some((m) => parseNumericMemberSlot(m.slot) === candidateSlotNum);
+      const assignedSlot =
+        candidateSlotNum !== null && !slotUsedByAny
+          ? candidate.slot
+          : allocateNextMemberSlot({ ...room, members: nextMembers }).slot;
+      nextMembers[id] = { ...candidate, slot: assignedSlot, presence: 'offline' };
       nextLogs[id] = nextLogs[id] ?? createEmptyLogState();
       addedMemberIds.push(id);
       changed = true;
@@ -370,14 +380,14 @@ export function applyVerifiedRosterSyncToRoom(
   }
 
   return {
-    room: {
+    room: normalizeRoomMemberSlots({
       ...room,
       members: nextMembers,
       logs: nextLogs,
       memberAnnouncements: nextAnnouncements,
       adminDelegations: nextDelegations,
       revokedDelegationVersions: nextRevoked,
-    },
+    }),
     addedMemberIds,
     changed: true,
   };

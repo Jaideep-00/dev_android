@@ -1,5 +1,6 @@
 import { BellOff, Pin, Plus, Search, UserPlus } from 'lucide-react';
 import { formatHlcTime } from '../engine/clock';
+import { computeShortMemberFingerprintSync } from '../engine/crypto';
 import { getActiveMemberCount, getConnectedPeerCount, getOrderedMessages } from '../engine/sync';
 import type { AuthorId, RoomData, RoomId, SyncDotState } from '../engine/types';
 import { RoomSigil } from './RoomSigil';
@@ -144,7 +145,9 @@ export function RoomsSidebar({
             className="h-8 px-2.5 rounded-[7px] border flex items-center justify-between gap-2 text-[10px] font-mono"
             style={{ backgroundColor: 'var(--bg)', borderColor: 'var(--border)', color: 'var(--muted)' }}
           >
-            <span className="truncate">{identityId}</span>
+            <span className="truncate">
+              {computeShortMemberFingerprintSync({ authorId: identityId })} · {identityId}
+            </span>
             <span className="shrink-0 inline-flex items-center gap-1">
               <span
                 className="w-1.5 h-1.5 rounded-full"

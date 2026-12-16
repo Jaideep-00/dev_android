@@ -16,8 +16,10 @@ import {
   ShieldAlert,
   Users,
 } from 'lucide-react';
-import { formatPublicKeyFingerprint } from '../engine/crypto';
+import { computeShortMemberFingerprintSync, formatPublicKeyFingerprint } from '../engine/crypto';
+import { deriveDailyCodesForAuthorizedViewer } from '../engine/dailyCodes';
 import type { JoinRequestPacket } from '../engine/keyExchangePackets';
+import { getMemberSlotLabel } from '../engine/memberSlot';
 import {
   canMemberManageInvites,
   createRoomInviteUri,
@@ -63,6 +65,7 @@ interface RoomSettingsScreenProps {
   onToggleMute: () => void;
   onLeaveRoom: (eraseHistory: boolean) => void;
   onToggleLabMode?: (enabled: boolean) => void;
+  onToggleAllowHistoryOnJoin?: (enabled: boolean) => void;
   onSetMemberRole?: (memberId: AuthorId, role: 'teacher' | 'member') => void;
   onSetAdminDelegation?: (
     adminId: AuthorId,
@@ -104,6 +107,7 @@ export function RoomSettingsScreen({
   onToggleMute,
   onLeaveRoom,
   onToggleLabMode,
+  onToggleAllowHistoryOnJoin,
   onSetMemberRole,
   onSetAdminDelegation,
   onRequestLocalhostShare,
@@ -141,6 +145,10 @@ export function RoomSettingsScreen({
   const canRotateKeys =
     isOwner || (hasActiveDelegation && Boolean(selfDelegation?.permissions.includes('rotate_keys')));
   const canManageInvites = canMemberManageInvites(room, selfId);
+  const dailyCodes = useMemo(
+    () => deriveDailyCodesForAuthorizedViewer({ room, selfId }),
+    [room, selfId],
+  );
 
   const [signedQrUri, setSignedQrUri] = useState<string | null>(null);
   useEffect(() => {
@@ -494,11 +502,17 @@ export function RoomSettingsScreen({
                                   m.status === 'removed' ? 'line-through opacity-60' : ''
                                 }`}
                               >
-                                {m.displayName}
+                                {m.displayName} ·{' '}
+                                <span className="font-mono font-normal text-xs" style={{ color: 'var(--muted)' }}>
+                                  {computeShortMemberFingerprintSync({
+                                    publicKeyJwk: m.publicKeyJwk,
+                                    authorId: m.id,
+                                  })}
+                                </span>
                                 {m.id === selfId ? ' (you)' : ''}
                               </div>
                               <div className="font-mono text-[11px]" style={{ color: 'var(--muted)' }}>
-                                {m.id.slice(0, 4)} {m.id.slice(4, 8)}
+                                #{getMemberSlotLabel(m, room.ownerId)} · {m.id.slice(0, 8)}
                                 {hasAdminRole && memberDelegation.permissions.length > 0
                                   ? ` · ${memberDelegation.permissions.join(', ')}`
                                   : ''}
@@ -851,6 +865,25 @@ export function RoomSettingsScreen({
                   </div>
                 </div>
 
+                {isOwner && onToggleAllowHistoryOnJoin && (
+                  <label
+                    className="flex items-center justify-between gap-3 p-2.5 rounded-[8px] border text-xs cursor-pointer"
+                    style={{ backgroundColor: 'var(--bg)', borderColor: 'var(--border)' }}
+                  >
+                    <div>
+                      <div className="font-semibold">Share prior history with new members</div>
+                      <div className="text-[11px]" style={{ color: 'var(--muted)' }}>
+                        Sends verified signed history encrypted per joiner (no old room keys are shared).
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={Boolean(room.allowHistoryOnJoin)}
+                      onChange={(e) => onToggleAllowHistoryOnJoin(e.target.checked)}
+                    />
+                  </label>
+                )}
+
                 <div className="flex flex-wrap items-center gap-2 pt-1">
                   {onRequestEpochCatchUp && (
                     <button
@@ -1126,6 +1159,26 @@ export function RoomSettingsScreen({
                     </div>
                   )}
 
+                  {canManageInvites && dailyCodes && (
+                    <div
+                      className="p-2.5 rounded-[8px] border space-y-1.5 text-xs"
+                      style={{ backgroundColor: 'var(--bg)', borderColor: 'var(--border)' }}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span style={{ color: 'var(--muted)' }}>Daily join code ({dailyCodes.utcDate} UTC)</span>
+                        <span className="font-mono font-semibold" style={{ color: 'var(--accent-text)' }}>
+                          {dailyCodes.dailyJoinCode}
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between gap-2">
+                        <span style={{ color: 'var(--muted)' }}>Daily security code</span>
+                        <span className="font-mono font-semibold">
+                          {dailyCodes.dailySecurityCode}
+                        </span>
+                      </div>
+                    </div>
+                  )}
+
                   {canManageInvites && (
                   <div className="pt-2 border-t flex items-center justify-between gap-2 text-xs" style={{ borderColor: 'var(--border)' }}>
                     <button
@@ -1164,6 +1217,23 @@ export function RoomSettingsScreen({
                   >
                     Open invite mode
                   </button>
+                  {dailyCodes && (
+                    <div
+                      className="p-2.5 rounded-[8px] border space-y-1 text-xs"
+                      style={{ backgroundColor: 'var(--bg)', borderColor: 'var(--border)' }}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span style={{ color: 'var(--muted)' }}>Daily join code ({dailyCodes.utcDate} UTC)</span>
+                        <span className="font-mono font-semibold" style={{ color: 'var(--accent-text)' }}>
+                          {dailyCodes.dailyJoinCode}
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between gap-2">
+                        <span style={{ color: 'var(--muted)' }}>Daily security code</span>
+                        <span className="font-mono font-semibold">{dailyCodes.dailySecurityCode}</span>
+                      </div>
+                    </div>
+                  )}
                 </div>
               )
               ) : (

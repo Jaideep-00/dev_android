@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import {
   computePublicKeyFingerprint,
+  computeShortMemberFingerprintSync,
   exportEncryptedIdentityBackup,
   importEncryptedIdentityBackup,
   type EncryptedIdentityBackup,
@@ -503,6 +504,13 @@ export function SettingsScreen({
                     </button>
                   </div>
                 </form>
+
+                <div className="flex items-center justify-between gap-2 text-xs pt-1">
+                  <span style={{ color: 'var(--muted)' }}>Short fingerprint</span>
+                  <span className="font-mono font-semibold" style={{ color: 'var(--accent-text)' }}>
+                    {identity.displayName} · {computeShortMemberFingerprintSync({ publicKeyJwk: identity.publicKeyJwk, authorId: identity.authorId })}
+                  </span>
+                </div>
 
                 <div className="flex items-center justify-between gap-2 text-xs pt-1">
                   <span style={{ color: 'var(--muted)' }}>Author ID</span>

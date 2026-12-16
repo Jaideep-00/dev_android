@@ -75,6 +75,86 @@ pub fn sanitize_windows_filename(raw: &str) -> String {
     cleaned
 }
 
+const BLOCKED_EXECUTABLE_EXTENSIONS: &[&str] = &[
+    "exe", "msi", "msp", "bat", "cmd", "com", "pif", "scr", "ps1", "psm1", "vbs", "vbe",
+    "js", "jse", "wsf", "wsh", "hta", "cpl", "reg", "lnk", "dll", "sys", "apk", "dex",
+    "so", "jar", "sh", "bash", "zsh", "appimage", "deb", "rpm", "dmg", "pkg",
+];
+
+/// Returns true if the filename carries an executable or script extension that must be blocked.
+pub fn is_blocked_executable_filename(raw: &str) -> bool {
+    let clean = sanitize_windows_filename(raw);
+    let Some(dot) = clean.rfind('.') else {
+        return false;
+    };
+    if dot == 0 || dot + 1 >= clean.len() {
+        return false;
+    }
+    let ext = clean[dot + 1..].to_ascii_lowercase();
+    BLOCKED_EXECUTABLE_EXTENSIONS.contains(&ext.as_str())
+}
+
+/// Inspects file header magic bytes to block executables even when renamed to a benign extension like `.txt` or `.png`.
+pub fn inspect_executable_magic_bytes(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"MZ") {
+        return Some("pe-executable");
+    }
+    if bytes.starts_with(b"\x7fELF") {
+        return Some("elf-binary");
+    }
+    if bytes.starts_with(b"#!") {
+        return Some("shell-script");
+    }
+    if bytes.len() >= 4 {
+        let head4 = &bytes[..4];
+        if head4 == [0xfe, 0xed, 0xfa, 0xce]
+            || head4 == [0xfe, 0xed, 0xfa, 0xcf]
+            || head4 == [0xce, 0xfa, 0xed, 0xfe]
+            || head4 == [0xcf, 0xfa, 0xed, 0xfe]
+            || head4 == [0xca, 0xfe, 0xba, 0xbe]
+        {
+            return Some("macho-or-java-binary");
+        }
+    }
+    // Check ZIP headers for Android APK markers (`AndroidManifest.xml` / `classes.dex`)
+    if bytes.starts_with(b"PK\x03\x04") {
+        let scan_len = bytes.len().min(65_536);
+        let window = &bytes[..scan_len];
+        if window.windows(19).any(|w| w == b"AndroidManifest.xml")
+            || window.windows(11).any(|w| w == b"classes.dex")
+        {
+            return Some("android-apk");
+        }
+    }
+    None
+}
+
+/// Resolves an app-generated quarantine file path strictly inside `quarantine_dir`, ignoring any sender-provided filename.
+pub fn quarantine_resolve_safe_path(
+    quarantine_dir: &std::path::Path,
+    app_file_id: &str,
+) -> Result<std::path::PathBuf, String> {
+    let trimmed = app_file_id.trim();
+    if trimmed.len() < 8
+        || trimmed.len() > 64
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err("Invalid quarantine file identifier (must be alphanumeric/dash/underscore).".to_string());
+    }
+    std::fs::create_dir_all(quarantine_dir)
+        .map_err(|e| format!("Failed to create quarantine directory: {e}"))?;
+    let canon_dir = quarantine_dir
+        .canonicalize()
+        .map_err(|e| format!("Failed to canonicalize quarantine directory: {e}"))?;
+    let candidate = canon_dir.join(format!("{trimmed}.qbin"));
+    if candidate.parent() != Some(canon_dir.as_path()) {
+        return Err("Quarantine path escapes quarantine directory.".to_string());
+    }
+    Ok(candidate)
+}
+
 pub fn is_virtual_adapter(name: &str, description: &str) -> bool {
     let n = name.to_ascii_lowercase();
     let d = description.to_ascii_lowercase();
@@ -238,5 +318,28 @@ mod tests {
             },
         ];
         assert!(select_lan_interface(&non_routable).is_none());
+    }
+
+    #[test]
+    fn blocks_executable_filenames_and_magic_bytes_and_enforces_quarantine_containment() {
+        assert!(is_blocked_executable_filename("payload.exe"));
+        assert!(is_blocked_executable_filename("installer.apk"));
+        assert!(is_blocked_executable_filename("script.ps1"));
+        assert!(!is_blocked_executable_filename("notes.txt"));
+        assert!(!is_blocked_executable_filename("photo.png"));
+
+        assert_eq!(inspect_executable_magic_bytes(b"MZ\x90\x00"), Some("pe-executable"));
+        assert_eq!(inspect_executable_magic_bytes(b"\x7fELF\x02\x01"), Some("elf-binary"));
+        assert_eq!(inspect_executable_magic_bytes(b"#!/bin/sh\necho hi"), Some("shell-script"));
+        assert_eq!(inspect_executable_magic_bytes(b"PK\x03\x04\x14\x00AndroidManifest.xml"), Some("android-apk"));
+        assert_eq!(inspect_executable_magic_bytes(b"{\"hello\":123}"), None);
+
+        let qdir = std::env::temp_dir().join(format!("devchat-quarantine-test-{}", std::process::id()));
+        assert!(quarantine_resolve_safe_path(&qdir, "../escape").is_err());
+        assert!(quarantine_resolve_safe_path(&qdir, "evil.exe").is_err());
+        let safe = quarantine_resolve_safe_path(&qdir, "file_abc12345").expect("valid app file id");
+        assert!(safe.starts_with(qdir.canonicalize().unwrap()));
+        assert!(safe.ends_with("file_abc12345.qbin"));
+        let _ = std::fs::remove_dir_all(&qdir);
     }
 }

@@ -152,4 +152,39 @@ describe('messageAuth - signing and verification', () => {
     expect(await verifyMessage(alice.publicKeyJwk, baseFields, first)).toBe(true);
     expect(await verifyMessage(alice.publicKeyJwk, baseFields, second)).toBe(true);
   });
+
+  it('signs optional replyTo reference and rejects reply preview or target tampering', async () => {
+    const withReply: SignableMessageFields = {
+      ...baseFields,
+      sequence: 8,
+      replyTo: {
+        messageId: `${alice.authorId}:7`,
+        preview: 'Meet at 5pm',
+        authorName: 'Alice',
+        timestampMs: 1_700_000_000_000,
+      },
+    };
+    const sig = await signMessage(alice.privateKeyJwk, withReply);
+    expect(await verifyMessage(alice.publicKeyJwk, withReply, sig)).toBe(true);
+    expect(
+      await verifyMessage(
+        alice.publicKeyJwk,
+        {
+          ...withReply,
+          replyTo: { ...withReply.replyTo!, preview: 'Forged reply quote' },
+        },
+        sig,
+      ),
+    ).toBe(false);
+    expect(
+      await verifyMessage(
+        alice.publicKeyJwk,
+        {
+          ...withReply,
+          replyTo: { ...withReply.replyTo!, messageId: `${alice.authorId}:99` },
+        },
+        sig,
+      ),
+    ).toBe(false);
+  });
 });

@@ -67,8 +67,14 @@ export function CreateRoomModal({
     }
   }
 
+  const desktopAutoFocus =
+    typeof window !== 'undefined' &&
+    window.innerWidth >= 768 &&
+    typeof navigator !== 'undefined' &&
+    !/Android/i.test(navigator.userAgent);
+
   return (
-    <div className="max-w-[520px] mx-auto my-4 md:my-8 px-3 md:px-4">
+    <div className="max-w-[520px] w-full mx-auto my-2 md:my-8 px-3 md:px-4 pb-8">
       <div
         className="p-4 md:p-6 rounded-[12px] border space-y-5"
         style={{ backgroundColor: 'var(--surface)', borderColor: 'var(--border)' }}
@@ -104,7 +110,7 @@ export function CreateRoomModal({
                 value={name}
                 onChange={(e) => setName(e.target.value)}
                 placeholder="e.g. capstone-core"
-                autoFocus
+                autoFocus={desktopAutoFocus}
                 className="w-full h-9 px-3 rounded-[8px] border text-sm"
                 style={{
                   backgroundColor: 'var(--bg)',

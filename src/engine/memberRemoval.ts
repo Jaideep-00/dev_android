@@ -8,12 +8,14 @@ import {
   type KeyRotatePacket,
 } from './keyExchangePackets';
 import { EMERGENCY_REKEY_SENTINEL_ID } from './lanChannel';
+import { computeMemberLogEntryHash, createSignedMemberLogEntry } from './memberLog';
 import { signMessage } from './messageAuth';
 import { createEmptyLogState, getActiveMemberCount, recordSequence } from './sync';
 import type {
   AuthorId,
   Epoch,
   LocalIdentity,
+  MemberLogEntry,
   Message,
   MessageKind,
   RoomData,
@@ -26,6 +28,7 @@ export interface MemberRemovalResult {
   error?: string;
   rotationPacket?: KeyRotatePacket;
   systemMessage?: Message;
+  memberLogEntry?: MemberLogEntry;
 }
 
 export type EmergencyRekeyResult = MemberRemovalResult;
@@ -196,6 +199,19 @@ async function executeEpochRotation(
     const signMsg = spec.base.signMsg ?? signMessage;
     sysMsg.signatureHex = await signMsg(identity.privateKeyJwk, sysMsg);
 
+    const expectedLogLength = snapshot.memberLog?.length ?? 0;
+    const removalLogEntry =
+      spec.rotationKind === 'member_removal' && targetId
+        ? await createSignedMemberLogEntry({
+            room: snapshot,
+            actorIdentity: identity,
+            operation: 'remove_member',
+            targetMemberId: targetId,
+            epoch: newEpoch,
+            timestampMs: now,
+          })
+        : undefined;
+
     const pendingAckIds = Object.values(snapshot.members)
       .filter(
         (m) =>
@@ -229,6 +245,7 @@ async function executeEpochRotation(
       if (latest.currentEpoch !== expectedEpoch) return null;
       if (latest.localNextSeq !== expectedSeq) return null;
       if (activeMemberIdsSignature(latest) !== expectedActiveSig) return null;
+      if (removalLogEntry && (latest.memberLog?.length ?? 0) !== expectedLogLength) return null;
 
       const rotated = applyKeyRotation(
         latest,
@@ -253,6 +270,12 @@ async function executeEpochRotation(
 
       return {
         ...rotated,
+        ...(removalLogEntry
+          ? {
+              memberLog: [...(rotated.memberLog ?? []), removalLogEntry],
+              memberLogHeadHash: computeMemberLogEntryHash(removalLogEntry),
+            }
+          : {}),
         clock: hlc,
         localNextSeq: expectedSeq + 1,
         logs: { ...rotated.logs, [identity.authorId]: nextLog },
@@ -271,6 +294,7 @@ async function executeEpochRotation(
       ok: true,
       rotationPacket,
       systemMessage: sysMsg,
+      ...(removalLogEntry ? { memberLogEntry: removalLogEntry } : {}),
     };
   } catch (err) {
     return {

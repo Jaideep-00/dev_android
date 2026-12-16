@@ -32,6 +32,8 @@ import {
   wrapSecretForRecipient,
   type WrappedSecret,
 } from './keyExchange';
+import { allocateNextMemberSlot, normalizeRoomMemberSlots } from './memberSlot';
+import { computeMemberLogEntryHash, GENESIS_MEMBER_LOG_HASH } from './memberLog';
 import {
   EMERGENCY_REKEY_SENTINEL_ID,
   isValidGitHubRepoUrl,
@@ -763,18 +765,28 @@ export async function buildJoinAcceptPacket(params: {
     throw new Error('Signer member record does not match the signing key');
   }
 
-  const existing = room.members[request.senderId];
+  const normalizedRoom = normalizeRoomMemberSlots(room);
+  const existing = normalizedRoom.members[request.senderId];
   if (existing?.status === 'removed') {
     throw new Error('Removed members cannot rejoin this room');
   }
-  if ((!existing || existing.status !== 'active') && getActiveMemberCount(room) >= MAX_MEMBERS_PER_ROOM) {
+  if ((!existing || existing.status !== 'active') && getActiveMemberCount(normalizedRoom) >= MAX_MEMBERS_PER_ROOM) {
     throw new Error('Room is full');
   }
+
+  const slotAllocation =
+    existing && existing.slot && existing.slot !== 'host'
+      ? {
+          slot: existing.slot,
+          nextMemberSlot: normalizedRoom.nextMemberSlot ?? 1,
+        }
+      : allocateNextMemberSlot(normalizedRoom);
 
   const joiner: Member = {
     id: request.senderId,
     displayName: request.displayName,
     role: 'member',
+    slot: slotAllocation.slot,
     status: 'active',
     joinedEpoch: room.currentEpoch,
     presence: 'connected',
@@ -790,12 +802,15 @@ export async function buildJoinAcceptPacket(params: {
       : {}),
     ownerId: room.ownerId,
     currentEpoch: room.currentEpoch,
+    nextMemberSlot: slotAllocation.nextMemberSlot,
     createdAtMs: room.createdAtMs,
-    members: { ...room.members, [joiner.id]: joiner },
+    members: { ...normalizedRoom.members, [joiner.id]: joiner },
     ...(room.adminDelegations ? { adminDelegations: room.adminDelegations } : {}),
     ...(room.revokedDelegationVersions
       ? { revokedDelegationVersions: room.revokedDelegationVersions }
       : {}),
+    ...(room.memberLog && room.memberLog.length > 0 ? { memberLog: room.memberLog } : {}),
+    ...(room.allowHistoryOnJoin ? { allowHistoryOnJoin: true } : {}),
   };
 
   const context = keyExchangeContext(
@@ -1246,7 +1261,7 @@ export async function verifyAndUnwrapJoinAccept(params: {
   const now = params.nowMs ?? Date.now();
   const clock = createClock(now);
 
-  return {
+  return normalizeRoomMemberSlots({
     roomId: packet.roomMeta.roomId,
     name: packet.roomMeta.name,
     ...(packet.roomMeta.githubRepoUrl && isValidGitHubRepoUrl(packet.roomMeta.githubRepoUrl)
@@ -1254,6 +1269,7 @@ export async function verifyAndUnwrapJoinAccept(params: {
       : {}),
     ownerId: packet.roomMeta.ownerId,
     currentEpoch: packet.keyEpoch,
+    ...(packet.roomMeta.nextMemberSlot ? { nextMemberSlot: packet.roomMeta.nextMemberSlot } : {}),
     joinCode: parsedCode.ok ? parsedCode.grouped : formatGroupedCode(params.localJoinCode),
     inviteActive: false,
     inviteExpiresAtMs: null,
@@ -1289,11 +1305,20 @@ export async function verifyAndUnwrapJoinAccept(params: {
     ...(packet.roomMeta.revokedDelegationVersions
       ? { revokedDelegationVersions: { ...packet.roomMeta.revokedDelegationVersions } }
       : {}),
+    ...(packet.roomMeta.memberLog && packet.roomMeta.memberLog.length > 0
+      ? {
+          memberLog: [...packet.roomMeta.memberLog],
+          memberLogHeadHash: computeMemberLogEntryHash(
+            packet.roomMeta.memberLog[packet.roomMeta.memberLog.length - 1],
+          ),
+        }
+      : { memberLog: [], memberLogHeadHash: GENESIS_MEMBER_LOG_HASH }),
+    ...(packet.roomMeta.allowHistoryOnJoin ? { allowHistoryOnJoin: true } : {}),
     logs: {},
     messages: {},
     clock,
     localNextSeq: 1,
-  };
+  });
 }
 
 /**
@@ -2138,6 +2163,9 @@ export async function verifyMemberJoined(params: {
   if (packet.member.id === room.ownerId) {
     throw new Error('Owner cannot be announced as a new member');
   }
+  if (packet.member.slot === 'host') {
+    throw new Error('Non-owner member cannot claim the host slot');
+  }
   return packet.member;
 }
 
@@ -2147,6 +2175,7 @@ export function createSyncRequest(params: {
   targetId: AuthorId;
   roomId: RoomId;
   currentEpoch?: Epoch;
+  memberLogVersion?: number;
 }): SyncRequestPacket {
   return {
     type: 'sync_request',
@@ -2154,6 +2183,9 @@ export function createSyncRequest(params: {
     targetId: params.targetId,
     roomId: params.roomId,
     ...(params.currentEpoch !== undefined ? { currentEpoch: params.currentEpoch } : {}),
+    ...(params.memberLogVersion !== undefined
+      ? { memberLogVersion: params.memberLogVersion }
+      : {}),
   };
 }
 
@@ -2221,6 +2253,25 @@ export async function createAdminDelegationPacket(params: {
     version,
   });
   const signatureHex = await signPayload(params.senderIdentity.privateKeyJwk, canonical);
+  let wrappedAdminSecret: WrappedSecret | undefined;
+  if (
+    action === 'grant' &&
+    params.room.adminSecretBase64 &&
+    isValidEcP256PublicJwk(admin.publicKeyJwk)
+  ) {
+    const context = keyExchangeContext(
+      'admin_secret',
+      params.room.roomId,
+      params.room.currentEpoch,
+      params.adminId,
+      params.senderIdentity.authorId,
+    );
+    wrappedAdminSecret = await wrapSecretForRecipient(
+      admin.publicKeyJwk,
+      params.room.adminSecretBase64,
+      context,
+    );
+  }
   return {
     type: 'admin_delegation',
     senderId: params.senderIdentity.authorId,
@@ -2232,8 +2283,31 @@ export async function createAdminDelegationPacket(params: {
     issuedAtMs,
     expiresAtMs,
     signatureHex,
+    ...(wrappedAdminSecret ? { wrappedAdminSecret } : {}),
     epoch: params.room.currentEpoch,
   };
+}
+
+/** Unwraps the Host/Admin daily-code secret enclosed specifically for an appointed Admin. */
+export async function unwrapDelegatedAdminSecret(params: {
+  identity: LocalIdentity;
+  packet: AdminDelegationPacket;
+}): Promise<string | null> {
+  if (params.packet.adminId !== params.identity.authorId || !params.packet.wrappedAdminSecret) {
+    return null;
+  }
+  const context = keyExchangeContext(
+    'admin_secret',
+    params.packet.roomId,
+    params.packet.epoch,
+    params.identity.authorId,
+    params.packet.senderId,
+  );
+  return unwrapSecretFromRecipient(
+    params.identity.privateKeyJwk,
+    params.packet.wrappedAdminSecret,
+    context,
+  );
 }
 
 /** Creates an owner-signed revocation packet bumping delegation version to invalidate prior delegations offline. */

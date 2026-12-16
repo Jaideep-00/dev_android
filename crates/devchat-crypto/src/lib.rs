@@ -304,6 +304,44 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(hasher.finalize())
 }
 
+const SHORT_FINGERPRINT_ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+
+/// Encodes the top 30 bits of a SHA-256 public-key digest (or verified 128-bit `author_id` hex)
+/// into a deterministic 6-character Crockford Base32 fingerprint (`7KQ2M9`), matching JS `shortFingerprintFromDigestHex`.
+pub fn short_member_fingerprint(digest_hex: &str) -> String {
+    let clean: String = digest_hex
+        .chars()
+        .filter(|c| !matches!(c, '-' | ' ' | ':'))
+        .collect::<String>()
+        .to_ascii_lowercase();
+    if clean.len() < 8 || !clean.chars().all(|c| c.is_ascii_hexdigit()) {
+        return "000000".to_string();
+    }
+    let Ok(top32) = u32::from_str_radix(&clean[..8], 16) else {
+        return "000000".to_string();
+    };
+    let mut bits = top32 >> 2;
+    let mut out = [b'0'; 6];
+    for i in (0..6).rev() {
+        out[i] = SHORT_FINGERPRINT_ALPHABET[(bits & 0x1f) as usize];
+        bits >>= 5;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Derives the canonical ECDSA P-256 `author_id` (first 32 hex chars of SHA-256 over `{"x":...,"y":...}`)
+/// matching TypeScript `deriveAuthorId`.
+pub fn author_id_from_ec_p256_coords(x: &str, y: &str) -> String {
+    #[derive(Serialize)]
+    struct Coords<'a> {
+        x: &'a str,
+        y: &'a str,
+    }
+    let payload = serde_json::to_string(&Coords { x, y }).unwrap_or_default();
+    let digest = sha256_hex(payload.as_bytes());
+    digest.chars().take(32).collect()
+}
+
 pub fn sign_ed25519_bytes(secret_key: &[u8; 32], message: &[u8]) -> [u8; 64] {
     let signing = SigningKey::from_bytes(secret_key);
     signing.sign(message).to_bytes()
@@ -385,5 +423,15 @@ mod tests {
             restore_encrypted_backup(&tampered_ct, "hunter2-strong"),
             Err(CryptoError::DecryptionFailed)
         ));
+    }
+
+    #[test]
+    fn short_fingerprint_and_ec_p256_author_id_are_deterministic() {
+        let author_id = author_id_from_ec_p256_coords("testX", "testY");
+        assert_eq!(author_id.len(), 32);
+        let fp = short_member_fingerprint(&author_id);
+        assert_eq!(fp.len(), 6);
+        assert_eq!(fp, short_member_fingerprint(&author_id.to_ascii_uppercase()));
+        assert!(fp.chars().all(|c| SHORT_FINGERPRINT_ALPHABET.contains(&(c as u8))));
     }
 }

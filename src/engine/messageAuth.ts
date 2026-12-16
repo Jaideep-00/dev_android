@@ -1,5 +1,5 @@
 import { signPayload, verifyPayload } from './crypto';
-import type { AuthorId, Epoch, HlcTimestamp, MessageKind, RoomId, Sequence } from './types';
+import type { AuthorId, Epoch, HlcTimestamp, MessageKind, ReplyReference, RoomId, Sequence } from './types';
 
 /**
  * The set of message fields that are authenticated by the message signature.
@@ -16,6 +16,7 @@ export interface SignableMessageFields {
   sequence: Sequence;
   hlc: HlcTimestamp;
   kind: MessageKind;
+  replyTo?: ReplyReference;
   ciphertextHex: string;
 }
 
@@ -72,6 +73,20 @@ export function canonicalMessagePayload(fields: SignableMessageFields): string {
       logical: fields.hlc.logical,
     },
     kind: fields.kind,
+    ...(fields.replyTo
+      ? {
+          replyTo: {
+            messageId: fields.replyTo.messageId,
+            preview: fields.replyTo.preview,
+            ...(fields.replyTo.authorName !== undefined
+              ? { authorName: fields.replyTo.authorName }
+              : {}),
+            ...(fields.replyTo.timestampMs !== undefined
+              ? { timestampMs: fields.replyTo.timestampMs }
+              : {}),
+          },
+        }
+      : {}),
     ciphertextHex: fields.ciphertextHex,
   });
 }

@@ -1,5 +1,6 @@
 import { compareMessages, tickReceive } from './clock';
 import { buildDataPacket, validateLanWirePacket } from './lanChannel';
+import { normalizeRoomMemberSlots } from './memberSlot';
 import {
   MAX_TEXT_MESSAGE_BYTES,
   type AuthorId,
@@ -658,7 +659,7 @@ export function reconcileWorkspaceOnRestart<
       }
     }
 
-    nextRooms[roomId] = {
+    nextRooms[roomId] = normalizeRoomMemberSlots({
       ...room,
       currentEpoch: safeEpoch,
       localNextSeq: safeNextSeq,
@@ -668,7 +669,7 @@ export function reconcileWorkspaceOnRestart<
       members: reconciledMembers,
       logs: reconciledLogs,
       messages: reconciledMessages,
-    };
+    });
   }
 
   return {

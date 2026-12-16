@@ -13,13 +13,17 @@ import {
   type Epoch,
   type HaveSummary,
   type Member,
+  type MemberLogEntry,
   type Message,
+  type ReplyReference,
   type RoomId,
   type Sequence,
   type WantRange,
 } from './types';
 import { isHexString, isValidEcdsaSignatureHex, isValidHmacProofHex } from './crypto';
 import { isValidEcP256PublicJwk, validateWrappedSecret, type WrappedSecret } from './keyExchange';
+import { isValidMemberLogEntryShape, MAX_MEMBER_LOG_SYNC_ENTRIES } from './memberLog';
+import { isValidMemberSlot } from './memberSlot';
 import {
   isValidSpake2ConfirmHex,
   isValidSpake2HostNonce,
@@ -33,9 +37,8 @@ import {
   sendNativeBulkTcpPacket,
   sendNativeP2pPacket,
   sendNativeUnicastLanPacket,
-  subscribeNativeBulkPackets,
-  subscribeNativeLanPackets,
-  subscribeNativeP2pPackets,
+  subscribeNativeVerifiedEvents,
+  type VerifiedRustMessage,
 } from './tauriBridge';
 import { validateSafeEndpointId, validateSafeRelayUrl } from './qrInvite';
 
@@ -68,10 +71,13 @@ export interface RoomJoinMetadata {
   githubRepoUrl?: string;
   ownerId: AuthorId;
   currentEpoch: Epoch;
+  nextMemberSlot?: number;
   createdAtMs: number;
   members: Record<AuthorId, Member>;
   adminDelegations?: Record<AuthorId, AdminDelegation>;
   revokedDelegationVersions?: Record<AuthorId, number>;
+  memberLog?: MemberLogEntry[];
+  allowHistoryOnJoin?: boolean;
 }
 
 /**
@@ -88,6 +94,7 @@ export interface LanWireMessage {
   sequence: number;
   hlc: { physicalMs: number; logical: number };
   kind: Message['kind'];
+  replyTo?: ReplyReference;
   ciphertextHex: string;
   signatureHex: string;
   // No body field - plaintext never transmitted over LAN
@@ -174,8 +181,7 @@ function isValidMessageKind(kind: unknown): kind is Message['kind'] {
         Number.isSafeInteger(kind.size) &&
         kind.size >= 0 &&
         kind.size <= MAX_FILE_BYTES &&
-        (kind.state === 'offered' || kind.state === 'fetching' || kind.state === 'stored') &&
-        (kind.blobUrl === undefined || isBoundedNonEmptyString(kind.blobUrl, MAX_URL_LENGTH));
+        (kind.state === 'offered' || kind.state === 'fetching' || kind.state === 'stored');
       if (!baseValid) return false;
       if (kind.fileId !== undefined && !isBoundedNonEmptyString(kind.fileId, 64)) return false;
       if (kind.mimeType !== undefined && !isBoundedNonEmptyString(kind.mimeType, 128)) return false;
@@ -223,6 +229,22 @@ function isValidMessageKind(kind: unknown): kind is Message['kind'] {
   }
 }
 
+export function isValidReplyReference(raw: unknown): raw is ReplyReference {
+  if (!isPlainObject(raw)) return false;
+  if (!isBoundedNonEmptyString(raw.messageId, 128)) return false;
+  if (typeof raw.preview !== 'string' || raw.preview.length > 240) return false;
+  if (raw.authorName !== undefined && !isBoundedNonEmptyString(raw.authorName, MAX_NAME_LENGTH)) {
+    return false;
+  }
+  if (
+    raw.timestampMs !== undefined &&
+    (typeof raw.timestampMs !== 'number' || !Number.isFinite(raw.timestampMs) || raw.timestampMs < 0)
+  ) {
+    return false;
+  }
+  return true;
+}
+
 export function isValidLanWireMessage(obj: unknown): obj is LanWireMessage {
   if (!isPlainObject(obj)) return false;
   if ('body' in obj) return false;
@@ -250,7 +272,8 @@ export function isValidLanWireMessage(obj: unknown): obj is LanWireMessage {
     !isHexString(m.ciphertextHex) ||
     typeof m.signatureHex !== 'string' ||
     m.signatureHex.length === 0 ||
-    m.signatureHex.length > MAX_SIGNATURE_HEX_CHARS
+    m.signatureHex.length > MAX_SIGNATURE_HEX_CHARS ||
+    (m.replyTo !== undefined && !isValidReplyReference(m.replyTo))
   ) {
     return false;
   }
@@ -458,6 +481,25 @@ export type LanWirePacket =
       targetId: AuthorId;
       roomId: RoomId;
       currentEpoch?: Epoch;
+      memberLogVersion?: number;
+    }
+  | {
+      type: 'member_log_sync';
+      senderId: AuthorId;
+      targetId?: AuthorId;
+      roomId: RoomId;
+      fromVersion: number;
+      entries: MemberLogEntry[];
+    }
+  | {
+      type: 'history_share';
+      senderId: AuthorId;
+      targetId: AuthorId;
+      roomId: RoomId;
+      sharedCount: number;
+      wrappedKey: WrappedSecret;
+      ciphertextHex: string;
+      signatureHex: string;
     }
   | {
       type: 'message_ack';
@@ -579,6 +621,8 @@ export type LanWirePacket =
       expiresAtMs: number;
       /** Owner's signature over the canonical delegation payload. */
       signatureHex: string;
+      /** Owner-wrapped room daily-code secret encrypted strictly to the Admin's public key. */
+      wrappedAdminSecret?: WrappedSecret;
       epoch: Epoch;
     }
   | {
@@ -668,6 +712,9 @@ export interface BrowserLanPacketGuard {
 export interface BrowserLanMeshOptions {
   guard?: BrowserLanPacketGuard;
   onRejected?: (reason: string, meta?: IncomingPacketMeta) => void;
+  onVerifiedMessage?: (msg: VerifiedRustMessage) => void;
+  onUnknownSenderNeedsLogSync?: (roomId: string, senderId: string) => void;
+  onRustRejected?: (reason: string, roomId?: string | null, senderId?: string | null) => void;
 }
 
 export interface LanTransportOutcome {
@@ -738,44 +785,44 @@ export class BrowserLanMesh {
     }
 
     if (isTauriRuntime()) {
-      void subscribeNativeLanPackets((parsed, sourceAddr) => {
+      void subscribeNativeVerifiedEvents((evt) => {
         if (this.closed) return;
-        handleIncoming(parsed, { sourceAddr, transport: 'udp' });
-      }).then((unlisten) => {
-        if (this.closed) {
-          try {
-            void Promise.resolve(unlisten?.()).catch(() => {});
-          } catch {
-            // ignore unmount/cleanup errors when WebView listener is already gone
-          }
-        } else {
-          this.nativeUnlisten = unlisten;
+        if (evt.kind === 'message') {
+          options?.onVerifiedMessage?.(evt);
+          return;
         }
-      });
-
-      void subscribeNativeBulkPackets((parsed, sourceAddr) => {
-        if (this.closed) return;
-        handleIncoming(parsed, { sourceAddr, transport: 'tcp' });
-      }).then((unlisten) => {
-        if (this.closed) {
-          try {
-            void Promise.resolve(unlisten?.()).catch(() => {});
-          } catch {
-            // ignore unmount/cleanup errors when WebView listener is already gone
-          }
-        } else {
-          this.bulkTcpUnlisten = unlisten;
+        if (evt.kind === 'unknown_sender_needs_log_sync') {
+          options?.onUnknownSenderNeedsLogSync?.(evt.roomId, evt.senderId);
+          return;
         }
-      });
-
-      void subscribeNativeP2pPackets((parsed, p2pMeta) => {
-        if (this.closed) return;
-        handleIncoming(parsed, {
-          sourceAddr: p2pMeta.sourceAddr,
-          transport: p2pMeta.pathKind === 'external_relay' || p2pMeta.pathKind === 'peer_relay' ? 'p2p_relay' : 'p2p_direct',
-          endpointId: p2pMeta.senderEndpointId,
-          pathKind: p2pMeta.pathKind,
-        });
+        if (evt.kind === 'rejected') {
+          options?.onRustRejected?.(evt.reason, evt.roomId, evt.senderId);
+          return;
+        }
+        if (evt.kind === 'control') {
+          try {
+            const parsed = JSON.parse(evt.packetJson) as { type?: unknown };
+            // Never accept an unverified raw `data` packet over the control branch.
+            if (parsed && typeof parsed === 'object' && parsed.type === 'data') {
+              return;
+            }
+            const meta: IncomingPacketMeta = {
+              sourceAddr: evt.sourceAddr,
+              transport: evt.senderEndpointId
+                ? evt.pathKind === 'external_relay' || evt.pathKind === 'peer_relay'
+                  ? 'p2p_relay'
+                  : 'p2p_direct'
+                : evt.lane === 'bulk'
+                  ? 'tcp'
+                  : 'udp',
+              ...(evt.senderEndpointId ? { endpointId: evt.senderEndpointId } : {}),
+              pathKind: evt.pathKind,
+            };
+            handleIncoming(parsed, meta);
+          } catch {
+            this.onRejected?.('malformed');
+          }
+        }
       }).then((unlisten) => {
         if (this.closed) {
           try {
@@ -784,7 +831,7 @@ export class BrowserLanMesh {
             // ignore cleanup errors
           }
         } else {
-          this.p2pUnlisten = unlisten;
+          this.nativeUnlisten = unlisten;
         }
       });
     }
@@ -1328,7 +1375,34 @@ export function validateLanWirePacket(
         isBoundedNonEmptyString(pkt.targetId, MAX_ID_LENGTH) &&
         isBoundedNonEmptyString(pkt.roomId, MAX_ID_LENGTH) &&
         (pkt.currentEpoch === undefined ||
-          (Number.isSafeInteger(pkt.currentEpoch) && pkt.currentEpoch > 0))
+          (Number.isSafeInteger(pkt.currentEpoch) && pkt.currentEpoch > 0)) &&
+        (pkt.memberLogVersion === undefined ||
+          (Number.isSafeInteger(pkt.memberLogVersion) && pkt.memberLogVersion >= 0))
+      );
+    case 'member_log_sync':
+      return (
+        isBoundedNonEmptyString(pkt.senderId, MAX_ID_LENGTH) &&
+        (pkt.targetId === undefined || isBoundedNonEmptyString(pkt.targetId, MAX_ID_LENGTH)) &&
+        isBoundedNonEmptyString(pkt.roomId, MAX_ID_LENGTH) &&
+        Number.isSafeInteger(pkt.fromVersion) &&
+        pkt.fromVersion >= 1 &&
+        Array.isArray(pkt.entries) &&
+        pkt.entries.length <= MAX_MEMBER_LOG_SYNC_ENTRIES &&
+        pkt.entries.every((e) => isValidMemberLogEntryShape(e) && e.roomId === pkt.roomId)
+      );
+    case 'history_share':
+      return (
+        isBoundedNonEmptyString(pkt.senderId, MAX_ID_LENGTH) &&
+        isBoundedNonEmptyString(pkt.targetId, MAX_ID_LENGTH) &&
+        pkt.senderId !== pkt.targetId &&
+        isBoundedNonEmptyString(pkt.roomId, MAX_ID_LENGTH) &&
+        Number.isSafeInteger(pkt.sharedCount) &&
+        pkt.sharedCount >= 1 &&
+        pkt.sharedCount <= 100 &&
+        validateWrappedSecret(pkt.wrappedKey) &&
+        isHexString(pkt.ciphertextHex) &&
+        pkt.ciphertextHex.length <= 2 * 1024 * 1024 &&
+        isValidEcdsaSignatureHex(pkt.signatureHex)
       );
     case 'message_ack':
       return (
@@ -1536,7 +1610,8 @@ export function validateLanWirePacket(
         pkt.expiresAtMs >= 0 &&
         Number.isSafeInteger(pkt.epoch) &&
         pkt.epoch > 0 &&
-        isValidEcdsaSignatureHex(pkt.signatureHex)
+        isValidEcdsaSignatureHex(pkt.signatureHex) &&
+        (pkt.wrappedAdminSecret === undefined || validateWrappedSecret(pkt.wrappedAdminSecret))
       );
     case 'admin_action':
       return (
@@ -1681,6 +1756,7 @@ function isValidMember(value: unknown): value is Member {
       member.presence === 'reconnecting') &&
     (member.lanIp === undefined ||
       (typeof member.lanIp === 'string' && member.lanIp.length <= 128)) &&
+    (member.slot === undefined || isValidMemberSlot(member.slot)) &&
     (member.publicKeyJwk === undefined || isValidEcP256PublicJwk(member.publicKeyJwk))
   );
 }
@@ -1726,6 +1802,8 @@ function isValidRoomJoinMetadata(value: unknown): value is RoomJoinMetadata {
     !isBoundedNonEmptyString(meta.ownerId, MAX_ID_LENGTH) ||
     !Number.isSafeInteger(meta.currentEpoch) ||
     (meta.currentEpoch as number) <= 0 ||
+    (meta.nextMemberSlot !== undefined &&
+      (!Number.isSafeInteger(meta.nextMemberSlot) || (meta.nextMemberSlot as number) <= 0)) ||
     typeof meta.createdAtMs !== 'number' ||
     !Number.isFinite(meta.createdAtMs) ||
     meta.createdAtMs < 0 ||
@@ -1754,6 +1832,17 @@ function isValidRoomJoinMetadata(value: unknown): value is RoomJoinMetadata {
   ) {
     return false;
   }
+  if (
+    meta.memberLog !== undefined &&
+    (!Array.isArray(meta.memberLog) ||
+      meta.memberLog.length > MAX_MEMBER_LOG_SYNC_ENTRIES * 8 ||
+      !meta.memberLog.every((e) => isValidMemberLogEntryShape(e) && e.roomId === meta.roomId))
+  ) {
+    return false;
+  }
+  if (meta.allowHistoryOnJoin !== undefined && typeof meta.allowHistoryOnJoin !== 'boolean') {
+    return false;
+  }
   const owner = members[meta.ownerId] as Member | undefined;
   return (
     !!owner &&
@@ -1776,6 +1865,7 @@ export function messageToWireMessage(msg: Message): LanWireMessage {
     sequence: msg.sequence,
     hlc: msg.hlc,
     kind: msg.kind,
+    ...(msg.replyTo ? { replyTo: msg.replyTo } : {}),
     ciphertextHex: msg.ciphertextHex,
     signatureHex: msg.signatureHex,
   };
@@ -1795,6 +1885,7 @@ export function wireMessageToMessage(wireMsg: LanWireMessage, decryptedBody: str
     hlc: wireMsg.hlc,
     kind: wireMsg.kind,
     body: decryptedBody,
+    ...(wireMsg.replyTo ? { replyTo: wireMsg.replyTo } : {}),
     ciphertextHex: wireMsg.ciphertextHex,
     signatureHex: wireMsg.signatureHex,
     verified: true,

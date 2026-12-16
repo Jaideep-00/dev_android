@@ -8,15 +8,17 @@ import {
   FileCode2,
   KeyRound,
   Pin,
+  Reply,
   RotateCw,
   ShieldCheck,
   X,
 } from 'lucide-react';
 import { formatHlcTime } from '../engine/clock';
+import { computeShortMemberFingerprintSync } from '../engine/crypto';
 import { MAX_AUTO_RETRY_ATTEMPTS } from '../engine/delivery';
 import type { TransferProgressView } from '../engine/fileTransfer';
 import { formatBytes, formatEta, formatTransferSpeed } from '../engine/safety';
-import type { MemberRole, Message } from '../engine/types';
+import type { MemberRole, MemberSlot, Message, ReplyReference } from '../engine/types';
 import { PeerAvatar } from './PeerAvatar';
 
 interface MessageLineProps {
@@ -27,6 +29,8 @@ interface MessageLineProps {
   hasGapBefore: boolean;
   highlightQuery?: string;
   authorRole?: MemberRole;
+  authorSlot?: MemberSlot;
+  authorPublicKeyJwk?: JsonWebKey;
   transferProgress?: TransferProgressView | null;
   canReviewLab?: boolean;
   labSubmissionStatus?: 'submitted' | 'reviewed';
@@ -37,6 +41,9 @@ interface MessageLineProps {
   onResumeFile?: (msg: Message) => void;
   onRetryMessage?: (msg: Message) => void;
   onReviewLabSubmission?: (msg: Message) => void;
+  onReplyMessage?: (msg: Message) => void;
+  onJumpToReply?: (replyTo: ReplyReference) => void;
+  isReplyTargetHighlighted?: boolean;
   isPinnedTask: boolean;
   onTogglePinnedTask: () => void;
   isPinnedMessage: boolean;
@@ -70,6 +77,8 @@ export function MessageLine({
   hasGapBefore,
   highlightQuery,
   authorRole,
+  authorSlot,
+  authorPublicKeyJwk,
   transferProgress = null,
   canReviewLab = false,
   labSubmissionStatus,
@@ -80,6 +89,9 @@ export function MessageLine({
   onResumeFile,
   onRetryMessage,
   onReviewLabSubmission,
+  onReplyMessage,
+  onJumpToReply,
+  isReplyTargetHighlighted = false,
   isPinnedTask,
   onTogglePinnedTask,
   isPinnedMessage,
@@ -499,8 +511,54 @@ export function MessageLine({
     );
   };
 
+  const renderReplyQuote = () => {
+    if (!msg.replyTo) return null;
+    const ref = msg.replyTo;
+    return (
+      <button
+        type="button"
+        onClick={(e) => {
+          e.stopPropagation();
+          onJumpToReply?.(ref);
+        }}
+        title="Jump to original message (quoted preview is an unverified display hint)"
+        className="w-full text-left mb-2 px-2.5 py-1.5 rounded-[7px] border-l-2 cursor-pointer transition-opacity hover:opacity-90"
+        style={{
+          backgroundColor: isSelf ? 'rgba(255,255,255,0.12)' : 'var(--surface)',
+          borderLeftColor: isSelf ? '#FFFFFF' : 'var(--accent-fill)',
+          color: isSelf ? 'rgba(255,255,255,0.92)' : 'var(--text)',
+        }}
+      >
+        <div
+          className="text-[11px] font-semibold truncate"
+          style={{ color: isSelf ? '#FFFFFF' : 'var(--accent-text)' }}
+        >
+          {ref.authorName || 'Message'}
+        </div>
+        <div
+          className="text-[11px] truncate opacity-85"
+          style={{ color: isSelf ? 'rgba(255,255,255,0.82)' : 'var(--muted)' }}
+        >
+          {ref.preview || '(empty message)'}
+        </div>
+      </button>
+    );
+  };
+
   const renderActionButtons = () => (
-    <div className="inline-flex items-center gap-1 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
+    <div className="inline-flex items-center gap-1 opacity-75 md:opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
+      {onReplyMessage && (
+        <button
+          type="button"
+          onClick={() => onReplyMessage(msg)}
+          title="Reply to message"
+          aria-label="Reply to message"
+          className="p-1 rounded-[5px] hover:bg-[var(--raised)] cursor-pointer"
+          style={{ color: 'var(--muted)' }}
+        >
+          <Reply className="w-3 h-3" />
+        </button>
+      )}
       <button
         type="button"
         onClick={onTogglePinnedMessage}
@@ -661,7 +719,9 @@ export function MessageLine({
       {isSelf ? (
         <article
           id={`message-${msg.id}`}
-          className="group px-3 md:px-6 py-1.5 flex flex-col items-end"
+          className={`group px-3 md:px-6 py-1.5 flex flex-col items-end rounded-[10px] transition-all ${
+            isReplyTargetHighlighted ? 'ring-2 ring-[var(--accent-fill)]' : ''
+          }`}
         >
           <div className="flex items-center gap-2 max-w-[78%]">
             {renderActionButtons()}
@@ -672,6 +732,7 @@ export function MessageLine({
                 color: 'var(--bubble-out-text)',
               }}
             >
+              {renderReplyQuote()}
               {renderMessageContent()}
             </div>
           </div>
@@ -704,31 +765,48 @@ export function MessageLine({
       ) : (
         <article
           id={`message-${msg.id}`}
-          className="group px-3 md:px-6 py-1.5 flex items-start gap-3"
+          className={`group px-3 md:px-6 py-1.5 flex items-start gap-3 rounded-[10px] transition-all ${
+            isReplyTargetHighlighted ? 'ring-2 ring-[var(--accent-fill)]' : ''
+          }`}
         >
           <div className="pt-0.5">
             <PeerAvatar id={msg.authorId} name={msg.authorName} size="md" />
           </div>
 
           <div className="min-w-0 flex-1 flex flex-col items-start">
-            <div className="flex items-center gap-2 mb-1">
+            <div className="flex flex-wrap items-center gap-2 mb-1">
               <span
                 className="font-semibold text-[13px]"
                 style={{ color: 'var(--text)' }}
-                title={`${msg.authorName} (${msg.authorId.slice(0, 8)})`}
+                title={`${msg.authorName} · ${computeShortMemberFingerprintSync({
+                  publicKeyJwk: authorPublicKeyJwk,
+                  authorId: msg.authorId,
+                })} (${msg.authorId.slice(0, 8)})`}
               >
                 {msg.authorName}
               </span>
-              {(authorRole === 'owner' || authorRole === 'teacher') && (
+              <span
+                className="font-mono text-[10.5px]"
+                style={{ color: 'var(--muted)' }}
+                title="Public-key fingerprint"
+              >
+                ·{' '}
+                {computeShortMemberFingerprintSync({
+                  publicKeyJwk: authorPublicKeyJwk,
+                  authorId: msg.authorId,
+                })}
+                {authorSlot ? ` · #${authorSlot}` : ''}
+              </span>
+              {(authorRole === 'owner' || authorRole === 'admin' || authorRole === 'teacher') && (
                 <span
                   className="text-[10px] font-medium px-1.5 py-0.5 rounded-[4px] border"
                   style={{
                     borderColor: 'var(--border)',
-                    color: 'var(--muted)',
+                    color: authorRole === 'owner' || authorRole === 'admin' ? 'var(--accent-text)' : 'var(--muted)',
                     backgroundColor: 'var(--surface)',
                   }}
                 >
-                  {authorRole === 'owner' ? 'Owner' : 'Teacher'}
+                  {authorRole === 'owner' ? 'Host' : authorRole === 'admin' ? 'Admin' : 'Teacher'}
                 </span>
               )}
               <button
@@ -751,6 +829,7 @@ export function MessageLine({
                 color: 'var(--text)',
               }}
             >
+              {renderReplyQuote()}
               {renderMessageContent()}
             </div>
 

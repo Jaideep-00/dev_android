@@ -46,6 +46,17 @@ pub struct FtsSearchHit {
     pub body: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpooledVerifiedRecord {
+    pub spool_id: String,
+    pub room_id: String,
+    pub message_id: String,
+    pub author_id: String,
+    pub verified_json: String,
+    pub received_at_ms: i64,
+}
+
 fn encode_protected_payload(author_name: &str, body: &str) -> Result<Vec<u8>, StoreError> {
     let author_bytes = author_name.as_bytes();
     let author_len = u32::try_from(author_bytes.len()).map_err(|_| StoreError::InvalidPayload)?;
@@ -147,6 +158,27 @@ impl LocalStore {
 
             CREATE INDEX IF NOT EXISTS idx_protected_message_room
                 ON protected_message_index(room_id);
+
+            CREATE TABLE IF NOT EXISTS verified_message_spool (
+                spool_id TEXT PRIMARY KEY,
+                room_id TEXT NOT NULL,
+                message_id TEXT NOT NULL UNIQUE,
+                author_id TEXT NOT NULL,
+                protected_payload BLOB NOT NULL,
+                received_at_ms INTEGER NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_spool_room
+                ON verified_message_spool(room_id);
+
+            CREATE TABLE IF NOT EXISTS seen_message_ids (
+                dedup_key TEXT PRIMARY KEY,
+                room_id TEXT NOT NULL,
+                first_seen_ms INTEGER NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_seen_room
+                ON seen_message_ids(room_id);
             "#,
         )?;
 
@@ -410,6 +442,14 @@ impl LocalStore {
             "DELETE FROM protected_message_index WHERE room_id = ?1",
             params![room_id],
         )?;
+        self.conn.execute(
+            "DELETE FROM verified_message_spool WHERE room_id = ?1",
+            params![room_id],
+        )?;
+        self.conn.execute(
+            "DELETE FROM seen_message_ids WHERE room_id = ?1",
+            params![room_id],
+        )?;
         self.fts_conn.execute(
             "DELETE FROM messages_fts WHERE room_id = ?1",
             params![room_id],
@@ -422,12 +462,153 @@ impl LocalStore {
             r#"
             DELETE FROM workspace_state;
             DELETE FROM protected_message_index;
+            DELETE FROM verified_message_spool;
+            DELETE FROM seen_message_ids;
             PRAGMA wal_checkpoint(TRUNCATE);
             VACUUM;
             "#,
         )?;
         self.fts_conn.execute_batch("DELETE FROM messages_fts;")?;
         Ok(())
+    }
+
+    /// Checks whether `(sender_id, message_id)` has already been verified/seen for `room_id`.
+    pub fn has_seen_message(
+        &self,
+        room_id: &str,
+        sender_id: &str,
+        message_id: &str,
+    ) -> Result<bool, StoreError> {
+        let dedup_key = format!("{room_id}:{sender_id}:{message_id}");
+        let found: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM seen_message_ids WHERE dedup_key = ?1",
+                params![dedup_key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
+    }
+
+    /// Persistently records `(sender_id, message_id)` for duplicate/replay detection across restarts.
+    /// Returns `Ok(true)` if newly inserted, `Ok(false)` if it had already been recorded.
+    pub fn record_seen_message(
+        &self,
+        room_id: &str,
+        sender_id: &str,
+        message_id: &str,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        if room_id.is_empty()
+            || room_id.len() > MAX_INDEX_ID_BYTES
+            || sender_id.is_empty()
+            || sender_id.len() > MAX_INDEX_AUTHOR_BYTES
+            || message_id.is_empty()
+            || message_id.len() > MAX_INDEX_ID_BYTES
+        {
+            return Err(StoreError::InvalidInput("seen_message_id field out of bounds"));
+        }
+        let dedup_key = format!("{room_id}:{sender_id}:{message_id}");
+        let inserted = self.conn.execute(
+            "INSERT OR IGNORE INTO seen_message_ids (dedup_key, room_id, first_seen_ms) VALUES (?1, ?2, ?3)",
+            params![dedup_key, room_id, now_ms],
+        )?;
+        Ok(inserted > 0)
+    }
+
+    /// Persists an encrypted verified-but-unacknowledged incoming message to the local spool.
+    /// Returns `Ok(true)` if newly spooled, `Ok(false)` if already present.
+    pub fn spool_verified_message(
+        &self,
+        spool_id: &str,
+        room_id: &str,
+        message_id: &str,
+        author_id: &str,
+        verified_json: &str,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        if spool_id.is_empty()
+            || spool_id.len() > MAX_INDEX_ID_BYTES
+            || room_id.is_empty()
+            || room_id.len() > MAX_INDEX_ID_BYTES
+            || message_id.is_empty()
+            || message_id.len() > MAX_INDEX_ID_BYTES
+            || author_id.is_empty()
+            || author_id.len() > MAX_INDEX_AUTHOR_BYTES
+            || verified_json.is_empty()
+            || verified_json.len() > 256 * 1024
+        {
+            return Err(StoreError::InvalidInput("spool entry field out of bounds"));
+        }
+        let protected = self.vault.protect(verified_json.as_bytes())?;
+        let inserted = self.conn.execute(
+            r#"
+            INSERT OR IGNORE INTO verified_message_spool
+                (spool_id, room_id, message_id, author_id, protected_payload, received_at_ms)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            "#,
+            params![spool_id, room_id, message_id, author_id, protected, now_ms],
+        )?;
+        Ok(inserted > 0)
+    }
+
+    /// Loads encrypted spooled messages that were verified before shutdown/crash and not yet ACKed.
+    pub fn load_spooled_messages(&self, limit: usize) -> Result<Vec<SpooledVerifiedRecord>, StoreError> {
+        let capped = limit.clamp(1, 512) as i64;
+        let mut stmt = self.conn.prepare(
+            r#"
+            SELECT spool_id, room_id, message_id, author_id, protected_payload, received_at_ms
+            FROM verified_message_spool
+            ORDER BY received_at_ms ASC
+            LIMIT ?1
+            "#,
+        )?;
+        let rows = stmt.query_map(params![capped], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, Vec<u8>>(4)?,
+                row.get::<_, i64>(5)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (spool_id, room_id, message_id, author_id, blob, received_at_ms) = row?;
+            let raw = match self.vault.unprotect(&blob) {
+                Ok(b) => b,
+                Err(err @ devchat_crypto::CryptoError::UnsupportedPlatform) => {
+                    return Err(StoreError::Crypto(err));
+                }
+                Err(_) => continue,
+            };
+            let Ok(verified_json) = String::from_utf8(raw) else {
+                continue;
+            };
+            out.push(SpooledVerifiedRecord {
+                spool_id,
+                room_id,
+                message_id,
+                author_id,
+                verified_json,
+                received_at_ms,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Removes a spooled entry strictly after the application confirms durable local persistence.
+    pub fn ack_spooled_message(&self, spool_id: &str) -> Result<bool, StoreError> {
+        if spool_id.is_empty() || spool_id.len() > MAX_INDEX_ID_BYTES {
+            return Err(StoreError::InvalidInput("spool id out of bounds"));
+        }
+        let deleted = self.conn.execute(
+            "DELETE FROM verified_message_spool WHERE spool_id = ?1",
+            params![spool_id],
+        )?;
+        Ok(deleted > 0)
     }
 }
 
@@ -829,7 +1010,7 @@ mod tests {
 
     #[test]
     fn supports_pluggable_cross_platform_vault() {
-        let vault = Arc::new(XorTestVault);
+        let vault: Arc<dyn SecretVault> = Arc::new(XorTestVault);
         let store = LocalStore::open_in_memory_with_vault(vault).unwrap();
         store
             .save_workspace_json(r#"{"platform":"android-ready"}"#, 1234)
@@ -843,5 +1024,45 @@ mod tests {
             .unwrap();
         let hits = store.search_room_fts("r1", "Keystore", 10).unwrap();
         assert_eq!(hits.len(), 1);
+    }
+
+    #[test]
+    fn spool_and_seen_dedup_survive_restart_until_acknowledged() {
+        let db_path = unique_temp_db_path("spool_restart");
+        let vault: Arc<dyn SecretVault> = Arc::new(XorTestVault);
+
+        {
+            let store = LocalStore::open_with_vault(&db_path, Arc::clone(&vault)).unwrap();
+            assert!(store.record_seen_message("r1", "a1", "a1:1", 1000).unwrap());
+            assert!(!store.record_seen_message("r1", "a1", "a1:1", 1001).unwrap());
+            assert!(
+                store
+                    .spool_verified_message("sp-1", "r1", "a1:1", "a1", r#"{"body":"hello"}"#, 1000)
+                    .unwrap()
+            );
+            // Duplicate spool is harmless / idempotent.
+            assert!(
+                !store
+                    .spool_verified_message("sp-1b", "r1", "a1:1", "a1", r#"{"body":"hello"}"#, 1001)
+                    .unwrap()
+            );
+        }
+
+        // Reopen DB (simulates app restart before persistence completed)
+        {
+            let store = LocalStore::open_with_vault(&db_path, Arc::clone(&vault)).unwrap();
+            assert!(store.has_seen_message("r1", "a1", "a1:1").unwrap());
+            let spooled = store.load_spooled_messages(10).unwrap();
+            assert_eq!(spooled.len(), 1);
+            assert_eq!(spooled[0].spool_id, "sp-1");
+            assert_eq!(spooled[0].verified_json, r#"{"body":"hello"}"#);
+
+            assert!(store.ack_spooled_message("sp-1").unwrap());
+            assert!(store.load_spooled_messages(10).unwrap().is_empty());
+        }
+
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(db_path.with_extension("db-wal"));
+        let _ = std::fs::remove_file(db_path.with_extension("db-shm"));
     }
 }

@@ -3,6 +3,7 @@ pub mod p2p;
 pub mod peer_relay;
 pub mod signaling;
 pub mod transport;
+pub mod verifier;
 
 use devchat_core::safety::select_lan_interface;
 use devchat_core::types::NetworkInterfaceCandidate;

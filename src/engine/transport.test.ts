@@ -5,6 +5,7 @@ import {
   computeEffectivePresenceTimeouts,
   computeRetryDelayWithJitter,
   formatConnectionStateLabel,
+  formatShortConnectionStatus,
 } from './transport';
 import { NetworkPacketGuard } from './packetSecurity';
 import { MAX_BULK_TCP_PACKET_BYTES } from './lanChannel';
@@ -64,6 +65,59 @@ describe('transport - adaptive resource budgets, retry backoff, and P2P guard co
         reconnectAttempts: 2,
       }),
     ).toBe('Offline (Relay unreachable)');
+
+    expect(formatShortConnectionStatus(null, undefined, false).label).toBe('Offline');
+    expect(
+      formatShortConnectionStatus(
+        {
+          authorId: 'a',
+          state: 'direct_connection',
+          activePath: 'lan_direct',
+          updatedAtMs: 10,
+          reconnectAttempts: 0,
+        },
+        'connected',
+        false,
+      ).label,
+    ).toBe('LAN direct');
+    expect(
+      formatShortConnectionStatus(
+        {
+          authorId: 'a',
+          state: 'direct_connection',
+          activePath: 'direct_ipv4',
+          updatedAtMs: 10,
+          reconnectAttempts: 0,
+        },
+        'connected',
+        false,
+      ).label,
+    ).toBe('Direct P2P');
+    expect(
+      formatShortConnectionStatus(
+        {
+          authorId: 'a',
+          state: 'external_relay',
+          activePath: 'external_relay',
+          updatedAtMs: 10,
+          reconnectAttempts: 0,
+        },
+        'connected',
+        false,
+      ).label,
+    ).toBe('TURN relay');
+    expect(
+      formatShortConnectionStatus(
+        {
+          authorId: 'a',
+          state: 'unreachable',
+          updatedAtMs: 10,
+          reconnectAttempts: 1,
+        },
+        'offline',
+        false,
+      ).label,
+    ).toBe('Unreachable');
   });
 
   it('permits 128 KiB bulk file chunks over encrypted P2P direct/relay links while rejecting oversized frames', () => {
