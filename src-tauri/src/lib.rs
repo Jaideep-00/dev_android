@@ -431,12 +431,23 @@ fn with_store<T>(
 }
 
 fn redacted_db_filename(db_path: &Path) -> String {
-    db_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("devchat.db")
-        .to_string()
+    let raw = db_path.to_string_lossy();
+    let trimmed = raw.trim().trim_end_matches(|c| c == '/' || c == '\\');
+    if trimmed.is_empty() {
+        return "devchat.db".to_string();
+    }
+    let candidate = trimmed
+        .rsplit(|c| c == '/' || c == '\\')
+        .next()
+        .unwrap_or("");
+    if candidate.is_empty()
+        || (candidate.len() == 2
+            && candidate.as_bytes()[0].is_ascii_alphabetic()
+            && candidate.as_bytes()[1] == b':')
+    {
+        return "devchat.db".to_string();
+    }
+    candidate.to_string()
 }
 
 fn validate_identifier(raw: &str, label: &str) -> Result<(), String> {
@@ -2068,12 +2079,13 @@ fn quarantine_dir_from_state(state: &State<'_, AppState>) -> Result<PathBuf, Str
     Ok(parent.join("quarantine"))
 }
 
-fn store_quarantined_bytes_in_dir(
+fn store_quarantined_bytes_with_vault(
     quarantine_dir: &Path,
     file_id: &str,
     expected_sha256_hex: &str,
     sanitized_filename: &str,
     bytes: &[u8],
+    vault: &dyn devchat_crypto::vault::SecretVault,
 ) -> Result<PathBuf, String> {
     if bytes.is_empty() || bytes.len() > MAX_SAF_EXPORT_BYTES {
         return Err("Quarantine payload size is empty or exceeds 100 MiB limit.".to_string());
@@ -2095,7 +2107,6 @@ fn store_quarantined_bytes_in_dir(
         return Err("Quarantine SHA-256 integrity mismatch.".to_string());
     }
     let target = quarantine_resolve_safe_path(quarantine_dir, file_id)?;
-    let vault = platform_default_vault();
     let sealed = vault
         .protect(bytes)
         .map_err(|e| format!("Failed to seal quarantined file: {e}"))?;
@@ -2108,13 +2119,13 @@ fn store_quarantined_bytes_in_dir(
     Ok(target)
 }
 
-fn load_quarantined_bytes_in_dir(
+fn load_quarantined_bytes_with_vault(
     quarantine_dir: &Path,
     file_id: &str,
+    vault: &dyn devchat_crypto::vault::SecretVault,
 ) -> Result<Vec<u8>, String> {
     let target = quarantine_resolve_safe_path(quarantine_dir, file_id)?;
     let sealed = std::fs::read(&target).map_err(|e| format!("Quarantined file not found: {e}"))?;
-    let vault = platform_default_vault();
     let plain = vault
         .unprotect(&sealed)
         .map_err(|e| format!("Failed to unseal quarantined file: {e}"))?;
@@ -2122,6 +2133,32 @@ fn load_quarantined_bytes_in_dir(
         return Err(format!("Blocked executable payload detected in quarantine ({kind})."));
     }
     Ok(plain)
+}
+
+fn store_quarantined_bytes_in_dir(
+    quarantine_dir: &Path,
+    file_id: &str,
+    expected_sha256_hex: &str,
+    sanitized_filename: &str,
+    bytes: &[u8],
+) -> Result<PathBuf, String> {
+    let vault = platform_default_vault();
+    store_quarantined_bytes_with_vault(
+        quarantine_dir,
+        file_id,
+        expected_sha256_hex,
+        sanitized_filename,
+        bytes,
+        vault.as_ref(),
+    )
+}
+
+fn load_quarantined_bytes_in_dir(
+    quarantine_dir: &Path,
+    file_id: &str,
+) -> Result<Vec<u8>, String> {
+    let vault = platform_default_vault();
+    load_quarantined_bytes_with_vault(quarantine_dir, file_id, vault.as_ref())
 }
 
 #[tauri::command]
@@ -2527,10 +2564,81 @@ pub fn run() {
 mod tests {
     use super::*;
 
+    struct TestAeadVault {
+        key_base64: String,
+        deleted: std::sync::atomic::AtomicBool,
+    }
+
+    impl TestAeadVault {
+        fn random() -> Self {
+            Self {
+                key_base64: devchat_crypto::generate_room_key_base64(),
+                deleted: std::sync::atomic::AtomicBool::new(false),
+            }
+        }
+
+        fn delete_key(&self) {
+            self.deleted.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        fn is_deleted(&self) -> bool {
+            self.deleted.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl devchat_crypto::vault::SecretVault for TestAeadVault {
+        fn backend_name(&self) -> &'static str {
+            "test-xchacha20-poly1305"
+        }
+
+        fn is_os_backed(&self) -> bool {
+            false
+        }
+
+        fn protect(&self, plaintext: &[u8]) -> Result<Vec<u8>, devchat_crypto::CryptoError> {
+            if self.is_deleted() {
+                return Err(devchat_crypto::CryptoError::InvalidKey);
+            }
+            let ct = devchat_crypto::encrypt_room_payload(
+                &self.key_base64,
+                b"devchat-test-aead-vault-v1",
+                plaintext,
+            )?;
+            Ok(ct.into_bytes())
+        }
+
+        fn unprotect(&self, ciphertext: &[u8]) -> Result<Vec<u8>, devchat_crypto::CryptoError> {
+            if self.is_deleted() {
+                return Err(devchat_crypto::CryptoError::DecryptionFailed);
+            }
+            let hex_str = std::str::from_utf8(ciphertext)
+                .map_err(|_| devchat_crypto::CryptoError::DecryptionFailed)?;
+            devchat_crypto::decrypt_room_payload(
+                &self.key_base64,
+                b"devchat-test-aead-vault-v1",
+                hex_str,
+            )
+        }
+    }
+
     #[test]
     fn redacts_full_db_path_to_filename() {
-        let p = PathBuf::from(r"C:\Users\secret_user\AppData\Local\DevChat\devchat.db");
-        assert_eq!(redacted_db_filename(&p), "devchat.db");
+        for (raw, expected) in [
+            (r"C:\Users\secret_user\AppData\Local\DevChat\devchat.db", "devchat.db"),
+            ("C:/Users/secret_user/AppData/Local/DevChat/devchat.db", "devchat.db"),
+            ("/home/user/.local/share/devchat/devchat.db", "devchat.db"),
+            ("devchat.db", "devchat.db"),
+            ("", "devchat.db"),
+            (r"C:\Users\secret_user\AppData\Local\DevChat\devchat.db\", "devchat.db"),
+            ("/home/user/.local/share/devchat/devchat.db/", "devchat.db"),
+            (r"C:\", "devchat.db"),
+            ("/", "devchat.db"),
+        ] {
+            let p = PathBuf::from(raw);
+            let redacted = redacted_db_filename(&p);
+            assert_eq!(redacted, expected, "input={raw}");
+            assert!(!redacted.contains('\\') && !redacted.contains('/'));
+        }
     }
 
     #[test]
@@ -2779,56 +2887,80 @@ mod tests {
         let payload = b"Safe documentation content for DevChat.".to_vec();
         let hash_hex = hex::encode(Sha256::digest(&payload));
 
-        assert!(store_quarantined_bytes_in_dir(
+        let test_vault = TestAeadVault::random();
+        let wrong_vault = TestAeadVault::random();
+
+        assert!(store_quarantined_bytes_with_vault(
             &qdir,
             "file_exec01",
             &hash_hex,
             "malware.exe",
-            &payload
+            &payload,
+            &test_vault,
         )
         .is_err());
 
         let fake_exe = b"MZ\x90\x00not_a_text_file".to_vec();
         let fake_hash = hex::encode(Sha256::digest(&fake_exe));
-        assert!(store_quarantined_bytes_in_dir(
+        assert!(store_quarantined_bytes_with_vault(
             &qdir,
             "file_mztest01",
             &fake_hash,
             "readme.txt",
-            &fake_exe
+            &fake_exe,
+            &test_vault,
         )
         .is_err());
 
-        assert!(store_quarantined_bytes_in_dir(
+        assert!(store_quarantined_bytes_with_vault(
             &qdir,
             "../evil",
             &hash_hex,
             "notes.txt",
-            &payload
+            &payload,
+            &test_vault,
         )
         .is_err());
 
-        assert!(store_quarantined_bytes_in_dir(
+        assert!(store_quarantined_bytes_with_vault(
             &qdir,
             "file_good0001",
             &"0".repeat(64),
             "notes.txt",
-            &payload
+            &payload,
+            &test_vault,
         )
         .is_err());
 
-        let stored_path = store_quarantined_bytes_in_dir(
+        let stored_path = store_quarantined_bytes_with_vault(
             &qdir,
             "file_good0001",
             &hash_hex,
             "../../notes.txt",
             &payload,
+            &test_vault,
         )
         .expect("store valid file into quarantine");
         assert!(stored_path.ends_with("file_good0001.qbin"));
-        let loaded =
-            load_quarantined_bytes_in_dir(&qdir, "file_good0001").expect("load unsealed file");
+        let loaded = load_quarantined_bytes_with_vault(&qdir, "file_good0001", &test_vault)
+            .expect("load unsealed file");
         assert_eq!(loaded, payload);
+
+        // Wrong AEAD key must fail cleanly.
+        assert!(load_quarantined_bytes_with_vault(&qdir, "file_good0001", &wrong_vault).is_err());
+
+        // Tampered ciphertext must fail authentication.
+        let original_sealed = std::fs::read(&stored_path).unwrap();
+        let mut tampered = original_sealed.clone();
+        let last = tampered.len() - 1;
+        tampered[last] = if tampered[last] == b'0' { b'1' } else { b'0' };
+        std::fs::write(&stored_path, &tampered).unwrap();
+        assert!(load_quarantined_bytes_with_vault(&qdir, "file_good0001", &test_vault).is_err());
+
+        // Truncated/corrupted payload must fail cleanly.
+        std::fs::write(&stored_path, b"corrupt").unwrap();
+        assert!(load_quarantined_bytes_with_vault(&qdir, "file_good0001", &test_vault).is_err());
+
         let _ = std::fs::remove_dir_all(&qdir);
     }
 
@@ -2996,7 +3128,11 @@ mod tests {
 
             let old_key = [11u8; 32];
             let new_key = [22u8; 32];
-            let init_store = LocalStore::open_in_memory().unwrap();
+            let active_vault = Arc::new(Mutex::new(Arc::new(TestAeadVault::random())));
+            let init_store = {
+                let v = Arc::clone(&*active_vault.lock().unwrap());
+                LocalStore::open_in_memory_with_vault(v).unwrap()
+            };
             init_store
                 .save_workspace_json(r#"{"identity":{"authorId":"old-a"}}"#, 1000)
                 .unwrap();
@@ -3028,6 +3164,7 @@ mod tests {
                 vault_error: &Mutex<Option<String>>,
                 reset_status: &Mutex<AccountResetStatus>,
                 active_mesh_key: &Arc<Mutex<Option<[u8; 32]>>>,
+                active_vault: &Arc<Mutex<Arc<TestAeadVault>>>,
                 new_key: [u8; 32],
                 fail_qdir: bool,
                 fail_keystore: bool,
@@ -3049,18 +3186,24 @@ mod tests {
                         Ok(())
                     }
                 };
+                let vault_del = Arc::clone(active_vault);
                 let mut del_ks = move || {
                     if fail_keystore {
                         Err("injected Keystore error".to_string())
                     } else {
+                        let mut guard = vault_del.lock().unwrap();
+                        guard.delete_key();
+                        *guard = Arc::new(TestAeadVault::random());
                         Ok(true)
                     }
                 };
+                let vault_open = Arc::clone(active_vault);
                 let mut open_st = move |_: &Path| {
                     if fail_reopen && !fail_keystore {
                         Err("injected storage reopen error".to_string())
                     } else {
-                        let s = LocalStore::open_in_memory().unwrap();
+                        let v = Arc::clone(&*vault_open.lock().unwrap());
+                        let s = LocalStore::open_in_memory_with_vault(v).unwrap();
                         if fail_keystore {
                             s.save_workspace_json(r#"{"identity":{"authorId":"old-a"}}"#, 1000)
                                 .unwrap();
@@ -3109,13 +3252,13 @@ mod tests {
             }
 
             // 1. Quarantine deletion fails -> old runtime untouched!
-            let e1 = invoke_stage(&db_path, &store, &verifier, &p2p_mesh_error, &p2p_secret_key, &vault_error, &reset_status, &active_mesh_key, new_key, true, false, false, false, false).await.unwrap_err();
+            let e1 = invoke_stage(&db_path, &store, &verifier, &p2p_mesh_error, &p2p_secret_key, &vault_error, &reset_status, &active_mesh_key, &active_vault, new_key, true, false, false, false, false).await.unwrap_err();
             assert!(e1.contains("quarantine_cleanup"));
             assert_eq!(*active_mesh_key.lock().unwrap(), Some(old_key));
             assert!(store.lock().unwrap().is_ok());
 
             // 2. Keystore deletion fails -> rolls back store AND old P2P mesh cleanly!
-            let e2 = invoke_stage(&db_path, &store, &verifier, &p2p_mesh_error, &p2p_secret_key, &vault_error, &reset_status, &active_mesh_key, new_key, false, true, false, false, false).await.unwrap_err();
+            let e2 = invoke_stage(&db_path, &store, &verifier, &p2p_mesh_error, &p2p_secret_key, &vault_error, &reset_status, &active_mesh_key, &active_vault, new_key, false, true, false, false, false).await.unwrap_err();
             assert!(e2.contains("keystore_delete"));
             assert_eq!(*active_mesh_key.lock().unwrap(), Some(old_key));
             assert!(store.lock().unwrap().as_ref().unwrap().load_workspace_json().unwrap().is_some());
@@ -3125,24 +3268,24 @@ mod tests {
             ));
 
             // 3. File deletion fails -> enters FailedRecoverable, wipes secret key cleanly!
-            let e3 = invoke_stage(&db_path, &store, &verifier, &p2p_mesh_error, &p2p_secret_key, &vault_error, &reset_status, &active_mesh_key, new_key, false, false, true, false, false).await.unwrap_err();
+            let e3 = invoke_stage(&db_path, &store, &verifier, &p2p_mesh_error, &p2p_secret_key, &vault_error, &reset_status, &active_mesh_key, &active_vault, new_key, false, false, true, false, false).await.unwrap_err();
             assert!(e3.contains("file_cleanup"));
             assert!(p2p_secret_key.lock().unwrap().is_none());
             assert!(store.lock().unwrap().is_err());
 
             // 4. Storage reopen fails -> enters FailedRecoverable!
-            let e4 = invoke_stage(&db_path, &store, &verifier, &p2p_mesh_error, &p2p_secret_key, &vault_error, &reset_status, &active_mesh_key, new_key, false, false, false, true, false).await.unwrap_err();
+            let e4 = invoke_stage(&db_path, &store, &verifier, &p2p_mesh_error, &p2p_secret_key, &vault_error, &reset_status, &active_mesh_key, &active_vault, new_key, false, false, false, true, false).await.unwrap_err();
             assert!(e4.contains("storage_reopen"));
             assert!(p2p_secret_key.lock().unwrap().is_none());
 
             // 5. P2P restart fails -> storage ready, no stale mesh running, enters FailedRecoverable!
-            let e5 = invoke_stage(&db_path, &store, &verifier, &p2p_mesh_error, &p2p_secret_key, &vault_error, &reset_status, &active_mesh_key, new_key, false, false, false, false, true).await.unwrap_err();
+            let e5 = invoke_stage(&db_path, &store, &verifier, &p2p_mesh_error, &p2p_secret_key, &vault_error, &reset_status, &active_mesh_key, &active_vault, new_key, false, false, false, false, true).await.unwrap_err();
             assert!(e5.contains("p2p_restart"));
             assert!(active_mesh_key.lock().unwrap().is_none());
             assert!(store.lock().unwrap().is_ok());
 
             // 6. Clean retry completes recovery with brand-new identity key and never reuses old_key!
-            invoke_stage(&db_path, &store, &verifier, &p2p_mesh_error, &p2p_secret_key, &vault_error, &reset_status, &active_mesh_key, new_key, false, false, false, false, false).await.unwrap();
+            invoke_stage(&db_path, &store, &verifier, &p2p_mesh_error, &p2p_secret_key, &vault_error, &reset_status, &active_mesh_key, &active_vault, new_key, false, false, false, false, false).await.unwrap();
             assert_eq!(*reset_status.lock().unwrap(), AccountResetStatus::Idle);
             assert_eq!(*active_mesh_key.lock().unwrap(), Some(new_key));
             assert_ne!(p2p_secret_key.lock().unwrap().as_ref().unwrap().0, old_key);
