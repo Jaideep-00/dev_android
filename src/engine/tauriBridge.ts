@@ -598,14 +598,28 @@ export async function recordNativeVerifierSeenMessage(
   }
 }
 
+export async function drainNativeVerifierEvents(): Promise<VerifiedRustEvent[]> {
+  if (!isTauriRuntime()) return [];
+  try {
+    return await invoke<VerifiedRustEvent[]>('drain_verifier_events');
+  } catch {
+    return [];
+  }
+}
+
 export async function subscribeNativeVerifiedEvents(
   onEvent: (event: VerifiedRustEvent) => void,
 ): Promise<UnlistenFn | null> {
   if (!isTauriRuntime()) return null;
   try {
-    return await listen<VerifiedRustEvent>('devchat://verified-event', (event) => {
+    const unlisten = await listen<VerifiedRustEvent>('devchat://verified-event', (event) => {
       onEvent(event.payload);
     });
+    const pending = await drainNativeVerifierEvents();
+    for (const evt of pending) {
+      onEvent(evt);
+    }
+    return unlisten;
   } catch {
     return null;
   }

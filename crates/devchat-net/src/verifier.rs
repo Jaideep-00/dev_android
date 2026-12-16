@@ -33,22 +33,30 @@ pub struct QueueLimits {
 }
 
 impl QueueLimits {
+    pub const fn android() -> Self {
+        Self {
+            max_items: ANDROID_QUEUE_MAX_ITEMS,
+            max_bytes: ANDROID_QUEUE_MAX_BYTES,
+            max_per_peer: DEFAULT_PER_PEER_QUEUE_CAP,
+        }
+    }
+
+    pub const fn desktop() -> Self {
+        Self {
+            max_items: DESKTOP_QUEUE_MAX_ITEMS,
+            max_bytes: DESKTOP_QUEUE_MAX_BYTES,
+            max_per_peer: DEFAULT_PER_PEER_QUEUE_CAP * 2,
+        }
+    }
+
     pub const fn platform_default() -> Self {
         #[cfg(target_os = "android")]
         {
-            Self {
-                max_items: ANDROID_QUEUE_MAX_ITEMS,
-                max_bytes: ANDROID_QUEUE_MAX_BYTES,
-                max_per_peer: DEFAULT_PER_PEER_QUEUE_CAP,
-            }
+            Self::android()
         }
         #[cfg(not(target_os = "android"))]
         {
-            Self {
-                max_items: DESKTOP_QUEUE_MAX_ITEMS,
-                max_bytes: DESKTOP_QUEUE_MAX_BYTES,
-                max_per_peer: DEFAULT_PER_PEER_QUEUE_CAP * 2,
-            }
+            Self::desktop()
         }
     }
 }
@@ -224,20 +232,17 @@ impl BoundedVerifiedQueue {
         Ok(())
     }
 
-    /// Dequeues up to `max_items` in round-robin order across peers so a noisy peer cannot starve others.
-    pub fn pop_batch(&mut self, max_items: usize) -> Vec<VerifiedEvent> {
-        let mut out = Vec::new();
-        let cap = max_items.max(1);
-        while out.len() < cap && self.total_items > 0 {
-            let Some(peer_id) = self.peer_order.pop_front() else {
-                break;
-            };
+    /// Dequeues one item in round-robin order along with its peer ID and tracked byte length.
+    pub fn pop_one(&mut self) -> Option<(String, usize, VerifiedEvent)> {
+        while self.total_items > 0 {
+            let peer_id = self.peer_order.pop_front()?;
+            let mut popped = None;
             let mut keep_in_ring = false;
             if let Some(q) = self.per_peer.get_mut(&peer_id) {
                 if let Some(item) = q.pop_front() {
                     self.total_items = self.total_items.saturating_sub(1);
                     self.total_bytes = self.total_bytes.saturating_sub(item.byte_len);
-                    out.push(item.event);
+                    popped = Some((peer_id.clone(), item.byte_len, item.event));
                 }
                 keep_in_ring = !q.is_empty();
             }
@@ -246,6 +251,45 @@ impl BoundedVerifiedQueue {
             } else {
                 self.per_peer.remove(&peer_id);
             }
+            if popped.is_some() {
+                return popped;
+            }
+        }
+        None
+    }
+
+    /// Re-inserts an item at the head of a peer's queue when downstream event emission fails,
+    /// ensuring no verified event is silently dropped on emission failure.
+    pub fn requeue_front(&mut self, peer_id: &str, byte_len: usize, event: VerifiedEvent) {
+        let entry_bytes = byte_len.max(64);
+        let already_in_ring = self.per_peer.contains_key(peer_id);
+        let queue = self
+            .per_peer
+            .entry(peer_id.to_string())
+            .or_insert_with(VecDeque::new);
+        queue.push_front(QueuedItem {
+            byte_len: entry_bytes,
+            event,
+        });
+        if !already_in_ring {
+            self.peer_order.push_front(peer_id.to_string());
+        } else if let Some(pos) = self.peer_order.iter().position(|p| p == peer_id) {
+            self.peer_order.remove(pos);
+            self.peer_order.push_front(peer_id.to_string());
+        }
+        self.total_items += 1;
+        self.total_bytes += entry_bytes;
+    }
+
+    /// Dequeues up to `max_items` in round-robin order across peers so a noisy peer cannot starve others.
+    pub fn pop_batch(&mut self, max_items: usize) -> Vec<VerifiedEvent> {
+        let mut out = Vec::new();
+        let cap = max_items.max(1);
+        while out.len() < cap {
+            let Some((_, _, evt)) = self.pop_one() else {
+                break;
+            };
+            out.push(evt);
         }
         out
     }
@@ -1325,5 +1369,125 @@ mod tests {
         ));
         let popped = verifier.queue.pop_batch(10);
         assert_eq!(popped.len(), 2);
+    }
+
+    #[test]
+    fn requeue_front_preserves_event_order_after_emit_failure() {
+        let mut queue = BoundedVerifiedQueue::new(QueueLimits::android());
+        let evt1 = VerifiedEvent::Rejected {
+            reason: VerifierRejectReason::DuplicateMessage,
+            room_id: Some("r1".to_string()),
+            sender_id: Some("p1".to_string()),
+        };
+        let evt2 = VerifiedEvent::Rejected {
+            reason: VerifierRejectReason::ExpiredTimestamp,
+            room_id: Some("r1".to_string()),
+            sender_id: Some("p1".to_string()),
+        };
+        queue.push("p1", evt1, 100).unwrap();
+        queue.push("p1", evt2, 120).unwrap();
+        let (peer, bytes, popped1) = queue.pop_one().expect("first pop");
+        assert_eq!(queue.len(), 1);
+        // Simulate downstream UI emit failure -> must push back without loss or reordering
+        queue.requeue_front(&peer, bytes, popped1);
+        assert_eq!(queue.len(), 2);
+        assert_eq!(queue.total_bytes(), 220);
+        let (_, _, redrained1) = queue.pop_one().expect("redrained1");
+        let (_, _, redrained2) = queue.pop_one().expect("redrained2");
+        assert!(matches!(
+            redrained1,
+            VerifiedEvent::Rejected {
+                reason: VerifierRejectReason::DuplicateMessage,
+                ..
+            }
+        ));
+        assert!(matches!(
+            redrained2,
+            VerifiedEvent::Rejected {
+                reason: VerifierRejectReason::ExpiredTimestamp,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn verifies_shared_cross_language_webcrypto_vector() {
+        let mut verifier = IncomingVerifier::new(QueueLimits::android());
+        let backend = MemoryReplayBackend::default();
+        let author_id = "74346f37b2ce83b54bb49ff756230831";
+        let room_id = "room-vector-v1";
+        let now_ms = 1_735_000_005_000u64;
+
+        let mut keys = HashMap::new();
+        keys.insert(1, "KioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKio=".to_string());
+        let mut members = HashMap::new();
+        members.insert(
+            author_id.to_string(),
+            VerifierMemberSnapshot {
+                id: author_id.to_string(),
+                display_name: "VectorAlice".to_string(),
+                status: "active".to_string(),
+                joined_epoch: 1,
+                removed_epoch: None,
+                public_key_jwk: Some(VerifierPublicJwk {
+                    kty: "EC".to_string(),
+                    crv: "P-256".to_string(),
+                    x: "jlM7b6C_e0YluzBmfAH7YH75-LioD-9bMAYocDGHsqM".to_string(),
+                    y: "c-sdveAzGDZtBp-DpvWQAFPHNjPLBBshxV4ahsH0ALQ".to_string(),
+                }),
+                highest_seq: Some(0),
+            },
+        );
+        verifier.sync_rooms(vec![VerifierRoomSnapshot {
+            room_id: room_id.to_string(),
+            current_epoch: 1,
+            keys,
+            members,
+        }]);
+
+        let packet_json = serde_json::json!({
+            "type": "data",
+            "senderId": author_id,
+            "roomId": room_id,
+            "message": {
+                "id": format!("{author_id}:1"),
+                "roomId": room_id,
+                "epoch": 1,
+                "authorId": author_id,
+                "authorName": "VectorAlice",
+                "sequence": 1,
+                "hlc": { "physicalMs": 1_735_000_000_000u64, "logical": 0 },
+                "kind": { "type": "text" },
+                "replyTo": {
+                    "messageId": format!("{author_id}:0"),
+                    "preview": "Parent msg",
+                    "authorName": "VectorAlice",
+                    "timestampMs": 1_734_999_999_000u64
+                },
+                "ciphertextHex": "0707070707070707070707077c8d90d626b9555d983e16cff891976b17b45845be164074ef69afa5690a2f55bde1d46d1bbefa90821b337731d074b31d238d265318e04513",
+                "signatureHex": "afa5012ddc29891103921a538db717392b058f97b749bdef3429b31309f78bb553a9927db9da1942a68413a97a7729f8339d53114faf22a08ad76699d1c3bd23"
+            }
+        })
+        .to_string();
+
+        let evt = verifier.verify_and_enqueue_bytes(
+            packet_json.as_bytes(),
+            &IngressContext {
+                source_addr: "192.168.1.42:41739".to_string(),
+                lane: TrafficLane::Control,
+                path_kind: TransportPathKind::LanDirect,
+                sender_endpoint_id: None,
+                now_ms,
+                is_sync_replay: false,
+            },
+            &backend,
+        );
+        match evt {
+            VerifiedEvent::Message(msg) => {
+                assert_eq!(msg.plaintext_body, "Cross-platform P-256 + AES-256-GCM vector");
+                assert!(msg.reply_to_json.is_some());
+            }
+            other => panic!("expected verified shared vector message, got {other:?}"),
+        }
     }
 }

@@ -305,6 +305,12 @@ import {
   recordSequence,
 } from './engine/sync';
 import {
+  MAX_DEFERRED_SPOOL_ITEMS,
+  recoverSpooledVerifiedRecords,
+  type PendingPersistAckItem,
+  type SpooledRecordInput,
+} from './engine/spoolRecovery';
+import {
   applyVerifiedRosterSyncToRoom,
   createRosterSyncPacket,
   forwardMessages,
@@ -802,16 +808,8 @@ export default function App() {
   const [nativeAdapters, setNativeAdapters] = useState<NetworkInterfaceCandidate[] | null>(null);
   const prevAllPeersOfflineRef = useRef<boolean>(false);
   const meshRef = useRef<BrowserLanMesh | null>(null);
-  const pendingPersistAckRef = useRef<
-    Array<{
-      spoolId?: string;
-      roomId: RoomId;
-      targetId: AuthorId;
-      messageId: string;
-      epoch: number;
-      sequence: number;
-    }>
-  >([]);
+  const pendingPersistAckRef = useRef<PendingPersistAckItem[]>([]);
+  const deferredSpoolRef = useRef<SpooledRecordInput[]>([]);
   const spooledBootRecoveredRef = useRef<boolean>(false);
   const logEndRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -2030,7 +2028,7 @@ export default function App() {
             const offline = stateRef.current.allPeersOffline;
             for (const item of ackBatch) {
               if (item.spoolId && isTauriRuntime()) {
-                void ackNativeSpooledMessage(item.spoolId);
+                await ackNativeSpooledMessage(item.spoolId);
               }
               if (
                 activeId &&
@@ -2111,55 +2109,46 @@ export default function App() {
     void syncNativeVerifierRooms(snapshots);
   }, [ready, rooms]);
 
+  const applySpooledRecoveryPass = useCallback((records: SpooledRecordInput[]) => {
+    if (records.length === 0) return;
+    setRooms((prev) => {
+      const outcome = recoverSpooledVerifiedRecords({
+        records,
+        rooms: prev,
+        diagnostics: stateRef.current.diagnostics,
+      });
+      deferredSpoolRef.current = outcome.deferredRecords;
+      if (outcome.ackableItems.length > 0) {
+        pendingPersistAckRef.current.push(...outcome.ackableItems);
+      }
+      if (outcome.corruptSpoolIds.length > 0 && isTauriRuntime()) {
+        for (const badId of outcome.corruptSpoolIds) {
+          void ackNativeSpooledMessage(badId);
+        }
+      }
+      if (outcome.diagnostics !== stateRef.current.diagnostics) {
+        queueMicrotask(() => setDiagnostics(outcome.diagnostics));
+      }
+      return outcome.rooms;
+    });
+  }, []);
+
   // Recover any Rust-verified messages spooled on disk before a previous crash/shutdown and flush ACKs after durable save.
   useEffect(() => {
     if (!ready || !identity || !isTauriRuntime() || spooledBootRecoveredRef.current) return;
     spooledBootRecoveredRef.current = true;
     void loadNativeSpooledMessages().then((spooled) => {
       if (spooled.length === 0) return;
-      setRooms((prev) => {
-        let updated = prev;
-        for (const rec of spooled) {
-          const room = updated[rec.roomId];
-          if (!room) continue;
-          try {
-            const vm = JSON.parse(rec.verifiedJson) as VerifiedRustMessage;
-            const parsedKind = JSON.parse(vm.kindJson) as Message['kind'];
-            const msg: Message = {
-              id: vm.messageId,
-              roomId: vm.roomId,
-              epoch: vm.epoch,
-              authorId: vm.authorId,
-              authorName: vm.authorName,
-              sequence: vm.sequence,
-              hlc: vm.hlc,
-              kind: parsedKind,
-              body: vm.plaintextBody,
-              ciphertextHex: vm.ciphertextHex,
-              signatureHex: vm.signatureHex,
-              verified: true,
-              deliveredTo: 1,
-            };
-            const res = ingestMessage(room, stateRef.current.diagnostics, msg, true, false);
-            if (res.accepted) {
-              updated = { ...updated, [rec.roomId]: res.room };
-            }
-            pendingPersistAckRef.current.push({
-              spoolId: rec.spoolId,
-              roomId: vm.roomId,
-              targetId: vm.authorId,
-              messageId: vm.messageId,
-              epoch: vm.epoch,
-              sequence: vm.sequence,
-            });
-          } catch {
-            // Skip unreadable spool entry
-          }
-        }
-        return updated;
-      });
+      applySpooledRecoveryPass(spooled);
     });
-  }, [ready, identity]);
+  }, [ready, identity, applySpooledRecoveryPass]);
+
+  // Retry deferred spooled entries whenever room membership or epoch keys update.
+  useEffect(() => {
+    if (!ready || !isTauriRuntime() || deferredSpoolRef.current.length === 0) return;
+    const pending = deferredSpoolRef.current.splice(0);
+    applySpooledRecoveryPass(pending);
+  }, [ready, rooms, applySpooledRecoveryPass]);
 
   // Real multi-tab LAN mesh over BroadcastChannel + Rust Verified Incoming Pipeline in Tauri
   useEffect(() => {
@@ -4222,19 +4211,21 @@ export default function App() {
           verified: true,
           deliveredTo: 1,
         };
-        if (vm.authorId !== me.authorId) {
-          pendingPersistAckRef.current.push({
-            spoolId: vm.spoolId,
-            roomId: vm.roomId,
-            targetId: vm.authorId,
-            messageId: vm.messageId,
-            epoch: vm.epoch,
-            sequence: vm.sequence,
-          });
-        }
         setRooms((prev) => {
           const target = prev[vm.roomId];
-          if (!target) return prev;
+          if (!target || !target.keys[vm.epoch]) {
+            if (deferredSpoolRef.current.length < MAX_DEFERRED_SPOOL_ITEMS) {
+              deferredSpoolRef.current.push({
+                spoolId: vm.spoolId,
+                roomId: vm.roomId,
+                messageId: vm.messageId,
+                authorId: vm.authorId,
+                verifiedJson: JSON.stringify(vm),
+                receivedAtMs: Date.now(),
+              });
+            }
+            return prev;
+          }
           const res = ingestMessage(
             target,
             stateRef.current.diagnostics,
@@ -4247,7 +4238,38 @@ export default function App() {
               const reason = res.dropReason;
               queueMicrotask(() => setDiagnostics((d) => recordDrop(d, reason)));
             }
+            if (res.dropReason === 'stale_epoch' || res.dropReason === 'unknown_author') {
+              if (deferredSpoolRef.current.length < MAX_DEFERRED_SPOOL_ITEMS) {
+                deferredSpoolRef.current.push({
+                  spoolId: vm.spoolId,
+                  roomId: vm.roomId,
+                  messageId: vm.messageId,
+                  authorId: vm.authorId,
+                  verifiedJson: JSON.stringify(vm),
+                  receivedAtMs: Date.now(),
+                });
+              }
+            } else if (res.dropReason === 'duplicate' && vm.authorId !== me.authorId) {
+              pendingPersistAckRef.current.push({
+                spoolId: vm.spoolId,
+                roomId: vm.roomId,
+                targetId: vm.authorId,
+                messageId: vm.messageId,
+                epoch: vm.epoch,
+                sequence: vm.sequence,
+              });
+            }
             return prev;
+          }
+          if (vm.authorId !== me.authorId) {
+            pendingPersistAckRef.current.push({
+              spoolId: vm.spoolId,
+              roomId: vm.roomId,
+              targetId: vm.authorId,
+              messageId: vm.messageId,
+              epoch: vm.epoch,
+              sequence: vm.sequence,
+            });
           }
           if (isTauriRuntime()) {
             const indexBody =
