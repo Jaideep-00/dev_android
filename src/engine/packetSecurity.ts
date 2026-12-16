@@ -301,7 +301,9 @@ export class NetworkPacketGuard {
     // When OS source IP is available on UDP transport, track join requests by source IP
     // too so spoofing arbitrary senderId fields cannot bypass limits or starve other peers.
     const bucketKey =
-      pkt.type === 'join_request' && sourceIp ? `ip:${sourceIp}` : pkt.senderId;
+      (pkt.type === 'join_request' || pkt.type === 'punch_coord') && sourceIp
+        ? `ip:${sourceIp}`
+        : pkt.senderId;
     const state = this.getOrCreateSender(bucketKey, nowMs);
 
     const isFileBulkPacket =
@@ -329,8 +331,9 @@ export class NetworkPacketGuard {
         );
       case 'join_challenge':
       case 'join_auth':
+      case 'punch_coord':
         // Pre-membership handshake traffic: bounded by the join budget so a
-        // flood of challenges/auths cannot exhaust control bandwidth.
+        // flood of challenges/auths/punch offers cannot exhaust control bandwidth.
         return bumpWindow(
           state.join,
           nowMs,
@@ -545,6 +548,11 @@ export class NetworkPacketGuard {
         return {
           key: `hs:${pkt.roomId}:${pkt.senderId}:${pkt.targetId}:${pkt.signatureHex.slice(0, 16)}`,
           ttlMs: 10_000,
+        };
+      case 'punch_coord':
+        return {
+          key: `pc:${pkt.senderId}:${pkt.sessionId}:${pkt.phase}`,
+          ttlMs: 120_000,
         };
     }
   }

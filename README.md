@@ -12,7 +12,7 @@ DevChat enables engineering teams and classroom labs to message, share files, an
 - **LAN discovery and invites:** Connects peers over UDP port `41739` using mDNS, UDP broadcast, or manual IP/port entry, backed by expiring invite codes, QR codes, and host fingerprints.
 - **Encrypted file and preview sharing:** Transfers files up to `100 MiB` in `24 KiB` encrypted chunks, supports code snippets and pinned messages, and shares scoped `127.0.0.1` localhost previews only with peer approval.
 - **Room controls and Lab Mode:** Supports up to 50 room members, key rotation on member removal or emergency re-key, signed TXT/JSON transcript exports, and Lab Mode announcements and assignment submissions.
-- **Local storage and backups:** Seals the SQLite FTS5 vault with Windows DPAPI (`%LOCALAPPDATA%\DevChat\devchat.sqlite3`), warns locally before sending secrets or sensitive filenames, and exports PBKDF2-SHA256 + AES-256-GCM backups.
+- **Local storage and backups:** Seals the SQLite (`devchat.db`) vault (`workspace_state`) with Android Keystore AES-256-GCM (`DevChatVaultKey_v1`), indexes searchable history with SQLite FTS5, warns locally before sending secrets or sensitive filenames, and exports PBKDF2-SHA256 + AES-256-GCM encrypted backups.
 
 ## Screenshots
 
@@ -97,9 +97,9 @@ DevChat also connects peers on different networks without any DevChat-operated b
 
 The Android app lives in [Jaideep-00/dev_android](https://github.com/Jaideep-00/dev_android) and shares the same TypeScript engine and protocol. Install the signed APK:
 
-1. Build or download `DevChat-Android-Signed.apk`.
+1. Build a signed release APK locally using `.\scripts\build-android-apk.ps1 -Profile release` (with your private `keystore.properties` or `DEVCHAT_ANDROID_*` environment variables outside git; see `docs/RELEASE_SIGNING_MIGRATION.md` if migrating from an older build).
 2. Enable *Install unknown apps* for your file manager, install the APK, and grant camera permission for QR invitations.
-3. See `docs/CROSS_NETWORK_P2P_ARCHITECTURE.md` for the Android transport status and known platform limitations (Quinn/NDK).
+3. See `docs/RELEASE_SIGNING_MIGRATION.md` and `src-tauri/android-overlay/app/build.gradle.kts` for Android release signing and verification details.
 
 ## Build & test commands
 
@@ -117,8 +117,8 @@ The Android app lives in [Jaideep-00/dev_android](https://github.com/Jaideep-00/
 
 - Cross-network P2P depends on NAT behavior; some network pairs cannot connect directly even with TURN unavailable.
 - TURN is UDP-only today (`turn:`); `turns:` (TLS) and TCP relay allocations are not implemented.
-- Quinn/QUIC is not yet compiled for Android (requires the Android NDK C toolchain for `ring`); Android currently uses the LAN transport with the shared engine.
-- Physical multi-device verification (two-router WAN, dual-NAT, coturn) has not been performed by the developers in this environment; the automated test suite covers the protocol logic.
+- `QuinnTransport` (QUIC via Quinn/rustls, STUN reflexive discovery, coordinated UDP hole punching, optional UDP TURN fallback, LAN UDP/TCP, and the Rust incoming verifier) is compiled directly into the Android native libraries (`aarch64-linux-android`, `x86_64-linux-android`); Windows and Android interoperate on the same wire protocol.
+- Physical multi-device verification (two-router WAN, dual-NAT, carrier CGNAT, and real Android hardware QR/Wi-Fi switching) must be verified on real devices in those environments and is not claimed from automated localhost tests alone.
 
 ## Documentation
 

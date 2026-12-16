@@ -10,6 +10,8 @@ use p256::EncodedPoint;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 pub const MAX_BULK_VERIFIER_PACKET_BYTES: usize = 512 * 1024;
 pub const ANDROID_QUEUE_MAX_ITEMS: usize = 256;
@@ -467,6 +469,12 @@ fn decrypt_aes256_gcm_hex(key_b64: &str, aad: &[u8], ciphertext_hex: &str) -> Re
 }
 
 pub const MAX_PENDING_NOTICE_EVENTS: usize = 64;
+pub const MAX_REQUIRED_SYNC_NOTICES: usize = 64;
+pub const MAX_DIAGNOSTIC_NOTICE_EVENTS: usize = 64;
+
+pub fn is_required_protocol_notice(evt: &VerifiedEvent) -> bool {
+    matches!(evt, VerifiedEvent::UnknownSenderNeedsLogSync { .. })
+}
 
 /// Core in-process Rust incoming packet verifier, unknown-sender holder, and bounded queue.
 pub struct IncomingVerifier {
@@ -476,7 +484,10 @@ pub struct IncomingVerifier {
     sync_windows: HashMap<String, u64>,
     held_unknown: VecDeque<HeldUnknownPacket>,
     held_unknown_bytes: usize,
-    pending_notices: VecDeque<VerifiedEvent>,
+    required_sync_notices: VecDeque<VerifiedEvent>,
+    diagnostic_notices: VecDeque<VerifiedEvent>,
+    dropped_diagnostic_notices: u64,
+    emit_retry_scheduled: Arc<AtomicBool>,
     pub queue: BoundedVerifiedQueue,
 }
 
@@ -489,7 +500,10 @@ impl IncomingVerifier {
             sync_windows: HashMap::new(),
             held_unknown: VecDeque::new(),
             held_unknown_bytes: 0,
-            pending_notices: VecDeque::new(),
+            required_sync_notices: VecDeque::new(),
+            diagnostic_notices: VecDeque::new(),
+            dropped_diagnostic_notices: 0,
+            emit_retry_scheduled: Arc::new(AtomicBool::new(false)),
             queue: BoundedVerifiedQueue::new(limits),
         }
     }
@@ -502,36 +516,115 @@ impl IncomingVerifier {
         self.sync_windows.clear();
         self.held_unknown.clear();
         self.held_unknown_bytes = 0;
-        self.pending_notices.clear();
+        self.required_sync_notices.clear();
+        self.diagnostic_notices.clear();
+        self.dropped_diagnostic_notices = 0;
+        self.emit_retry_scheduled.store(false, Ordering::SeqCst);
         while self.queue.pop_one().is_some() {}
     }
 
-    pub fn push_notice(&mut self, evt: VerifiedEvent) {
-        if self.pending_notices.len() >= MAX_PENDING_NOTICE_EVENTS {
-            self.pending_notices.pop_front();
-        }
-        self.pending_notices.push_back(evt);
+    fn contains_required_sync_notice(&self, room_id: &str, sender_id: &str) -> bool {
+        self.required_sync_notices.iter().any(|existing| {
+            matches!(
+                existing,
+                VerifiedEvent::UnknownSenderNeedsLogSync {
+                    room_id: r,
+                    sender_id: s,
+                } if r == room_id && s == sender_id
+            )
+        })
     }
 
-    pub fn requeue_notice_front(&mut self, evt: VerifiedEvent) {
-        if self.pending_notices.len() < MAX_PENDING_NOTICE_EVENTS {
-            self.pending_notices.push_front(evt);
+    /// Queues a verifier notice into the required-sync lane or bounded diagnostic lane.
+    /// Required protocol sync notices are deduplicated idempotently and NEVER evicted when full;
+    /// instead `Err(evt)` is returned so the caller persists to durable storage or applies backpressure.
+    pub fn push_notice(&mut self, evt: VerifiedEvent) -> Result<(), VerifiedEvent> {
+        if let VerifiedEvent::UnknownSenderNeedsLogSync {
+            ref room_id,
+            ref sender_id,
+        } = evt
+        {
+            if self.contains_required_sync_notice(room_id, sender_id) {
+                return Ok(());
+            }
+            if self.required_sync_notices.len() >= MAX_REQUIRED_SYNC_NOTICES {
+                return Err(evt);
+            }
+            self.required_sync_notices.push_back(evt);
+            return Ok(());
         }
+
+        if self.diagnostic_notices.len() >= MAX_DIAGNOSTIC_NOTICE_EVENTS {
+            self.diagnostic_notices.pop_front();
+            self.dropped_diagnostic_notices = self.dropped_diagnostic_notices.saturating_add(1);
+        }
+        self.diagnostic_notices.push_back(evt);
+        Ok(())
+    }
+
+    /// Re-inserts a failed emit notice at the head of its lane. Required sync notices return
+    /// `Err(evt)` rather than being discarded if the required lane filled concurrently.
+    pub fn requeue_notice_front(&mut self, evt: VerifiedEvent) -> Result<(), VerifiedEvent> {
+        if let VerifiedEvent::UnknownSenderNeedsLogSync {
+            ref room_id,
+            ref sender_id,
+        } = evt
+        {
+            if self.contains_required_sync_notice(room_id, sender_id) {
+                return Ok(());
+            }
+            if self.required_sync_notices.len() >= MAX_REQUIRED_SYNC_NOTICES {
+                return Err(evt);
+            }
+            self.required_sync_notices.push_front(evt);
+            return Ok(());
+        }
+
+        if self.diagnostic_notices.len() >= MAX_DIAGNOSTIC_NOTICE_EVENTS {
+            self.dropped_diagnostic_notices = self.dropped_diagnostic_notices.saturating_add(1);
+            return Err(evt);
+        }
+        self.diagnostic_notices.push_front(evt);
+        Ok(())
     }
 
     pub fn pop_notice(&mut self) -> Option<VerifiedEvent> {
-        self.pending_notices.pop_front()
+        self.required_sync_notices
+            .pop_front()
+            .or_else(|| self.diagnostic_notices.pop_front())
     }
 
     pub fn drain_notices(&mut self, max_items: usize) -> Vec<VerifiedEvent> {
         let mut out = Vec::new();
         while out.len() < max_items {
-            let Some(evt) = self.pending_notices.pop_front() else {
+            let Some(evt) = self.pop_notice() else {
                 break;
             };
             out.push(evt);
         }
         out
+    }
+
+    pub fn required_notice_len(&self) -> usize {
+        self.required_sync_notices.len()
+    }
+
+    pub fn diagnostic_notice_len(&self) -> usize {
+        self.diagnostic_notices.len()
+    }
+
+    pub fn dropped_diagnostic_notices(&self) -> u64 {
+        self.dropped_diagnostic_notices
+    }
+
+    pub fn try_schedule_emit_retry(&self) -> bool {
+        self.emit_retry_scheduled
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+    }
+
+    pub fn clear_emit_retry(&self) {
+        self.emit_retry_scheduled.store(false, Ordering::SeqCst);
     }
 
     pub fn mark_room_sync_active(&mut self, room_id: &str, now_ms: u64) {
@@ -734,6 +827,7 @@ impl IncomingVerifier {
                 | "localhost_share_request"
                 | "localhost_share_response"
                 | "localhost_share_revoke"
+                | "punch_coord"
                 | "lab_control"
         );
         if !supported {
@@ -771,7 +865,7 @@ impl IncomingVerifier {
                         .and_then(|v| v.as_str())
                         .map(|s| s.to_string())
                 });
-            let rate_key = if pkt_type == "join_request" {
+            let rate_key = if pkt_type == "join_request" || pkt_type == "punch_coord" {
                 format!("ip:{}", ctx.source_addr)
             } else {
                 envelope_sender_id.to_string()
@@ -1668,5 +1762,61 @@ mod tests {
             }
             other => panic!("expected verified shared vector message, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn required_notices_never_evicted_by_diagnostic_flood_or_overflow() {
+        let mut verifier = IncomingVerifier::new(QueueLimits::android());
+        let req1 = VerifiedEvent::UnknownSenderNeedsLogSync {
+            room_id: "r1".to_string(),
+            sender_id: "alice".to_string(),
+        };
+        assert!(verifier.push_notice(req1.clone()).is_ok());
+        // Duplicate required notice is idempotent (no duplicate entry queued).
+        assert!(verifier.push_notice(req1.clone()).is_ok());
+        assert_eq!(verifier.required_notice_len(), 1);
+
+        // Flooding diagnostic notices must never evict required sync notices.
+        for i in 0..(MAX_DIAGNOSTIC_NOTICE_EVENTS + 16) {
+            assert!(verifier
+                .push_notice(VerifiedEvent::Rejected {
+                    reason: VerifierRejectReason::RateLimited,
+                    room_id: Some("r1".to_string()),
+                    sender_id: Some(format!("spammer-{i}")),
+                })
+                .is_ok());
+        }
+        assert_eq!(verifier.required_notice_len(), 1);
+        assert_eq!(verifier.diagnostic_notice_len(), MAX_DIAGNOSTIC_NOTICE_EVENTS);
+        assert_eq!(verifier.dropped_diagnostic_notices(), 16);
+
+        // Required notices drain strictly before diagnostics.
+        assert!(matches!(
+            verifier.pop_notice(),
+            Some(VerifiedEvent::UnknownSenderNeedsLogSync { ref room_id, ref sender_id })
+            if room_id == "r1" && sender_id == "alice"
+        ));
+
+        // Filling required sync queue refuses to silently evict oldest required notice and returns Err(evt).
+        for i in 0..MAX_REQUIRED_SYNC_NOTICES {
+            assert!(verifier
+                .push_notice(VerifiedEvent::UnknownSenderNeedsLogSync {
+                    room_id: "r1".to_string(),
+                    sender_id: format!("peer-{i}"),
+                })
+                .is_ok());
+        }
+        let overflow_evt = VerifiedEvent::UnknownSenderNeedsLogSync {
+            room_id: "r1".to_string(),
+            sender_id: "peer-overflow".to_string(),
+        };
+        assert!(verifier.push_notice(overflow_evt.clone()).is_err());
+        assert!(verifier.requeue_notice_front(overflow_evt).is_err());
+        assert_eq!(verifier.required_notice_len(), MAX_REQUIRED_SYNC_NOTICES);
+        // Oldest required notice peer-0 is still intact!
+        assert!(matches!(
+            verifier.pop_notice(),
+            Some(VerifiedEvent::UnknownSenderNeedsLogSync { ref sender_id, .. }) if sender_id == "peer-0"
+        ));
     }
 }

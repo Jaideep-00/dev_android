@@ -30,6 +30,7 @@ import {
   isValidSpake2ShareHex,
 } from './spake2';
 import type { MemberJoinedPacket } from './keyExchangePackets';
+import { isValidPunchSessionId, type PunchCoordPacket } from './punchCoordination';
 import type { TrafficLane, TransportPathKind } from './transport';
 import {
   broadcastNativeLanPacket,
@@ -690,7 +691,8 @@ export type LanWirePacket =
       timestampMs: number;
       /** Relay's ECDSA signature over the canonical receipt payload. */
       signatureHex: string;
-    };
+    }
+  | PunchCoordPacket;
 
 const CHANNEL_NAME = 'devchat-lan-v1';
 
@@ -1679,6 +1681,33 @@ export function validateLanWirePacket(
       }
       return true;
     }
+    case 'punch_coord':
+      return (
+        isBoundedNonEmptyString(pkt.senderId, MAX_ID_LENGTH) &&
+        isValidEcP256PublicJwk(pkt.senderPublicKeyJwk) &&
+        isBoundedNonEmptyString(pkt.targetId, MAX_ID_LENGTH) &&
+        pkt.senderId !== pkt.targetId &&
+        (pkt.roomId === undefined || isBoundedNonEmptyString(pkt.roomId, MAX_ID_LENGTH)) &&
+        isValidPunchSessionId(pkt.sessionId) &&
+        (pkt.phase === 'offer' || pkt.phase === 'ready') &&
+        validateSafeEndpointId(pkt.endpointId) === pkt.endpointId &&
+        (pkt.relayUrl === undefined || validateSafeRelayUrl(pkt.relayUrl) === pkt.relayUrl) &&
+        Array.isArray(pkt.directAddrs) &&
+        pkt.directAddrs.length > 0 &&
+        pkt.directAddrs.length <= 8 &&
+        pkt.directAddrs.every(
+          (a) => typeof a === 'string' && a.length >= 3 && a.length <= 128 && !/[\x00-\x1f\x7f]/.test(a),
+        ) &&
+        Number.isSafeInteger(pkt.startDelayMs) &&
+        pkt.startDelayMs >= 0 &&
+        pkt.startDelayMs <= 2_000 &&
+        Number.isSafeInteger(pkt.durationMs) &&
+        pkt.durationMs >= 100 &&
+        pkt.durationMs <= 5_000 &&
+        Number.isSafeInteger(pkt.timestampMs) &&
+        pkt.timestampMs > 0 &&
+        isValidEcdsaSignatureHex(pkt.signatureHex)
+      );
     default:
       return false;
   }

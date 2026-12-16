@@ -36,6 +36,8 @@ use devchat_store::{
 use rand::RngCore;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
+use std::future::Future;
+use std::pin::Pin;
 use tauri::{Emitter, Manager, State};
 #[cfg(not(target_os = "android"))]
 use tokio::net::TcpStream;
@@ -66,6 +68,18 @@ impl Drop for ZeroizedP2pSecret {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+enum AccountResetStatus {
+    Idle,
+    FailedRecoverable {
+        stage: String,
+        detail: String,
+        rollback_attempted: bool,
+        rollback_restored: bool,
+    },
+}
+
 struct AppState {
     store: Arc<Mutex<Result<LocalStore, String>>>,
     db_path: Mutex<Result<PathBuf, String>>,
@@ -80,6 +94,7 @@ struct AppState {
     peer_relay: Arc<PeerRelayService>,
     connection_registry: Arc<ConnectionRegistry>,
     verifier: Arc<Mutex<IncomingVerifier>>,
+    reset_status: Arc<Mutex<AccountResetStatus>>,
 }
 
 struct StoreBackedReplaySpool<'a>(&'a Arc<Mutex<Result<LocalStore, String>>>);
@@ -111,10 +126,27 @@ impl<'a> ReplayAndSpoolBackend for StoreBackedReplaySpool<'a> {
     }
 }
 
-fn flush_verifier_events_to_app(
-    app_handle: &tauri::AppHandle,
-    verifier: &Arc<Mutex<IncomingVerifier>>,
+fn persist_required_notice_to_store(
+    store: &Arc<Mutex<Result<LocalStore, String>>>,
+    evt: &VerifiedEvent,
 ) {
+    if let VerifiedEvent::UnknownSenderNeedsLogSync { room_id, sender_id } = evt {
+        if let Ok(guard) = store.lock() {
+            if let Ok(db) = guard.as_ref() {
+                let _ = db.record_pending_sync_notice(room_id, sender_id, unix_now_ms());
+            }
+        }
+    }
+}
+
+fn flush_verifier_events_with_emitter<F>(
+    verifier: &Arc<Mutex<IncomingVerifier>>,
+    store: &Arc<Mutex<Result<LocalStore, String>>>,
+    mut emit_fn: F,
+) -> bool
+where
+    F: FnMut(&VerifiedEvent) -> Result<(), String>,
+{
     const MAX_FLUSH_PER_PASS: usize = 256;
     for _ in 0..MAX_FLUSH_PER_PASS {
         let notice = {
@@ -126,13 +158,41 @@ fn flush_verifier_events_to_app(
         let Some(evt) = notice else {
             break;
         };
-        if app_handle.emit("devchat://verified-event", &evt).is_err() {
-            if let Ok(mut guard) = verifier.lock() {
-                guard.requeue_notice_front(evt);
+        if emit_fn(&evt).is_err() {
+            let overflow = {
+                let Ok(mut guard) = verifier.lock() else {
+                    persist_required_notice_to_store(store, &evt);
+                    return true;
+                };
+                guard.requeue_notice_front(evt).err()
+            };
+            if let Some(overflow_evt) = overflow {
+                persist_required_notice_to_store(store, &overflow_evt);
             }
-            return;
+            return true;
         }
     }
+
+    let durable_notices: Vec<(String, String)> = store
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().ok().and_then(|db| db.load_pending_sync_notices(64).ok()))
+        .unwrap_or_default();
+    for (room_id, sender_id) in durable_notices {
+        let evt = VerifiedEvent::UnknownSenderNeedsLogSync {
+            room_id: room_id.clone(),
+            sender_id: sender_id.clone(),
+        };
+        if emit_fn(&evt).is_err() {
+            return true;
+        }
+        if let Ok(guard) = store.lock() {
+            if let Ok(db) = guard.as_ref() {
+                let _ = db.ack_pending_sync_notice(&room_id, &sender_id);
+            }
+        }
+    }
+
     for _ in 0..MAX_FLUSH_PER_PASS {
         let next = {
             let Ok(mut guard) = verifier.lock() else {
@@ -143,14 +203,64 @@ fn flush_verifier_events_to_app(
         let Some((peer_id, byte_len, evt)) = next else {
             break;
         };
-        if app_handle.emit("devchat://verified-event", &evt).is_err() {
+        if emit_fn(&evt).is_err() {
             if let Ok(mut guard) = verifier.lock() {
                 // If another peer concurrently filled the in-memory queue while emit failed,
                 // verified messages remain safely stored in SQLite `verified_message_spool`.
                 let _ = guard.queue.requeue_front(&peer_id, byte_len, evt);
             }
-            break;
+            return true;
         }
+    }
+    false
+}
+
+fn schedule_verifier_flush_retry(
+    app_handle: tauri::AppHandle,
+    verifier: Arc<Mutex<IncomingVerifier>>,
+    store: Arc<Mutex<Result<LocalStore, String>>>,
+) {
+    let should_spawn = verifier
+        .lock()
+        .map(|guard| guard.try_schedule_emit_retry())
+        .unwrap_or(false);
+    if !should_spawn {
+        return;
+    }
+    tauri::async_runtime::spawn(async move {
+        for delay_ms in [250u64, 500, 1000, 2000, 4000] {
+            tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+            let needs_retry = flush_verifier_events_with_emitter(&verifier, &store, |evt| {
+                app_handle
+                    .emit("devchat://verified-event", evt)
+                    .map_err(|e| e.to_string())
+            });
+            if !needs_retry {
+                break;
+            }
+        }
+        if let Ok(guard) = verifier.lock() {
+            guard.clear_emit_retry();
+        }
+    });
+}
+
+fn flush_verifier_events_to_app(
+    app_handle: &tauri::AppHandle,
+    verifier: &Arc<Mutex<IncomingVerifier>>,
+    store: &Arc<Mutex<Result<LocalStore, String>>>,
+) {
+    let needs_retry = flush_verifier_events_with_emitter(verifier, store, |evt| {
+        app_handle
+            .emit("devchat://verified-event", evt)
+            .map_err(|e| e.to_string())
+    });
+    if needs_retry {
+        schedule_verifier_flush_retry(
+            app_handle.clone(),
+            Arc::clone(verifier),
+            Arc::clone(store),
+        );
     }
 }
 
@@ -162,16 +272,23 @@ fn process_inbound_with_verifier(
     ctx: IngressContext,
 ) {
     let backend = StoreBackedReplaySpool(store);
-    if let Ok(mut guard) = verifier.lock() {
+    let overflow_evt = if let Ok(mut guard) = verifier.lock() {
         let immediate = guard.verify_and_enqueue_bytes(packet_json.as_bytes(), &ctx, &backend);
         if matches!(
             immediate,
             VerifiedEvent::UnknownSenderNeedsLogSync { .. } | VerifiedEvent::Rejected { .. }
         ) {
-            guard.push_notice(immediate);
+            guard.push_notice(immediate).err()
+        } else {
+            None
         }
+    } else {
+        None
+    };
+    if let Some(evt) = overflow_evt {
+        persist_required_notice_to_store(store, &evt);
     }
-    flush_verifier_events_to_app(app_handle, verifier);
+    flush_verifier_events_to_app(app_handle, verifier, store);
 }
 
 #[cfg(test)]
@@ -772,11 +889,242 @@ fn remove_dir_if_exists(path: &Path) -> Result<(), String> {
     }
 }
 
+struct AndroidResetHooks<'a> {
+    remove_file: &'a mut (dyn FnMut(&Path) -> Result<(), String> + Send),
+    remove_dir: &'a mut (dyn FnMut(&Path) -> Result<(), String> + Send),
+    delete_keystore_dek: &'a mut (dyn FnMut() -> Result<bool, String> + Send),
+    open_store: &'a mut (dyn FnMut(&Path) -> Result<LocalStore, String> + Send),
+    load_or_create_key: &'a mut (dyn FnMut(&Path) -> Result<ZeroizedP2pSecret, String> + Send),
+    close_mesh: &'a mut (dyn FnMut() -> Pin<Box<dyn Future<Output = bool> + Send>> + Send),
+    start_mesh: &'a mut (dyn FnMut([u8; 32]) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send>> + Send),
+}
+
+fn record_reset_failure(
+    reset_status: &Mutex<AccountResetStatus>,
+    stage: &str,
+    detail: String,
+    rollback_attempted: bool,
+    rollback_restored: bool,
+) -> String {
+    let tagged = format!("[reset_stage:{stage}] {detail}");
+    if let Ok(mut guard) = reset_status.lock() {
+        *guard = AccountResetStatus::FailedRecoverable {
+            stage: stage.to_string(),
+            detail: tagged.clone(),
+            rollback_attempted,
+            rollback_restored,
+        };
+    }
+    tagged
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_staged_android_reset(
+    path: &Path,
+    store: &Mutex<Result<LocalStore, String>>,
+    verifier: &Mutex<IncomingVerifier>,
+    p2p_mesh_error: &RwLock<Option<String>>,
+    p2p_secret_key: &Mutex<Option<ZeroizedP2pSecret>>,
+    vault_error: &Mutex<Option<String>>,
+    reset_status: &Mutex<AccountResetStatus>,
+    hooks: &mut AndroidResetHooks<'_>,
+) -> Result<(), String> {
+    let db_name = path
+        .file_name()
+        .ok_or_else(|| "Database path has no filename during account reset.".to_string())?
+        .to_string_lossy()
+        .to_string();
+    let previous_key_copy = {
+        let guard = p2p_secret_key
+            .lock()
+            .map_err(|_| "P2P key lock error during reset preparation.".to_string())?;
+        guard.as_ref().map(|k| k.0)
+    };
+    {
+        let _store_check = store
+            .lock()
+            .map_err(|_| "Local store lock error during reset preparation.".to_string())?;
+    }
+
+    if let Some(parent) = path.parent() {
+        let qdir = parent.join("quarantine");
+        if let Err(err) = (hooks.remove_dir)(&qdir) {
+            let mut zero_prev = previous_key_copy;
+            if let Some(ref mut k) = zero_prev {
+                k.zeroize();
+            }
+            return Err(record_reset_failure(
+                reset_status,
+                "quarantine_cleanup",
+                format!("{err}. Existing workspace and transport remain active."),
+                false,
+                true,
+            ));
+        }
+    }
+
+    let had_old_mesh = (hooks.close_mesh)().await;
+    {
+        let mut store_guard = store
+            .lock()
+            .map_err(|_| "Local store lock error.".to_string())?;
+        *store_guard = Err("Workspace recovery reset in progress.".to_string());
+    }
+
+    let keystore_res = match (hooks.delete_keystore_dek)() {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(
+            "Android Keystore did not confirm deletion of the previous account key.".to_string(),
+        ),
+        Err(err) => Err(format!(
+            "Unable to delete the Android Keystore vault key during account reset: {err}"
+        )),
+    };
+    if let Err(err) = keystore_res {
+        let mut rollback_restored = false;
+        if let Ok(restored_store) = (hooks.open_store)(path) {
+            if let Ok(mut store_guard) = store.lock() {
+                *store_guard = Ok(restored_store);
+            }
+            if had_old_mesh {
+                if let Some(mut prev_key) = previous_key_copy {
+                    let mesh_ok = (hooks.start_mesh)(prev_key).await.is_ok();
+                    prev_key.zeroize();
+                    rollback_restored = mesh_ok;
+                }
+            } else {
+                rollback_restored = true;
+            }
+        }
+        if !rollback_restored {
+            if let Ok(mut key_guard) = p2p_secret_key.lock() {
+                *key_guard = None;
+            }
+            if let Ok(mut err_guard) = vault_error.lock() {
+                *err_guard = Some(err.clone());
+            }
+        }
+        return Err(record_reset_failure(
+            reset_status,
+            "keystore_delete",
+            err,
+            true,
+            rollback_restored,
+        ));
+    }
+
+    let files_to_remove = [
+        path.to_path_buf(),
+        path.with_file_name(format!("{db_name}-wal")),
+        path.with_file_name(format!("{db_name}-shm")),
+        path.with_file_name("devchat_p2p.key"),
+        path.with_file_name("devchat_p2p.key.tmp"),
+    ];
+    for candidate in files_to_remove {
+        if let Err(err) = (hooks.remove_file)(&candidate) {
+            if let Ok(mut key_guard) = p2p_secret_key.lock() {
+                *key_guard = None;
+            }
+            if let Ok(mut err_guard) = vault_error.lock() {
+                *err_guard = Some(err.clone());
+            }
+            let mut zero_prev = previous_key_copy;
+            if let Some(ref mut k) = zero_prev {
+                k.zeroize();
+            }
+            return Err(record_reset_failure(
+                reset_status,
+                "file_cleanup",
+                format!("{err}. Retry reset to finish removing leftover workspace files."),
+                false,
+                false,
+            ));
+        }
+    }
+    let mut zero_prev = previous_key_copy;
+    if let Some(ref mut k) = zero_prev {
+        k.zeroize();
+    }
+
+    if let Ok(mut v_guard) = verifier.lock() {
+        v_guard.reset_state();
+    }
+    {
+        let mut key_guard = p2p_secret_key
+            .lock()
+            .map_err(|_| "P2P key lock error.".to_string())?;
+        *key_guard = None;
+    }
+
+    let reopened = match (hooks.open_store)(path) {
+        Ok(s) => s,
+        Err(err) => {
+            if let Ok(mut err_guard) = vault_error.lock() {
+                *err_guard = Some(err.clone());
+            }
+            return Err(record_reset_failure(
+                reset_status,
+                "storage_reopen",
+                format!("Previous data cleared, but new database failed to open: {err}"),
+                false,
+                false,
+            ));
+        }
+    };
+    {
+        let mut guard = store
+            .lock()
+            .map_err(|_| "Local store lock error.".to_string())?;
+        *guard = Ok(reopened);
+    }
+
+    let new_key = match (hooks.load_or_create_key)(path) {
+        Ok(k) => k,
+        Err(err) => {
+            if let Ok(mut err_guard) = vault_error.lock() {
+                *err_guard = Some(err.clone());
+            }
+            return Err(record_reset_failure(
+                reset_status,
+                "p2p_key_create",
+                format!("Fresh database opened, but P2P transport key failed to initialize: {err}"),
+                false,
+                false,
+            ));
+        }
+    };
+    let mut key_copy = new_key.0;
+    {
+        let mut key_guard = p2p_secret_key
+            .lock()
+            .map_err(|_| "P2P key lock error.".to_string())?;
+        *key_guard = Some(new_key);
+    }
+    if let Ok(mut err_guard) = vault_error.lock() {
+        *err_guard = None;
+    }
+
+    let mesh_res = (hooks.start_mesh)(key_copy).await;
+    key_copy.zeroize();
+    if let Err(err) = mesh_res {
+        *p2p_mesh_error.write().await = Some(err.clone());
+        return Err(record_reset_failure(
+            reset_status,
+            "p2p_restart",
+            format!("Storage reset completed, but P2P transport failed to restart: {err}"),
+            false,
+            false,
+        ));
+    }
+
+    if let Ok(mut guard) = reset_status.lock() {
+        *guard = AccountResetStatus::Idle;
+    }
+    Ok(())
+}
+
 #[tauri::command]
 async fn clear_workspace(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<(), String> {
-    // Always perform full database, Android Keystore DEK, quarantine, verifier,
-    // and P2P transport key teardown + regeneration on reset/account replacement
-    // so a new or restored local identity never inherits previous state.
     let path = {
         let existing = state
             .db_path
@@ -796,86 +1144,93 @@ async fn clear_workspace(app: tauri::AppHandle, state: State<'_, AppState>) -> R
         *db_guard = Ok(path.clone());
     }
 
-    if let Some(old_mesh) = state.p2p_mesh.write().await.take() {
-        old_mesh.close().await;
-    }
-
-    if let Ok(mut v_guard) = state.verifier.lock() {
-        v_guard.reset_state();
-    }
-
-    // Close and drop any active SQLite connection before removing database and WAL/SHM files.
-    {
-        let mut store_guard = state
-            .store
-            .lock()
-            .map_err(|_| "Local store lock error.".to_string())?;
-        *store_guard = Err("Workspace recovery reset in progress.".to_string());
-    }
-
-    let db_name = path
-        .file_name()
-        .ok_or_else(|| "Database path has no filename during account reset.".to_string())?
-        .to_string_lossy();
-    let files_to_remove = [
-        path.clone(),
-        path.with_file_name(format!("{db_name}-wal")),
-        path.with_file_name(format!("{db_name}-shm")),
-        path.with_file_name("devchat_p2p.key"),
-        path.with_file_name("devchat_p2p.key.tmp"),
-    ];
-    for candidate in files_to_remove {
-        remove_file_if_exists(&candidate)?;
-    }
-    if let Some(parent) = path.parent() {
-        remove_dir_if_exists(&parent.join("quarantine"))?;
-    }
-    #[cfg(target_os = "android")]
-    {
-        let deleted = devchat_crypto::android_keystore::delete_vault_dek()
-            .map_err(|err| format!("Unable to delete the Android Keystore vault key during account reset: {err}"))?;
-        if !deleted {
-            return Err("Android Keystore did not confirm deletion of the previous account key. Reset stopped to prevent identity reuse.".to_string());
-        }
-    }
-
-    let reopened = LocalStore::open(&path).map_err(|e| e.to_string())?;
-    {
-        let mut guard = state
-            .store
-            .lock()
-            .map_err(|_| "Local store lock error.".to_string())?;
-        *guard = Ok(reopened);
-    }
-
-    let new_key = load_or_create_p2p_secret_key(&path)?;
-    let mut key_copy = new_key.0;
-    {
-        let mut key_guard = state
-            .p2p_secret_key
-            .lock()
-            .map_err(|_| "P2P key lock error.".to_string())?;
-        *key_guard = Some(new_key);
-    }
-    if let Ok(mut err_guard) = state.vault_error.lock() {
-        *err_guard = None;
-    }
-
     let relay_cfg = state.p2p_relay_config.read().await.clone();
-    let res = start_p2p_mesh_with_key(
-        app,
-        Arc::clone(&state.p2p_mesh),
-        Arc::clone(&state.p2p_mesh_error),
-        Arc::clone(&state.connection_registry),
-        Arc::clone(&state.verifier),
-        Arc::clone(&state.store),
-        relay_cfg,
-        key_copy,
+    let mut remove_file_fn = remove_file_if_exists;
+    let mut remove_dir_fn = remove_dir_if_exists;
+    let mut delete_keystore_fn = || -> Result<bool, String> {
+        #[cfg(target_os = "android")]
+        {
+            devchat_crypto::android_keystore::delete_vault_dek()
+                .map_err(|err| err.to_string())
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            Ok(true)
+        }
+    };
+    let mut open_store_fn = |p: &Path| LocalStore::open(p).map_err(|e| e.to_string());
+    let mut load_or_create_key_fn = load_or_create_p2p_secret_key;
+
+    let mesh_for_close = Arc::clone(&state.p2p_mesh);
+    let mut close_mesh_fn = || -> Pin<Box<dyn Future<Output = bool> + Send>> {
+        let mesh = Arc::clone(&mesh_for_close);
+        Box::pin(async move {
+            if let Some(old_mesh) = mesh.write().await.take() {
+                old_mesh.close().await;
+                true
+            } else {
+                false
+            }
+        })
+    };
+
+    let app_for_start = app.clone();
+    let p2p_mesh_for_start = Arc::clone(&state.p2p_mesh);
+    let p2p_err_for_start = Arc::clone(&state.p2p_mesh_error);
+    let reg_for_start = Arc::clone(&state.connection_registry);
+    let verifier_for_start = Arc::clone(&state.verifier);
+    let store_for_start = Arc::clone(&state.store);
+    let mut start_mesh_fn = |key_copy: [u8; 32]| -> Pin<Box<dyn Future<Output = Result<String, String>> + Send>> {
+        let app_c = app_for_start.clone();
+        let mesh_c = Arc::clone(&p2p_mesh_for_start);
+        let err_c = Arc::clone(&p2p_err_for_start);
+        let reg_c = Arc::clone(&reg_for_start);
+        let ver_c = Arc::clone(&verifier_for_start);
+        let store_c = Arc::clone(&store_for_start);
+        let relay_c = relay_cfg.clone();
+        Box::pin(async move {
+            start_p2p_mesh_with_key(
+                app_c, mesh_c, err_c, reg_c, ver_c, store_c, relay_c, key_copy,
+            )
+            .await
+        })
+    };
+
+    let mut hooks = AndroidResetHooks {
+        remove_file: &mut remove_file_fn,
+        remove_dir: &mut remove_dir_fn,
+        delete_keystore_dek: &mut delete_keystore_fn,
+        open_store: &mut open_store_fn,
+        load_or_create_key: &mut load_or_create_key_fn,
+        close_mesh: &mut close_mesh_fn,
+        start_mesh: &mut start_mesh_fn,
+    };
+
+    execute_staged_android_reset(
+        &path,
+        &state.store,
+        &state.verifier,
+        &state.p2p_mesh_error,
+        &state.p2p_secret_key,
+        &state.vault_error,
+        &state.reset_status,
+        &mut hooks,
     )
-    .await;
-    key_copy.zeroize();
-    res?;
-    Ok(())
+    .await
+}
+
+#[tauri::command]
+fn get_account_reset_status(state: State<'_, AppState>) -> AccountResetStatus {
+    state
+        .reset_status
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_else(|_| AccountResetStatus::FailedRecoverable {
+            stage: "status_lock".to_string(),
+            detail: "Reset status lock unavailable".to_string(),
+            rollback_attempted: false,
+            rollback_restored: false,
+        })
 }
 
 #[tauri::command]
@@ -885,6 +1240,7 @@ fn sync_verifier_rooms(
     rooms: Vec<VerifierRoomSnapshot>,
 ) -> Result<(), String> {
     let backend = StoreBackedReplaySpool(&state.store);
+    let mut overflow_notices = Vec::new();
     {
         let mut guard = state
             .verifier
@@ -894,22 +1250,41 @@ fn sync_verifier_rooms(
         let drained = guard.drain_reverified_unknown(None, unix_now_ms() as u64, &backend);
         for evt in drained {
             if matches!(evt, VerifiedEvent::Rejected { .. } | VerifiedEvent::UnknownSenderNeedsLogSync { .. }) {
-                guard.push_notice(evt);
+                if let Err(overflow) = guard.push_notice(evt) {
+                    overflow_notices.push(overflow);
+                }
             }
         }
     }
-    flush_verifier_events_to_app(&app, &state.verifier);
+    for overflow in overflow_notices {
+        persist_required_notice_to_store(&state.store, &overflow);
+    }
+    flush_verifier_events_to_app(&app, &state.verifier, &state.store);
     Ok(())
 }
 
 #[tauri::command]
 fn drain_verifier_events(state: State<'_, AppState>) -> Result<Vec<VerifiedEvent>, String> {
-    let mut guard = state
-        .verifier
-        .lock()
-        .map_err(|_| "Verifier lock error.".to_string())?;
-    let mut out = guard.drain_notices(64);
-    out.extend(guard.queue.pop_batch(256));
+    let mut out = {
+        let mut guard = state
+            .verifier
+            .lock()
+            .map_err(|_| "Verifier lock error.".to_string())?;
+        let mut items = guard.drain_notices(64);
+        items.extend(guard.queue.pop_batch(256));
+        items
+    };
+    if let Ok(guard) = state.store.lock() {
+        if let Ok(db) = guard.as_ref() {
+            if let Ok(durable) = db.load_pending_sync_notices(64) {
+                for (room_id, sender_id) in durable {
+                    if db.ack_pending_sync_notice(&room_id, &sender_id).unwrap_or(false) {
+                        out.push(VerifiedEvent::UnknownSenderNeedsLogSync { room_id, sender_id });
+                    }
+                }
+            }
+        }
+    }
     Ok(out)
 }
 
@@ -1149,6 +1524,48 @@ async fn punch_p2p_peer(
         Ok(handle.send_hole_punch_probes(&parsed_addrs))
     } else {
         Ok(0)
+    }
+}
+
+#[tauri::command]
+async fn coordinate_p2p_punch_session(
+    state: State<'_, AppState>,
+    session_id: String,
+    direct_addrs: Vec<String>,
+    start_delay_ms: u64,
+    duration_ms: u64,
+) -> Result<usize, String> {
+    validate_identifier(&session_id, "Punch session ID")?;
+    let parsed_raw: Vec<SocketAddr> = direct_addrs
+        .iter()
+        .take(12)
+        .filter_map(|raw| raw.trim().parse::<SocketAddr>().ok())
+        .collect();
+    let parsed_addrs = collect_valid_direct_addrs(parsed_raw);
+    if parsed_addrs.is_empty() {
+        return Ok(0);
+    }
+    let guard = state.p2p_mesh.read().await;
+    if let Some(handle) = guard.as_ref() {
+        handle
+            .coordinate_punch_session(&session_id, &parsed_addrs, start_delay_ms, duration_ms)
+            .map_err(|e| e.to_string())
+    } else {
+        Ok(0)
+    }
+}
+
+#[tauri::command]
+async fn cancel_p2p_punch_session(
+    state: State<'_, AppState>,
+    session_id: String,
+) -> Result<bool, String> {
+    validate_identifier(&session_id, "Punch session ID")?;
+    let guard = state.p2p_mesh.read().await;
+    if let Some(handle) = guard.as_ref() {
+        Ok(handle.cancel_punch_session(&session_id))
+    } else {
+        Ok(false)
     }
 }
 
@@ -1830,6 +2247,7 @@ pub fn run() {
                 peer_relay,
                 connection_registry,
                 verifier,
+                reset_status: Arc::new(Mutex::new(AccountResetStatus::Idle)),
             });
 
             #[cfg(target_os = "android")]
@@ -1916,6 +2334,7 @@ pub fn run() {
             load_workspace,
             save_workspace,
             clear_workspace,
+            get_account_reset_status,
             retry_vault_unlock,
             sync_verifier_rooms,
             drain_verifier_events,
@@ -1935,6 +2354,8 @@ pub fn run() {
             set_resource_profile,
             connect_and_send_p2p_packet,
             punch_p2p_peer,
+            coordinate_p2p_punch_session,
+            cancel_p2p_punch_session,
             disconnect_p2p_peer,
             configure_p2p_relay,
             sync_peer_relay_room_members,
@@ -2294,5 +2715,224 @@ mod tests {
             db_path.with_file_name(format!("{db_name}-shm")),
             std::path::PathBuf::from("/tmp/custom-devchat.sqlite-shm")
         );
+    }
+
+    #[test]
+    fn failed_notice_emit_preserves_required_notices_and_recovers_via_retry_and_durable_spool() {
+        let store = Arc::new(Mutex::new(Ok(LocalStore::open_in_memory().unwrap())));
+        let verifier = Arc::new(Mutex::new(devchat_net::verifier::IncomingVerifier::new(
+            devchat_net::verifier::QueueLimits::android(),
+        )));
+
+        {
+            let mut guard = verifier.lock().unwrap();
+            for i in 0..(devchat_net::verifier::MAX_REQUIRED_SYNC_NOTICES + 2) {
+                let evt = VerifiedEvent::UnknownSenderNeedsLogSync {
+                    room_id: "room-sync".to_string(),
+                    sender_id: format!("peer-{i}"),
+                };
+                if let Err(overflow) = guard.push_notice(evt) {
+                    persist_required_notice_to_store(&store, &overflow);
+                }
+            }
+        }
+
+        // First flush fails on the very first event -> requeues cleanly and keeps remaining notices safe
+        let mut attempt = 0usize;
+        let needs_retry = flush_verifier_events_with_emitter(&verifier, &store, |_| {
+            attempt += 1;
+            Err("webview unavailable".to_string())
+        });
+        assert!(needs_retry);
+        assert_eq!(attempt, 1);
+
+        // Next retry succeeds -> delivers all in-memory required notices AND all overflow durable notices cleanly
+        let mut delivered_senders = Vec::new();
+        let still_needs_retry = flush_verifier_events_with_emitter(&verifier, &store, |evt| {
+            if let VerifiedEvent::UnknownSenderNeedsLogSync { sender_id, .. } = evt {
+                delivered_senders.push(sender_id.clone());
+            }
+            Ok(())
+        });
+        assert!(!still_needs_retry);
+        assert_eq!(
+            delivered_senders.len(),
+            devchat_net::verifier::MAX_REQUIRED_SYNC_NOTICES + 2
+        );
+        assert!(delivered_senders.contains(&"peer-0".to_string()));
+        assert!(delivered_senders.contains(&format!("peer-{}", devchat_net::verifier::MAX_REQUIRED_SYNC_NOTICES + 1)));
+    }
+
+    #[test]
+    fn android_reset_recovers_and_rolls_back_across_all_injected_failure_stages() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let dir = std::env::temp_dir().join(format!(
+                "devchat-and-reset-{}-{}",
+                std::process::id(),
+                unix_now_ms()
+            ));
+            std::fs::create_dir_all(dir.join("quarantine")).unwrap();
+            let db_path = dir.join("devchat.db");
+
+            let old_key = [11u8; 32];
+            let new_key = [22u8; 32];
+            let init_store = LocalStore::open_in_memory().unwrap();
+            init_store
+                .save_workspace_json(r#"{"identity":{"authorId":"old-a"}}"#, 1000)
+                .unwrap();
+
+            let store = Mutex::new(Ok(init_store));
+            let verifier = Mutex::new(devchat_net::verifier::IncomingVerifier::new(
+                devchat_net::verifier::QueueLimits::android(),
+            ));
+            verifier
+                .lock()
+                .unwrap()
+                .push_notice(VerifiedEvent::UnknownSenderNeedsLogSync {
+                    room_id: "r1".to_string(),
+                    sender_id: "p1".to_string(),
+                })
+                .unwrap();
+            let p2p_mesh_error = RwLock::new(None);
+            let p2p_secret_key = Mutex::new(Some(ZeroizedP2pSecret(old_key)));
+            let vault_error = Mutex::new(None);
+            let reset_status = Mutex::new(AccountResetStatus::Idle);
+            let active_mesh_key = Arc::new(Mutex::new(Some(old_key)));
+
+            async fn invoke_stage(
+                db_path: &Path,
+                store: &Mutex<Result<LocalStore, String>>,
+                verifier: &Mutex<IncomingVerifier>,
+                p2p_mesh_error: &RwLock<Option<String>>,
+                p2p_secret_key: &Mutex<Option<ZeroizedP2pSecret>>,
+                vault_error: &Mutex<Option<String>>,
+                reset_status: &Mutex<AccountResetStatus>,
+                active_mesh_key: &Arc<Mutex<Option<[u8; 32]>>>,
+                new_key: [u8; 32],
+                fail_qdir: bool,
+                fail_keystore: bool,
+                fail_file: bool,
+                fail_reopen: bool,
+                fail_mesh: bool,
+            ) -> Result<(), String> {
+                let mut rm_file = move |_: &Path| {
+                    if fail_file {
+                        Err("injected file unlink error".to_string())
+                    } else {
+                        Ok(())
+                    }
+                };
+                let mut rm_dir = move |_: &Path| {
+                    if fail_qdir {
+                        Err("injected quarantine dir error".to_string())
+                    } else {
+                        Ok(())
+                    }
+                };
+                let mut del_ks = move || {
+                    if fail_keystore {
+                        Err("injected Keystore error".to_string())
+                    } else {
+                        Ok(true)
+                    }
+                };
+                let mut open_st = move |_: &Path| {
+                    if fail_reopen && !fail_keystore {
+                        Err("injected storage reopen error".to_string())
+                    } else {
+                        let s = LocalStore::open_in_memory().unwrap();
+                        if fail_keystore {
+                            s.save_workspace_json(r#"{"identity":{"authorId":"old-a"}}"#, 1000)
+                                .unwrap();
+                        }
+                        Ok(s)
+                    }
+                };
+                let mut load_key = move |_: &Path| Ok(ZeroizedP2pSecret(new_key));
+                let mesh_close = Arc::clone(active_mesh_key);
+                let mut close_m = move || -> Pin<Box<dyn Future<Output = bool> + Send>> {
+                    let m = Arc::clone(&mesh_close);
+                    Box::pin(async move { m.lock().unwrap().take().is_some() })
+                };
+                let mesh_start = Arc::clone(active_mesh_key);
+                let mut start_m = move |k: [u8; 32]| -> Pin<Box<dyn Future<Output = Result<String, String>> + Send>> {
+                    let m = Arc::clone(&mesh_start);
+                    Box::pin(async move {
+                        if fail_mesh {
+                            Err("injected P2P bind error".to_string())
+                        } else {
+                            *m.lock().unwrap() = Some(k);
+                            Ok("new-eid".to_string())
+                        }
+                    })
+                };
+                let mut hooks = AndroidResetHooks {
+                    remove_file: &mut rm_file,
+                    remove_dir: &mut rm_dir,
+                    delete_keystore_dek: &mut del_ks,
+                    open_store: &mut open_st,
+                    load_or_create_key: &mut load_key,
+                    close_mesh: &mut close_m,
+                    start_mesh: &mut start_m,
+                };
+                execute_staged_android_reset(
+                    db_path,
+                    store,
+                    verifier,
+                    p2p_mesh_error,
+                    p2p_secret_key,
+                    vault_error,
+                    reset_status,
+                    &mut hooks,
+                )
+                .await
+            }
+
+            // 1. Quarantine deletion fails -> old runtime untouched!
+            let e1 = invoke_stage(&db_path, &store, &verifier, &p2p_mesh_error, &p2p_secret_key, &vault_error, &reset_status, &active_mesh_key, new_key, true, false, false, false, false).await.unwrap_err();
+            assert!(e1.contains("quarantine_cleanup"));
+            assert_eq!(*active_mesh_key.lock().unwrap(), Some(old_key));
+            assert!(store.lock().unwrap().is_ok());
+
+            // 2. Keystore deletion fails -> rolls back store AND old P2P mesh cleanly!
+            let e2 = invoke_stage(&db_path, &store, &verifier, &p2p_mesh_error, &p2p_secret_key, &vault_error, &reset_status, &active_mesh_key, new_key, false, true, false, false, false).await.unwrap_err();
+            assert!(e2.contains("keystore_delete"));
+            assert_eq!(*active_mesh_key.lock().unwrap(), Some(old_key));
+            assert!(store.lock().unwrap().as_ref().unwrap().load_workspace_json().unwrap().is_some());
+            assert!(matches!(
+                *reset_status.lock().unwrap(),
+                AccountResetStatus::FailedRecoverable { rollback_restored: true, .. }
+            ));
+
+            // 3. File deletion fails -> enters FailedRecoverable, wipes secret key cleanly!
+            let e3 = invoke_stage(&db_path, &store, &verifier, &p2p_mesh_error, &p2p_secret_key, &vault_error, &reset_status, &active_mesh_key, new_key, false, false, true, false, false).await.unwrap_err();
+            assert!(e3.contains("file_cleanup"));
+            assert!(p2p_secret_key.lock().unwrap().is_none());
+            assert!(store.lock().unwrap().is_err());
+
+            // 4. Storage reopen fails -> enters FailedRecoverable!
+            let e4 = invoke_stage(&db_path, &store, &verifier, &p2p_mesh_error, &p2p_secret_key, &vault_error, &reset_status, &active_mesh_key, new_key, false, false, false, true, false).await.unwrap_err();
+            assert!(e4.contains("storage_reopen"));
+            assert!(p2p_secret_key.lock().unwrap().is_none());
+
+            // 5. P2P restart fails -> storage ready, no stale mesh running, enters FailedRecoverable!
+            let e5 = invoke_stage(&db_path, &store, &verifier, &p2p_mesh_error, &p2p_secret_key, &vault_error, &reset_status, &active_mesh_key, new_key, false, false, false, false, true).await.unwrap_err();
+            assert!(e5.contains("p2p_restart"));
+            assert!(active_mesh_key.lock().unwrap().is_none());
+            assert!(store.lock().unwrap().is_ok());
+
+            // 6. Clean retry completes recovery with brand-new identity key and never reuses old_key!
+            invoke_stage(&db_path, &store, &verifier, &p2p_mesh_error, &p2p_secret_key, &vault_error, &reset_status, &active_mesh_key, new_key, false, false, false, false, false).await.unwrap();
+            assert_eq!(*reset_status.lock().unwrap(), AccountResetStatus::Idle);
+            assert_eq!(*active_mesh_key.lock().unwrap(), Some(new_key));
+            assert_ne!(p2p_secret_key.lock().unwrap().as_ref().unwrap().0, old_key);
+            assert_eq!(verifier.lock().unwrap().required_notice_len(), 0);
+
+            let _ = std::fs::remove_dir_all(&dir);
+        });
     }
 }

@@ -20,7 +20,9 @@ jobs:
         with:
           distribution: temurin
           java-version: 21
-      - uses: android-actions/setup-android@v3
+      - uses: android-actions/setup-android@v4
+        with:
+          packages: platform-tools build-tools;36.0.0 platforms;android-36 ndk;27.2.12479018
       - name: Install frontend dependencies
         run: npm ci
       - name: Typecheck, test, and build frontend
@@ -30,6 +32,24 @@ jobs:
           npm run build
       - name: Run Rust workspace unit & security tests
         run: cargo test --workspace
-      - name: Run Android Gradle JVM unit tests
+      - name: Verify Android Rust target compiles
+        run: |
+          NDK_DIR=$(ls -d "$ANDROID_HOME/ndk/"* | sort -V | tail -n 1)
+          LLVM_BIN="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CC_aarch64_linux_android="$LLVM_BIN/aarch64-linux-android24-clang"
+          export AR_aarch64_linux_android="$LLVM_BIN/llvm-ar"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$LLVM_BIN/aarch64-linux-android24-clang"
+          cargo check --manifest-path src-tauri/Cargo.toml --target aarch64-linux-android --features custom-protocol
+      - name: Initialize Tauri Android project and apply overlay
+        run: |
+          npx --no-install tauri android init --ci
+          cp -R src-tauri/android-overlay/. src-tauri/gen/android/
+      - name: Run Android Gradle JVM unit tests and debug APK assembly
         working-directory: src-tauri/gen/android
-        run: chmod +x gradlew && ./gradlew testDebugUnitTest --no-daemon
+        run: |
+          chmod +x gradlew
+          ./gradlew testArm64DebugUnitTest assembleArm64Debug -x rustBuildArm64Debug --no-daemon
+      # Protected release APK builds require GitHub Actions secrets / local keystore.properties:
+      #   DEVCHAT_ANDROID_STORE_FILE, DEVCHAT_ANDROID_STORE_PASSWORD,
+      #   DEVCHAT_ANDROID_KEY_ALIAS, DEVCHAT_ANDROID_KEY_PASSWORD
+      # Release signing is enforced fail-closed by app/build.gradle.kts; do not commit keystores.

@@ -226,8 +226,9 @@ import {
   lookupNativeRendezvousRoom,
   markNativeVerifierSyncActive,
   notifyNativeNetworkChanged,
+  cancelNativeP2pPunchSession,
+  coordinateNativeP2pPunchSession,
   pruneExpiredNativeSpooledMessages,
-  punchNativeP2pPeer,
   recordNativeVerifierSeenMessage,
   saveNativeWorkspaceResult,
   setNativeResourceProfile,
@@ -251,6 +252,13 @@ import {
   type ResourceProfile,
   type TransportPathKind,
 } from './engine/transport';
+import {
+  buildSignedPunchCoordPacket,
+  createPunchSessionId,
+  handleInboundPunchCoord,
+  PUNCH_COORD_DEFAULT_DELAY_MS,
+  PUNCH_COORD_DEFAULT_DURATION_MS,
+} from './engine/punchCoordination';
 import { PendingControlQueue } from './engine/pendingControl';
 import {
   PeerEndpointDirectory,
@@ -306,10 +314,12 @@ import {
   recordSequence,
 } from './engine/sync';
 import {
-  MAX_DEFERRED_SPOOL_ITEMS,
   SPOOL_DEFER_MAX_AGE_MS,
+  mergeAndDeduplicateDeferredSpool,
   recoverSpooledVerifiedRecords,
+  sweepNativeSpoolPages,
   type PendingPersistAckItem,
+  type SpoolSweepCursor,
   type SpooledRecordInput,
 } from './engine/spoolRecovery';
 import {
@@ -812,7 +822,13 @@ export default function App() {
   const meshRef = useRef<BrowserLanMesh | null>(null);
   const pendingPersistAckRef = useRef<PendingPersistAckItem[]>([]);
   const deferredSpoolRef = useRef<SpooledRecordInput[]>([]);
+  const deferredOverflowRef = useRef<boolean>(false);
   const spooledBootRecoveredRef = useRef<boolean>(false);
+  const spooledBootPrunedRef = useRef<boolean>(false);
+  const spooledBootInFlightRef = useRef<boolean>(false);
+  const spooledBootCursorRef = useRef<SpoolSweepCursor>({ afterMs: null, afterSpoolId: null });
+  const spooledRetryCountRef = useRef<number>(0);
+  const [spoolRecoveryTick, setSpoolRecoveryTick] = useState<number>(0);
   const logEndRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
@@ -1684,6 +1700,47 @@ export default function App() {
                     buildSelfHelloPacket(me, activeRooms),
                     dialTargets,
                   );
+                  const peerPunchAddrs = sanitizeDirectSocketAddrs(
+                    upserted.candidate.directAddrs,
+                  );
+                  const localPunchAddrs = sanitizeDirectSocketAddrs(
+                    nativeDirectAddrsRef.current,
+                  );
+                  if (
+                    isTauriRuntime() &&
+                    nativeEndpointIdRef.current &&
+                    peerPunchAddrs.length > 0 &&
+                    localPunchAddrs.length > 0
+                  ) {
+                    const coordRoom = activeRooms.find(
+                      (r) => r.members[upserted.candidate!.authorId]?.status === 'active',
+                    );
+                    const sessionId = createPunchSessionId('disc');
+                    void coordinateNativeP2pPunchSession({
+                      sessionId,
+                      directAddrs: peerPunchAddrs,
+                      startDelayMs: PUNCH_COORD_DEFAULT_DELAY_MS,
+                      durationMs: PUNCH_COORD_DEFAULT_DURATION_MS,
+                    });
+                    void buildSignedPunchCoordPacket({
+                      identity: me,
+                      targetId: upserted.candidate.authorId,
+                      roomId: coordRoom?.roomId,
+                      sessionId,
+                      phase: 'offer',
+                      endpointId: nativeEndpointIdRef.current,
+                      relayUrl: nativeRelayUrlRef.current,
+                      directAddrs: localPunchAddrs,
+                      startDelayMs: PUNCH_COORD_DEFAULT_DELAY_MS,
+                      durationMs: PUNCH_COORD_DEFAULT_DURATION_MS,
+                    })
+                      .then((punchOffer) =>
+                        sendControlEverywhere(meshRef.current, punchOffer, dialTargets),
+                      )
+                      .catch(() => {
+                        void cancelNativeP2pPunchSession(sessionId);
+                      });
+                  }
                 }
               }
             }
@@ -2119,7 +2176,22 @@ export default function App() {
         rooms: prev,
         diagnostics: stateRef.current.diagnostics,
       });
-      deferredSpoolRef.current = outcome.deferredRecords;
+      const processedIds = new Set<string>();
+      for (const item of outcome.ackableItems) {
+        if (item.spoolId) processedIds.add(item.spoolId);
+      }
+      for (const badId of outcome.corruptSpoolIds) processedIds.add(badId);
+      for (const oldId of outcome.expiredSpoolIds) processedIds.add(oldId);
+
+      const merged = mergeAndDeduplicateDeferredSpool({
+        existing: deferredSpoolRef.current,
+        incoming: outcome.deferredRecords,
+        excludeSpoolIds: processedIds,
+      });
+      deferredSpoolRef.current = merged.records;
+      if (outcome.deferredOverflow || merged.overflowed) {
+        deferredOverflowRef.current = true;
+      }
       if (outcome.ackableItems.length > 0) {
         pendingPersistAckRef.current.push(...outcome.ackableItems);
       }
@@ -2128,8 +2200,8 @@ export default function App() {
           void ackNativeSpooledMessage(badId);
         }
       }
-      if (outcome.expiredSpoolIds.length > 0 && isTauriRuntime()) {
-        for (const oldId of outcome.expiredSpoolIds) {
+      if ((outcome.expiredSpoolIds.length > 0 || merged.expiredSpoolIds.length > 0) && isTauriRuntime()) {
+        for (const oldId of [...outcome.expiredSpoolIds, ...merged.expiredSpoolIds]) {
           void ackNativeSpooledMessage(oldId);
         }
       }
@@ -2140,47 +2212,98 @@ export default function App() {
     });
   }, []);
 
-  // Recover any Rust-verified messages spooled on disk before a previous crash/shutdown using cursor pagination.
+  // Recover any Rust-verified messages spooled on disk before a previous crash/shutdown using bounded slices and retryable cursor pagination.
   useEffect(() => {
     if (!ready || !identity || !isTauriRuntime() || spooledBootRecoveredRef.current) return;
-    spooledBootRecoveredRef.current = true;
-    void (async () => {
-      await pruneExpiredNativeSpooledMessages(SPOOL_DEFER_MAX_AGE_MS);
-      let cursorMs: number | null = null;
-      let cursorId: string | null = null;
-      for (let pageIdx = 0; pageIdx < 32; pageIdx += 1) {
-        const page = await loadNativeSpooledMessagesPage({
-          afterMs: cursorMs,
-          afterSpoolId: cursorId,
-          limit: 128,
-        });
-        if (page.unreadableSpoolIds.length > 0) {
-          setDiagnostics((d) => {
-            let next = d;
-            for (const badId of page.unreadableSpoolIds) {
-              next = recordDrop(next, 'invalid_signature');
-              void ackNativeSpooledMessage(badId);
-            }
-            return next;
-          });
-        }
-        if (page.records.length > 0) {
-          applySpooledRecoveryPass(page.records);
-        }
-        if (!page.hasMore || page.nextCursorMs == null || !page.nextCursorId) {
-          break;
-        }
-        cursorMs = page.nextCursorMs;
-        cursorId = page.nextCursorId;
-      }
-    })();
-  }, [ready, identity, applySpooledRecoveryPass]);
+    let cancelled = false;
+    let retryTimer: number | null = null;
 
-  // Retry deferred spooled entries whenever room membership or epoch keys update.
+    const runSlice = async () => {
+      if (cancelled || spooledBootInFlightRef.current || spooledBootRecoveredRef.current) return;
+      spooledBootInFlightRef.current = true;
+      try {
+        if (!spooledBootPrunedRef.current) {
+          const pruneRes = await pruneExpiredNativeSpooledMessages(SPOOL_DEFER_MAX_AGE_MS);
+          if (cancelled) return;
+          if (!pruneRes.ok) {
+            spooledRetryCountRef.current += 1;
+            const delayMs = Math.min(30_000, 1000 * Math.pow(2, Math.min(spooledRetryCountRef.current - 1, 5)));
+            setComposerNotice(`Local spool prune delayed; retrying automatically.`);
+            retryTimer = window.setTimeout(() => void runSlice(), delayMs);
+            return;
+          }
+          spooledBootPrunedRef.current = true;
+        }
+
+        const sweepRes = await sweepNativeSpoolPages({
+          loadPage: loadNativeSpooledMessagesPage,
+          initialCursor: spooledBootCursorRef.current,
+          pageLimit: 128,
+          maxPagesPerSlice: 8,
+          isCancelled: () => cancelled,
+          onPage: (page) => {
+            if (page.unreadableSpoolIds.length > 0) {
+              setDiagnostics((d) => {
+                let next = d;
+                for (const badId of page.unreadableSpoolIds) {
+                  next = recordDrop(next, 'invalid_signature');
+                  void ackNativeSpooledMessage(badId);
+                }
+                return next;
+              });
+            }
+            if (page.records.length > 0) {
+              applySpooledRecoveryPass(page.records);
+            }
+          },
+        });
+        spooledBootCursorRef.current = sweepRes.nextCursor;
+        if (cancelled) return;
+
+        if (sweepRes.error) {
+          spooledRetryCountRef.current += 1;
+          const delayMs = Math.min(30_000, 1000 * Math.pow(2, Math.min(spooledRetryCountRef.current - 1, 5)));
+          setComposerNotice(`Recovered ${sweepRes.recordsProcessed} pending messages; retrying remaining recovery.`);
+          retryTimer = window.setTimeout(() => void runSlice(), delayMs);
+          return;
+        }
+
+        if (!sweepRes.completed) {
+          // Yield back to UI event loop before continuing the next unbounded cursor slice.
+          retryTimer = window.setTimeout(() => void runSlice(), 0);
+          return;
+        }
+
+        spooledBootRecoveredRef.current = true;
+        spooledRetryCountRef.current = 0;
+        spooledBootCursorRef.current = { afterMs: null, afterSpoolId: null };
+      } finally {
+        spooledBootInFlightRef.current = false;
+      }
+    };
+
+    void runSlice();
+    return () => {
+      cancelled = true;
+      if (retryTimer !== null) {
+        window.clearTimeout(retryTimer);
+      }
+    };
+  }, [ready, identity, spoolRecoveryTick, applySpooledRecoveryPass]);
+
+  // Retry deferred spooled entries whenever room membership or epoch keys update, and re-sweep SQLite if deferred cache had overflowed.
   useEffect(() => {
-    if (!ready || !isTauriRuntime() || deferredSpoolRef.current.length === 0) return;
-    const pending = deferredSpoolRef.current.splice(0);
-    applySpooledRecoveryPass(pending);
+    if (!ready || !isTauriRuntime()) return;
+    if (deferredSpoolRef.current.length > 0) {
+      const pending = deferredSpoolRef.current.splice(0);
+      applySpooledRecoveryPass(pending);
+    }
+    if (deferredOverflowRef.current && spooledBootRecoveredRef.current && !spooledBootInFlightRef.current) {
+      deferredOverflowRef.current = false;
+      spooledBootRecoveredRef.current = false;
+      spooledBootCursorRef.current = { afterMs: null, afterSpoolId: null };
+      setSpoolRecoveryTick((tick) => tick + 1);
+    }
   }, [ready, rooms, applySpooledRecoveryPass]);
 
   // Real multi-tab LAN mesh over BroadcastChannel + Rust Verified Incoming Pipeline in Tauri
@@ -2883,7 +3006,37 @@ export default function App() {
                 };
               }
               if (isTauriRuntime() && upserted && upserted.directAddrs.length > 0) {
-                void punchNativeP2pPeer(upserted.directAddrs);
+                const sessionId = createPunchSessionId('join');
+                void coordinateNativeP2pPunchSession({
+                  sessionId,
+                  directAddrs: upserted.directAddrs,
+                  startDelayMs: PUNCH_COORD_DEFAULT_DELAY_MS,
+                  durationMs: PUNCH_COORD_DEFAULT_DURATION_MS,
+                });
+                const localPunchAddrs = sanitizeDirectSocketAddrs(
+                  nativeDirectAddrsRef.current,
+                );
+                if (nativeEndpointIdRef.current && localPunchAddrs.length > 0) {
+                  void buildSignedPunchCoordPacket({
+                    identity: host,
+                    targetId: pkt.senderId,
+                    roomId: verdict.rooms[0]?.roomId,
+                    sessionId,
+                    phase: 'offer',
+                    endpointId: nativeEndpointIdRef.current,
+                    relayUrl: nativeRelayUrlRef.current,
+                    directAddrs: localPunchAddrs,
+                    startDelayMs: PUNCH_COORD_DEFAULT_DELAY_MS,
+                    durationMs: PUNCH_COORD_DEFAULT_DURATION_MS,
+                    nowMs: now,
+                  })
+                    .then((punchOffer) =>
+                      sendControlEverywhere(mesh, punchOffer, [pkt.senderId]),
+                    )
+                    .catch(() => {
+                      void cancelNativeP2pPunchSession(sessionId);
+                    });
+                }
               }
             }
             for (const room of verdict.rooms) {
@@ -2983,6 +3136,44 @@ export default function App() {
                   : {}),
               };
             }
+            if (
+              verdict.status === 'ok' &&
+              isTauriRuntime() &&
+              upserted &&
+              upserted.directAddrs.length > 0
+            ) {
+              const sessionId = createPunchSessionId('join');
+              void coordinateNativeP2pPunchSession({
+                sessionId,
+                directAddrs: upserted.directAddrs,
+                startDelayMs: PUNCH_COORD_DEFAULT_DELAY_MS,
+                durationMs: PUNCH_COORD_DEFAULT_DURATION_MS,
+              });
+              const localPunchAddrs = sanitizeDirectSocketAddrs(
+                nativeDirectAddrsRef.current,
+              );
+              if (nativeEndpointIdRef.current && localPunchAddrs.length > 0) {
+                void buildSignedPunchCoordPacket({
+                  identity: host,
+                  targetId: pkt.senderId,
+                  roomId: verdict.room.roomId,
+                  sessionId,
+                  phase: 'offer',
+                  endpointId: nativeEndpointIdRef.current,
+                  relayUrl: nativeRelayUrlRef.current,
+                  directAddrs: localPunchAddrs,
+                  startDelayMs: PUNCH_COORD_DEFAULT_DELAY_MS,
+                  durationMs: PUNCH_COORD_DEFAULT_DURATION_MS,
+                  nowMs: now,
+                })
+                  .then((punchOffer) =>
+                    sendControlEverywhere(mesh, punchOffer, [pkt.senderId]),
+                  )
+                  .catch(() => {
+                    void cancelNativeP2pPunchSession(sessionId);
+                  });
+              }
+            }
           } else {
             // Either a LAN request or a P2P frame without a reported endpoint:
             // ask the directory for this author's announcement so the reply is
@@ -3044,6 +3235,62 @@ export default function App() {
             `Join request from ${pkt.displayName} for ${verdict.room.name} - verify fingerprint and approve or decline above.`,
           );
         })();
+        return;
+      }
+
+      if (pkt.type === 'punch_coord' && pkt.targetId === me.authorId) {
+        const currentRoom = pkt.roomId ? currentRooms[pkt.roomId] : undefined;
+        const knownMember = currentRoom?.members[pkt.senderId];
+        if (currentRoom && knownMember?.status === 'removed') {
+          setDiagnostics((d) => recordDrop(d, 'removed_author'));
+          return;
+        }
+        void handleInboundPunchCoord({
+          packet: pkt,
+          identity: me,
+          knownMemberKeyJwk: knownMember?.publicKeyJwk,
+          replayCache: authenticatedReplayCacheRef.current,
+          nowMs: Date.now(),
+          localEndpointId: nativeEndpointIdRef.current,
+          localRelayUrl: nativeRelayUrlRef.current,
+          localDirectAddrs: nativeDirectAddrsRef.current,
+          onUpsertEndpoint: (info) => {
+            const upserted = peerEndpointDirectoryRef.current.upsertDirectPeer({
+              authorId: info.authorId,
+              endpointId: info.endpointId,
+              relayUrl: info.relayUrl,
+              directAddrs: info.directAddrs,
+              roomIds: info.roomId ? [info.roomId] : [],
+              source: 'hello',
+              nowMs: Date.now(),
+            });
+            if (upserted) {
+              peerP2pEndpointsRef.current[info.authorId] = {
+                endpointId: upserted.endpointId,
+                ...(upserted.relayUrl ? { relayUrl: upserted.relayUrl } : {}),
+                ...(upserted.directAddrs.length > 0
+                  ? { directAddrs: upserted.directAddrs }
+                  : {}),
+              };
+            }
+          },
+          onStartPunch: (opts) => coordinateNativeP2pPunchSession(opts),
+          onSendReady: (readyPacket) =>
+            sendControlEverywhere(mesh, readyPacket, [pkt.senderId]).then(() => undefined),
+        }).then((verdict) => {
+          if (verdict.ok) {
+            guard.commitReplay(pkt);
+          } else if (verdict.reason !== 'replay') {
+            setDiagnostics((d) =>
+              recordDrop(
+                d,
+                verdict.reason === 'invalid_signature' || verdict.reason === 'identity_mismatch'
+                  ? 'invalid_signature'
+                  : 'stale_epoch',
+              ),
+            );
+          }
+        });
         return;
       }
 
@@ -4247,16 +4494,21 @@ export default function App() {
         setRooms((prev) => {
           const target = prev[vm.roomId];
           if (!target || !target.keys[vm.epoch]) {
-            if (deferredSpoolRef.current.length < MAX_DEFERRED_SPOOL_ITEMS) {
-              deferredSpoolRef.current.push({
-                spoolId: vm.spoolId,
-                roomId: vm.roomId,
-                messageId: vm.messageId,
-                authorId: vm.authorId,
-                verifiedJson: JSON.stringify(vm),
-                receivedAtMs: Date.now(),
-              });
-            }
+            const merged = mergeAndDeduplicateDeferredSpool({
+              existing: deferredSpoolRef.current,
+              incoming: [
+                {
+                  spoolId: vm.spoolId,
+                  roomId: vm.roomId,
+                  messageId: vm.messageId,
+                  authorId: vm.authorId,
+                  verifiedJson: JSON.stringify(vm),
+                  receivedAtMs: Date.now(),
+                },
+              ],
+            });
+            deferredSpoolRef.current = merged.records;
+            if (merged.overflowed) deferredOverflowRef.current = true;
             return prev;
           }
           const res = ingestMessage(
@@ -4272,16 +4524,21 @@ export default function App() {
               queueMicrotask(() => setDiagnostics((d) => recordDrop(d, reason)));
             }
             if (res.dropReason === 'stale_epoch' || res.dropReason === 'unknown_author') {
-              if (deferredSpoolRef.current.length < MAX_DEFERRED_SPOOL_ITEMS) {
-                deferredSpoolRef.current.push({
-                  spoolId: vm.spoolId,
-                  roomId: vm.roomId,
-                  messageId: vm.messageId,
-                  authorId: vm.authorId,
-                  verifiedJson: JSON.stringify(vm),
-                  receivedAtMs: Date.now(),
-                });
-              }
+              const merged = mergeAndDeduplicateDeferredSpool({
+                existing: deferredSpoolRef.current,
+                incoming: [
+                  {
+                    spoolId: vm.spoolId,
+                    roomId: vm.roomId,
+                    messageId: vm.messageId,
+                    authorId: vm.authorId,
+                    verifiedJson: JSON.stringify(vm),
+                    receivedAtMs: Date.now(),
+                  },
+                ],
+              });
+              deferredSpoolRef.current = merged.records;
+              if (merged.overflowed) deferredOverflowRef.current = true;
             } else if (res.dropReason === 'duplicate' && vm.authorId !== me.authorId) {
               pendingPersistAckRef.current.push({
                 spoolId: vm.spoolId,
@@ -7513,6 +7770,13 @@ export default function App() {
     failedJoinCooldownUntilRef.current = 0;
     joinRateLimiterRef.current = new JoinAttemptRateLimiter();
     authenticatedReplayCacheRef.current = new AuthenticatedReplayCache();
+    deferredSpoolRef.current = [];
+    deferredOverflowRef.current = false;
+    spooledBootRecoveredRef.current = false;
+    spooledBootPrunedRef.current = false;
+    spooledBootInFlightRef.current = false;
+    spooledBootCursorRef.current = { afterMs: null, afterSpoolId: null };
+    spooledRetryCountRef.current = 0;
   }
 
   async function handleFirstRunComplete(newName: string) {

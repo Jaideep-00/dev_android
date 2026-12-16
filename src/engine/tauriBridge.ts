@@ -131,9 +131,34 @@ export async function saveNativeWorkspace(workspaceJson: string): Promise<boolea
   return res.ok;
 }
 
+export type NativeAccountResetStatus =
+  | { status: 'idle' }
+  | {
+      status: 'failed_recoverable';
+      stage: string;
+      detail: string;
+      rollback_attempted: boolean;
+      rollback_restored: boolean;
+    };
+
 export async function clearNativeWorkspace(): Promise<void> {
   if (!isTauriRuntime()) return;
   await invoke('clear_workspace');
+}
+
+export async function getAccountResetStatus(): Promise<NativeAccountResetStatus> {
+  if (!isTauriRuntime()) return { status: 'idle' };
+  try {
+    return await invoke<NativeAccountResetStatus>('get_account_reset_status');
+  } catch (err) {
+    return {
+      status: 'failed_recoverable',
+      stage: 'invoke',
+      detail: err instanceof Error ? err.message : String(err),
+      rollback_attempted: false,
+      rollback_restored: false,
+    };
+  }
 }
 
 export async function indexNativeMessageFts(
@@ -576,31 +601,49 @@ export async function loadNativeSpooledMessages(): Promise<SpooledVerifiedRecord
   }
 }
 
+export type NativeSpoolPageResult =
+  | { ok: true; page: SpooledLoadPage }
+  | { ok: false; error: string };
+
+export type NativeSpoolPruneResult =
+  | { ok: true; pruned: number }
+  | { ok: false; error: string };
+
 export async function loadNativeSpooledMessagesPage(params: {
   afterMs?: number | null;
   afterSpoolId?: string | null;
   limit?: number;
-} = {}): Promise<SpooledLoadPage> {
+} = {}): Promise<NativeSpoolPageResult> {
   if (!isTauriRuntime()) {
-    return { records: [], unreadableSpoolIds: [], hasMore: false };
+    return { ok: true, page: { records: [], unreadableSpoolIds: [], hasMore: false } };
   }
   try {
-    return await invoke<SpooledLoadPage>('load_spooled_verified_messages_page', {
+    const page = await invoke<SpooledLoadPage>('load_spooled_verified_messages_page', {
       afterMs: params.afterMs ?? null,
       afterSpoolId: params.afterSpoolId ?? null,
       limit: params.limit ?? 128,
     });
-  } catch {
-    return { records: [], unreadableSpoolIds: [], hasMore: false };
+    return { ok: true, page };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
   }
 }
 
-export async function pruneExpiredNativeSpooledMessages(maxAgeMs: number): Promise<number> {
-  if (!isTauriRuntime()) return 0;
+export async function pruneExpiredNativeSpooledMessages(
+  maxAgeMs: number,
+): Promise<NativeSpoolPruneResult> {
+  if (!isTauriRuntime()) return { ok: true, pruned: 0 };
   try {
-    return await invoke<number>('prune_expired_spooled_verified_messages', { maxAgeMs });
-  } catch {
-    return 0;
+    const pruned = await invoke<number>('prune_expired_spooled_verified_messages', { maxAgeMs });
+    return { ok: true, pruned };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
   }
 }
 
@@ -709,6 +752,34 @@ export async function punchNativeP2pPeer(directAddrs: string[]): Promise<number>
     return await invoke<number>('punch_p2p_peer', { directAddrs });
   } catch {
     return 0;
+  }
+}
+
+export async function coordinateNativeP2pPunchSession(params: {
+  sessionId: string;
+  directAddrs: string[];
+  startDelayMs?: number;
+  durationMs?: number;
+}): Promise<number> {
+  if (!isTauriRuntime() || params.directAddrs.length === 0) return 0;
+  try {
+    return await invoke<number>('coordinate_p2p_punch_session', {
+      sessionId: params.sessionId,
+      directAddrs: params.directAddrs,
+      startDelayMs: params.startDelayMs ?? 250,
+      durationMs: params.durationMs ?? 2_500,
+    });
+  } catch {
+    return 0;
+  }
+}
+
+export async function cancelNativeP2pPunchSession(sessionId: string): Promise<boolean> {
+  if (!isTauriRuntime() || !sessionId) return false;
+  try {
+    return await invoke<boolean>('cancel_p2p_punch_session', { sessionId });
+  } catch {
+    return false;
   }
 }
 

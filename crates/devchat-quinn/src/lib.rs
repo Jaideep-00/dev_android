@@ -33,6 +33,11 @@ use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore};
 use tracing::info;
 
 const MAX_P2P_PEERS: usize = 64;
+const MAX_CONCURRENT_PUNCH_SESSIONS: usize = 16;
+const MAX_PUNCH_SESSION_MS: u64 = 5_000;
+const MAX_PUNCH_START_DELAY_MS: u64 = 2_000;
+const PUNCH_PROBE_V1: &[u8; 16] = b"DEVCHAT_PUNCH_v1";
+const PUNCH_PROBE_V2_PREFIX: &[u8] = b"DEVCHAT_PUNCH_v2:";
 /// Maximum size of a bulk (file transfer) packet payload.
 const MAX_BULK_TCP_PACKET_BYTES: usize = 512 * 1024;
 const P2P_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -186,12 +191,167 @@ impl Drop for PunchTrainGuard {
     }
 }
 
-fn send_hole_punch_probes_with_sockets(
+struct PunchSessionEntry {
+    cancel: Arc<AtomicBool>,
+    notify: Arc<Notify>,
+    targets: Vec<SocketAddr>,
+    expires_at: Instant,
+}
+
+#[derive(Default)]
+struct PunchSessionManager {
+    sessions: std::sync::Mutex<HashMap<String, PunchSessionEntry>>,
+}
+
+impl PunchSessionManager {
+    fn prune_locked(map: &mut HashMap<String, PunchSessionEntry>, now: Instant) {
+        map.retain(|_, entry| !entry.cancel.load(Ordering::Relaxed) && entry.expires_at > now);
+    }
+
+    fn register(
+        &self,
+        session_id: &str,
+        targets: Vec<SocketAddr>,
+        ttl: Duration,
+    ) -> Option<(Arc<AtomicBool>, Arc<Notify>)> {
+        let now = Instant::now();
+        let mut guard = self.sessions.lock().ok()?;
+        Self::prune_locked(&mut guard, now);
+
+        if let Some(prev) = guard.remove(session_id) {
+            prev.cancel.store(true, Ordering::Relaxed);
+            prev.notify.notify_waiters();
+        }
+        if guard.len() >= MAX_CONCURRENT_PUNCH_SESSIONS {
+            return None;
+        }
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let notify = Arc::new(Notify::new());
+        guard.insert(
+            session_id.to_string(),
+            PunchSessionEntry {
+                cancel: Arc::clone(&cancel),
+                notify: Arc::clone(&notify),
+                targets,
+                expires_at: now + ttl,
+            },
+        );
+        Some((cancel, notify))
+    }
+
+    fn cancel(&self, session_id: &str) -> bool {
+        let Ok(mut guard) = self.sessions.lock() else {
+            return false;
+        };
+        if let Some(entry) = guard.remove(session_id) {
+            entry.cancel.store(true, Ordering::Relaxed);
+            entry.notify.notify_waiters();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn cancel_matching_targets(&self, targets: &[SocketAddr]) -> usize {
+        if targets.is_empty() {
+            return 0;
+        }
+        let Ok(mut guard) = self.sessions.lock() else {
+            return 0;
+        };
+        let matching_ids: Vec<String> = guard
+            .iter()
+            .filter(|(_, entry)| entry.targets.iter().any(|addr| targets.contains(addr)))
+            .map(|(id, _)| id.clone())
+            .collect();
+        let mut cancelled = 0usize;
+        for id in matching_ids {
+            if let Some(entry) = guard.remove(&id) {
+                entry.cancel.store(true, Ordering::Relaxed);
+                entry.notify.notify_waiters();
+                cancelled += 1;
+            }
+        }
+        cancelled
+    }
+
+    fn cancel_all(&self) -> usize {
+        let Ok(mut guard) = self.sessions.lock() else {
+            return 0;
+        };
+        let count = guard.len();
+        for (_, entry) in guard.drain() {
+            entry.cancel.store(true, Ordering::Relaxed);
+            entry.notify.notify_waiters();
+        }
+        count
+    }
+
+    fn complete(&self, session_id: &str, token: &Arc<AtomicBool>) {
+        if let Ok(mut guard) = self.sessions.lock() {
+            let remove = guard
+                .get(session_id)
+                .map(|entry| Arc::ptr_eq(&entry.cancel, token))
+                .unwrap_or(false);
+            if remove {
+                guard.remove(session_id);
+            }
+        }
+    }
+
+    fn active_count(&self) -> usize {
+        let Ok(mut guard) = self.sessions.lock() else {
+            return 0;
+        };
+        Self::prune_locked(&mut guard, Instant::now());
+        guard.len()
+    }
+}
+
+fn is_valid_punch_session_id(session_id: &str) -> bool {
+    !session_id.is_empty()
+        && session_id.len() <= 64
+        && session_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+pub fn encode_punch_probe_payload(session_id: Option<&str>) -> Vec<u8> {
+    match session_id {
+        Some(id) if is_valid_punch_session_id(id) => {
+            let mut buf = Vec::with_capacity(PUNCH_PROBE_V2_PREFIX.len() + id.len());
+            buf.extend_from_slice(PUNCH_PROBE_V2_PREFIX);
+            buf.extend_from_slice(id.as_bytes());
+            buf
+        }
+        _ => PUNCH_PROBE_V1.to_vec(),
+    }
+}
+
+fn filter_punch_targets(targets: &[SocketAddr]) -> Vec<SocketAddr> {
+    let mut filtered = Vec::with_capacity(targets.len().min(12));
+    for target in targets {
+        let ip = target.ip();
+        if target.port() == 0 || ip.is_unspecified() || ip.is_multicast() {
+            continue;
+        }
+        if !filtered.contains(target) {
+            filtered.push(*target);
+        }
+        if filtered.len() >= 12 {
+            break;
+        }
+    }
+    filtered
+}
+
+fn send_hole_punch_probes_with_payload(
     targets: &[SocketAddr],
+    payload: &[u8],
     v4_sock: Option<&UdpSocket>,
     v6_sock: Option<&UdpSocket>,
 ) -> usize {
-    const PUNCH_MAGIC: &[u8; 16] = b"DEVCHAT_PUNCH_v1";
     let mut sent = 0usize;
     for target in targets.iter().take(12) {
         let ip = target.ip();
@@ -200,19 +360,27 @@ fn send_hole_punch_probes_with_sockets(
         }
         if target.is_ipv4() {
             if let Some(sock) = v4_sock {
-                if sock.send_to(PUNCH_MAGIC, *target).is_ok() {
+                if sock.send_to(payload, *target).is_ok() {
                     sent += 1;
                 }
             }
         } else if target.is_ipv6() {
             if let Some(sock) = v6_sock {
-                if sock.send_to(PUNCH_MAGIC, *target).is_ok() {
+                if sock.send_to(payload, *target).is_ok() {
                     sent += 1;
                 }
             }
         }
     }
     sent
+}
+
+fn send_hole_punch_probes_with_sockets(
+    targets: &[SocketAddr],
+    v4_sock: Option<&UdpSocket>,
+    v6_sock: Option<&UdpSocket>,
+) -> usize {
+    send_hole_punch_probes_with_payload(targets, PUNCH_PROBE_V1, v4_sock, v6_sock)
 }
 
 /// Quinn-based transport implementation.
@@ -247,6 +415,7 @@ pub struct QuinnTransport {
     /// probes in parallel with QUIC dialing or host connect-back.
     punch_socket: Arc<std::sync::RwLock<Option<UdpSocket>>>,
     punch_socket_v6: Arc<std::sync::RwLock<Option<UdpSocket>>>,
+    punch_sessions: Arc<PunchSessionManager>,
 }
 
 fn bind_ipv6_endpoint(
@@ -715,6 +884,7 @@ impl QuinnTransport {
             relay_config,
             punch_socket,
             punch_socket_v6,
+            punch_sessions: Arc::new(PunchSessionManager::default()),
         })
     }
 
@@ -923,6 +1093,7 @@ impl QuinnTransport {
                     } else {
                         detect_conn_path(&conn).0
                     };
+                    self.punch_sessions.cancel_matching_targets(&ordered_addrs);
                     self.record_connected_path(
                         author_id,
                         &endpoint_addr.endpoint_id,
@@ -1138,6 +1309,7 @@ impl QuinnTransport {
     /// socket and candidates stay in place and only the live interfaces are used.
     pub async fn reset_paths_on_network_change(&self) {
         let _rebind = self.network_change_lock.lock().await;
+        self.punch_sessions.cancel_all();
         let drained: Vec<Connection> = {
             let mut guard = self.connections.lock().await;
             guard.drain().map(|(_, conn)| conn).collect()
@@ -1214,6 +1386,124 @@ impl QuinnTransport {
         Some(PunchTrainGuard { cancel, notify })
     }
 
+    /// Starts a bounded, cancellable, session-tagged bidirectional hole-punch
+    /// probe train after `start_delay_ms` barrier alignment so both peers punch
+    /// toward each other's endpoints within a narrow overlapping window.
+    pub fn coordinate_punch_session(
+        &self,
+        session_id: &str,
+        targets: &[SocketAddr],
+        start_delay_ms: u64,
+        duration_ms: u64,
+    ) -> Result<usize, QuinnError> {
+        if !is_valid_punch_session_id(session_id) {
+            return Err(QuinnError::Endpoint(
+                "invalid hole-punch session id".to_string(),
+            ));
+        }
+        let valid_targets = filter_punch_targets(targets);
+        if valid_targets.is_empty() {
+            return Err(QuinnError::Endpoint(
+                "no valid hole-punch target addresses provided".to_string(),
+            ));
+        }
+        let v4 = self
+            .punch_socket
+            .read()
+            .ok()
+            .and_then(|g| g.as_ref().and_then(|s| s.try_clone().ok()));
+        let v6 = self
+            .punch_socket_v6
+            .read()
+            .ok()
+            .and_then(|g| g.as_ref().and_then(|s| s.try_clone().ok()));
+        if v4.is_none() && v6.is_none() {
+            return Err(QuinnError::Endpoint(
+                "no UDP punch socket available".to_string(),
+            ));
+        }
+
+        let clamped_delay_ms = start_delay_ms.min(MAX_PUNCH_START_DELAY_MS);
+        let clamped_duration_ms = duration_ms.clamp(100, MAX_PUNCH_SESSION_MS);
+        let total_ttl = Duration::from_millis(clamped_delay_ms + clamped_duration_ms + 250);
+        let (cancel, notify) = self
+            .punch_sessions
+            .register(session_id, valid_targets.clone(), total_ttl)
+            .ok_or_else(|| {
+                QuinnError::Endpoint("concurrent hole-punch session limit reached".to_string())
+            })?;
+
+        let target_count = valid_targets.len();
+        let payload = encode_punch_probe_payload(Some(session_id));
+        let sessions = Arc::clone(&self.punch_sessions);
+        let sid = session_id.to_string();
+
+        tokio::spawn(async move {
+            if clamped_delay_ms > 0 {
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_millis(clamped_delay_ms)) => {}
+                    _ = notify.notified() => {
+                        sessions.complete(&sid, &cancel);
+                        return;
+                    }
+                }
+            }
+            if cancel.load(Ordering::Relaxed) {
+                sessions.complete(&sid, &cancel);
+                return;
+            }
+
+            let session_start = Instant::now();
+            let window = Duration::from_millis(clamped_duration_ms);
+            let _ = send_hole_punch_probes_with_payload(
+                &valid_targets,
+                &payload,
+                v4.as_ref(),
+                v6.as_ref(),
+            );
+
+            for interval_ms in [75u64, 125u64, 250u64, 450u64, 650u64, 900u64, 1200u64] {
+                let elapsed = session_start.elapsed();
+                if elapsed >= window {
+                    break;
+                }
+                let wait = Duration::from_millis(interval_ms).min(window.saturating_sub(elapsed));
+                if wait.is_zero() {
+                    break;
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(wait) => {}
+                    _ = notify.notified() => break,
+                }
+                if cancel.load(Ordering::Relaxed) {
+                    break;
+                }
+                let _ = send_hole_punch_probes_with_payload(
+                    &valid_targets,
+                    &payload,
+                    v4.as_ref(),
+                    v6.as_ref(),
+                );
+            }
+
+            sessions.complete(&sid, &cancel);
+        });
+
+        Ok(target_count)
+    }
+
+    pub fn cancel_punch_session(&self, session_id: &str) -> bool {
+        self.punch_sessions.cancel(session_id)
+    }
+
+    pub fn cancel_all_punch_sessions(&self) -> usize {
+        self.punch_sessions.cancel_all()
+    }
+
+    pub fn active_punch_session_count(&self) -> usize {
+        self.punch_sessions.active_count()
+    }
+
     /// Binds a new local socket, discovers its reflexive address, and hands it to
     /// Quinn so the endpoint keeps listening on a mapping that matches the
     /// current network.
@@ -1286,6 +1576,7 @@ impl QuinnTransport {
     }
 
     pub async fn close(&self) {
+        self.punch_sessions.cancel_all();
         self.endpoint.close(0u32.into(), b"shutdown");
         if let Some(ep_v6) = self.endpoint_v6.as_ref() {
             ep_v6.close(0u32.into(), b"shutdown");
@@ -2435,5 +2726,148 @@ mod tests {
 
         a.close().await;
         b.close().await;
+    }
+
+    #[tokio::test]
+    async fn coordinated_punch_session_barrier_cancels_and_respects_bounds() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let host = QuinnTransport::start(
+            &[31u8; 32],
+            RelayConfig::default(),
+            Arc::new(ConnectionRegistry::new(false)),
+            move |pkt| {
+                let _ = tx.send(pkt);
+            },
+        )
+        .await
+        .expect("host starts");
+        let joiner = QuinnTransport::start(
+            &[32u8; 32],
+            RelayConfig::default(),
+            Arc::new(ConnectionRegistry::new(false)),
+            |_| {},
+        )
+        .await
+        .expect("joiner starts");
+
+        let host_probe_sink_std = UdpSocket::bind("127.0.0.1:0").expect("host sink");
+        let joiner_probe_sink_std = UdpSocket::bind("127.0.0.1:0").expect("joiner sink");
+        host_probe_sink_std
+            .set_nonblocking(true)
+            .expect("set nonblocking");
+        joiner_probe_sink_std
+            .set_nonblocking(true)
+            .expect("set nonblocking");
+        let host_probe_sink =
+            tokio::net::UdpSocket::from_std(host_probe_sink_std).expect("async host sink");
+        let joiner_probe_sink =
+            tokio::net::UdpSocket::from_std(joiner_probe_sink_std).expect("async joiner sink");
+
+        let host_sink_addr = host_probe_sink.local_addr().expect("host sink addr");
+        let joiner_sink_addr = joiner_probe_sink.local_addr().expect("joiner sink addr");
+        let host_quic_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), host.bound_port());
+        let joiner_quic_addr =
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), joiner.bound_port());
+
+        let started_at = Instant::now();
+        let session_id = "punch_coord_test_1";
+        assert_eq!(
+            host.coordinate_punch_session(
+                session_id,
+                &[joiner_sink_addr, joiner_quic_addr],
+                80,
+                900,
+            )
+            .expect("host punch session"),
+            2
+        );
+        assert_eq!(
+            joiner
+                .coordinate_punch_session(
+                    session_id,
+                    &[host_sink_addr, host_quic_addr],
+                    80,
+                    900,
+                )
+                .expect("joiner punch session"),
+            2
+        );
+        assert_eq!(host.active_punch_session_count(), 1);
+        assert_eq!(joiner.active_punch_session_count(), 1);
+
+        let expected_payload = encode_punch_probe_payload(Some(session_id));
+        let mut h_buf = [0u8; 128];
+        let mut j_buf = [0u8; 128];
+        let ((j_len, _), (h_len, _)) = tokio::join!(
+            async {
+                tokio::time::timeout(Duration::from_secs(2), joiner_probe_sink.recv_from(&mut j_buf))
+                    .await
+                    .expect("joiner sink timeout")
+                    .expect("joiner sink receives host punch probe")
+            },
+            async {
+                tokio::time::timeout(Duration::from_secs(2), host_probe_sink.recv_from(&mut h_buf))
+                    .await
+                    .expect("host sink timeout")
+                    .expect("host sink receives joiner punch probe")
+            }
+        );
+        let elapsed_after_barrier = started_at.elapsed();
+        assert!(
+            elapsed_after_barrier >= Duration::from_millis(55),
+            "probes must wait for barrier delay, elapsed={elapsed_after_barrier:?}"
+        );
+        assert_eq!(&j_buf[..j_len], expected_payload.as_slice());
+        assert_eq!(&h_buf[..h_len], expected_payload.as_slice());
+
+        // Real QUIC delivery also succeeds concurrently and completes cleanly.
+        let path = joiner
+            .connect_and_send_json(
+                "peer-host",
+                EndpointAddr {
+                    endpoint_id: host.endpoint_id_string(),
+                    direct_addrs: vec![host_quic_addr],
+                    relay_url: None,
+                    relayed_addr: None,
+                },
+                TrafficLane::Control,
+                r#"{"type":"coord_quic_ok"}"#,
+            )
+            .await
+            .expect("joiner dials host after punch barrier");
+        assert_eq!(path, TransportPathKind::LanDirect);
+        let pkt = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("host receives QUIC packet")
+            .expect("packet present");
+        assert_eq!(pkt.packet_json, r#"{"type":"coord_quic_ok"}"#);
+        assert_eq!(joiner.active_punch_session_count(), 0);
+        assert!(host.cancel_punch_session(session_id));
+        assert_eq!(host.active_punch_session_count(), 0);
+
+        // Enforce concurrent session bound & immediate cleanup on cancel / network change / close.
+        assert!(host.coordinate_punch_session("bad/id", &[joiner_sink_addr], 0, 500).is_err());
+        for i in 0..MAX_CONCURRENT_PUNCH_SESSIONS {
+            let sid = format!("cap_{i}");
+            host.coordinate_punch_session(&sid, &[joiner_sink_addr], 500, 1500)
+                .expect("within cap");
+        }
+        assert_eq!(host.active_punch_session_count(), MAX_CONCURRENT_PUNCH_SESSIONS);
+        assert!(host
+            .coordinate_punch_session("cap_overflow", &[joiner_sink_addr], 500, 1500)
+            .is_err());
+        assert!(host.cancel_punch_session("cap_0"));
+        assert_eq!(host.active_punch_session_count(), MAX_CONCURRENT_PUNCH_SESSIONS - 1);
+
+        host.reset_paths_on_network_change().await;
+        assert_eq!(host.active_punch_session_count(), 0);
+
+        host.coordinate_punch_session("close_me", &[joiner_sink_addr], 500, 1500)
+            .expect("session before close");
+        assert_eq!(host.active_punch_session_count(), 1);
+        host.close().await;
+        joiner.close().await;
+        assert_eq!(host.active_punch_session_count(), 0);
+        assert_eq!(joiner.active_punch_session_count(), 0);
     }
 }

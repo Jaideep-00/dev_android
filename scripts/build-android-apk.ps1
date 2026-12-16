@@ -134,6 +134,58 @@ try {
     Write-Host "[0/4] Android overlay sync complete (applied: $copiedCount, preserved existing: $preservedCount)."
   }
 
+  if ($Profile -eq "release") {
+    Write-Host "[0.5/4] Validating release signing configuration (secrets are never logged)..."
+    $propFiles = @(
+      (Join-Path $repoRoot "keystore.properties"),
+      (Join-Path $repoRoot "signing.properties"),
+      (Join-Path $androidDir "keystore.properties"),
+      (Join-Path $androidDir "signing.properties")
+    )
+    $hasCompleteProps = $false
+    foreach ($pf in $propFiles) {
+      if (-not (Test-Path -LiteralPath $pf)) { continue }
+      $props = @{}
+      foreach ($line in Get-Content -LiteralPath $pf) {
+        $t = $line.Trim()
+        if (-not $t -or $t.StartsWith("#") -or $t.StartsWith("!")) { continue }
+        $eq = $t.IndexOf("=")
+        if ($eq -le 0) { continue }
+        $k = $t.Substring(0, $eq).Trim()
+        $v = $t.Substring($eq + 1).Trim()
+        $props[$k] = $v
+      }
+      $sf = $props["storeFile"]
+      $sp = $props["storePassword"]
+      $ka = $props["keyAlias"]
+      $kp = $props["keyPassword"]
+      if ($sf -and $sp -and $ka -and $kp) {
+        if ([System.IO.Path]::IsPathRooted($sf)) {
+          $resolvedSf = $sf
+        } else {
+          $candAndroid = [System.IO.Path]::GetFullPath((Join-Path $androidDir $sf))
+          $candPropDir = [System.IO.Path]::GetFullPath((Join-Path (Split-Path -Parent $pf) $sf))
+          $resolvedSf = if (Test-Path -LiteralPath $candAndroid) { $candAndroid } else { $candPropDir }
+        }
+        if (-not (Test-Path -LiteralPath $resolvedSf)) {
+          throw "Release signing storeFile referenced by '$(Split-Path -Leaf $pf)' does not exist on disk."
+        }
+        $hasCompleteProps = $true
+        break
+      }
+    }
+
+    $envStore = if ($env:DEVCHAT_ANDROID_KEYSTORE) { $env:DEVCHAT_ANDROID_KEYSTORE } else { $env:DEVCHAT_ANDROID_STORE_FILE }
+    $hasCompleteEnv =
+      ($envStore -and (Test-Path -LiteralPath $envStore)) -and
+      $env:DEVCHAT_ANDROID_STORE_PASSWORD -and
+      $env:DEVCHAT_ANDROID_KEY_ALIAS -and
+      $env:DEVCHAT_ANDROID_KEY_PASSWORD
+
+    if (-not $hasCompleteProps -and -not $hasCompleteEnv) {
+      throw "Release builds require valid signing credentials via untracked keystore.properties/signing.properties or DEVCHAT_ANDROID_STORE_FILE / DEVCHAT_ANDROID_STORE_PASSWORD / DEVCHAT_ANDROID_KEY_ALIAS / DEVCHAT_ANDROID_KEY_PASSWORD."
+    }
+  }
   Write-Host "[1/4] Building React + TypeScript frontend (dist/)..."
   & npm run build
   if ($LASTEXITCODE -ne 0) { throw "npm run build failed" }
@@ -172,8 +224,8 @@ try {
 
   Push-Location $androidDir
   try {
-    Write-Host "[3/4] Assembling Android APK ($Profile)..."
     $gradleCap = if ($Profile -eq "release") { "Release" } else { "Debug" }
+    Write-Host "[3/4] Assembling Android APK ($Profile)..."
     if ($abiList.Count -eq 1) {
       $arch = $abiTargets[$abiList[0]].gradleArch
       & $gradlew "assemble$arch$gradleCap" "-x" "rustBuild$arch$gradleCap" "--console=plain"
@@ -192,8 +244,63 @@ try {
   }
 
   $apkOutRoot = Join-Path $androidDir "app\build\outputs\apk"
-  Write-Host "[4/4] Done! Output APKs:"
-  Get-ChildItem -Recurse -File $apkOutRoot -Filter "*.apk" |
+  $targetFlavor = if ($abiList.Count -eq 1) {
+    $abiTargets[$abiList[0]].gradleArch.ToLowerInvariant()
+  } else {
+    "universal"
+  }
+  $variantOutDir = Join-Path $apkOutRoot "$targetFlavor\$Profile"
+  $builtApks = @(Get-ChildItem -File $variantOutDir -Filter "*.apk" -ErrorAction SilentlyContinue)
+
+  if ($Profile -eq "release") {
+    $apksigner = $null
+    $buildToolsRoot = Join-Path $androidSdk "build-tools"
+    if (Test-Path -LiteralPath $buildToolsRoot) {
+      $btDirs = Get-ChildItem -Directory $buildToolsRoot | Sort-Object Name -Descending
+      foreach ($dir in $btDirs) {
+        $cand = Join-Path $dir.FullName "apksigner.bat"
+        if (Test-Path -LiteralPath $cand) {
+          $apksigner = $cand
+          break
+        }
+      }
+    }
+    if (-not $apksigner) {
+      $cmd = Get-Command apksigner -ErrorAction SilentlyContinue
+      if ($cmd) { $apksigner = $cmd.Source }
+    }
+    if (-not $apksigner) {
+      throw "apksigner not found under Android SDK build-tools or PATH; cannot verify release APK signatures."
+    }
+    if ($builtApks.Count -eq 0) {
+      throw "No release APKs produced under '$apkOutRoot'."
+    }
+    $compromisedSha256 = "78a19ae96db774e0c24b3ddeb1ec471e7fea878f36699583555f1bbee9dc3d99"
+    Write-Host "[3.5/4] Verifying release APK signatures via apksigner..."
+    foreach ($apk in $builtApks) {
+      $verifyOut = & $apksigner verify --verbose --print-certs $apk.FullName 2>&1
+      if ($LASTEXITCODE -ne 0) {
+        $verifyOut | ForEach-Object { Write-Host $_ }
+        throw "apksigner verify failed for '$($apk.FullName)'."
+      }
+      $verifyLines = @($verifyOut | ForEach-Object { "$_" })
+      $shaLine = $verifyLines | Where-Object { $_ -match 'certificate SHA-256 digest:' } | Select-Object -First 1
+      $dnLine = $verifyLines | Where-Object { $_ -match 'certificate DN:' } | Select-Object -First 1
+      Write-Host "  Verified: $($apk.Name)"
+      if ($dnLine) { Write-Host "    $dnLine" }
+      if ($shaLine) {
+        Write-Host "    $shaLine"
+        if ($shaLine.ToLowerInvariant().Contains($compromisedSha256)) {
+          throw "Refusing APK '$($apk.Name)' signed with compromised legacy certificate."
+        }
+      } else {
+        throw "Missing Signer #1 SHA-256 digest in apksigner output for '$($apk.Name)'."
+      }
+    }
+  }
+
+  Write-Host "[4/4] Done! Output APKs ($Profile):"
+  $builtApks |
     Select-Object FullName, @{Name = "SizeMB"; Expression = { [math]::Round($_.Length / 1MB, 2) } } |
     Format-Table -AutoSize
 } finally {

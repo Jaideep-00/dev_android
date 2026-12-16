@@ -15,7 +15,12 @@ src-tauri/gen/
 /ChatGPT_files/
 
 *.jks
+*.keystore
+*.p12
 keystore.properties
+signing.properties
+local.properties
+signing-credentials*
 *.idsig
 *.apk
 *.aab

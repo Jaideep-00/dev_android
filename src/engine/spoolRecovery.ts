@@ -37,9 +37,189 @@ export interface SpoolRecoveryBatchResult {
   diagnostics: DiagnosticsCounters;
   ackableItems: PendingPersistAckItem[];
   deferredRecords: SpooledRecordInput[];
+  deferredOverflow: boolean;
   corruptSpoolIds: string[];
   expiredSpoolIds: string[];
   recoveredCount: number;
+}
+
+export interface SpoolLoadPageShape {
+  records: SpooledRecordInput[];
+  unreadableSpoolIds: string[];
+  hasMore: boolean;
+  nextCursorMs?: number | null;
+  nextCursorId?: string | null;
+}
+
+export interface SpoolSweepCursor {
+  afterMs: number | null;
+  afterSpoolId: string | null;
+}
+
+export interface SpoolSweepResult {
+  completed: boolean;
+  pagesProcessed: number;
+  recordsProcessed: number;
+  nextCursor: SpoolSweepCursor;
+  error?: string;
+}
+
+/**
+ * Merges and deduplicates deferred spooled entries across recovery passes without
+ * overwriting earlier pages, enforcing per-room fairness via round-robin selection
+ * and signalling `overflowed` whenever SQLite still holds uncached deferred rows.
+ */
+export function mergeAndDeduplicateDeferredSpool(params: {
+  existing: SpooledRecordInput[];
+  incoming: SpooledRecordInput[];
+  excludeSpoolIds?: ReadonlySet<string>;
+  nowMs?: number;
+}): {
+  records: SpooledRecordInput[];
+  expiredSpoolIds: string[];
+  overflowed: boolean;
+} {
+  const nowMs = params.nowMs ?? Date.now();
+  const seenSpoolIds = new Set<string>();
+  const seenMessageKeys = new Set<string>();
+  const perRoom = new Map<RoomId, SpooledRecordInput[]>();
+  const expiredSpoolIds: string[] = [];
+  let overflowed = false;
+
+  const enqueue = (rec: SpooledRecordInput) => {
+    if (params.excludeSpoolIds?.has(rec.spoolId)) {
+      return;
+    }
+    if (seenSpoolIds.has(rec.spoolId)) {
+      return;
+    }
+    const msgKey = `${rec.roomId}:${rec.messageId}`;
+    if (rec.messageId && seenMessageKeys.has(msgKey)) {
+      return;
+    }
+    seenSpoolIds.add(rec.spoolId);
+    if (rec.messageId) {
+      seenMessageKeys.add(msgKey);
+    }
+    if (nowMs - rec.receivedAtMs > SPOOL_DEFER_MAX_AGE_MS) {
+      expiredSpoolIds.push(rec.spoolId);
+      return;
+    }
+    const bucket = perRoom.get(rec.roomId) ?? [];
+    if (bucket.length >= MAX_DEFERRED_PER_ROOM) {
+      overflowed = true;
+      return;
+    }
+    bucket.push(rec);
+    perRoom.set(rec.roomId, bucket);
+  };
+
+  for (const rec of params.existing) {
+    enqueue(rec);
+  }
+  for (const rec of params.incoming) {
+    enqueue(rec);
+  }
+
+  // Round-robin across rooms so one room's backlog cannot starve sibling rooms.
+  const selected: SpooledRecordInput[] = [];
+  const cursors = new Map<RoomId, number>();
+  const roomIds = Array.from(perRoom.keys());
+  let madeProgress = true;
+  while (madeProgress) {
+    madeProgress = false;
+    for (const rid of roomIds) {
+      const bucket = perRoom.get(rid)!;
+      const idx = cursors.get(rid) ?? 0;
+      if (idx < bucket.length) {
+        if (selected.length < MAX_DEFERRED_SPOOL_ITEMS) {
+          selected.push(bucket[idx]);
+          cursors.set(rid, idx + 1);
+          madeProgress = true;
+        } else {
+          overflowed = true;
+          return { records: selected, expiredSpoolIds, overflowed };
+        }
+      }
+    }
+  }
+
+  return { records: selected, expiredSpoolIds, overflowed };
+}
+
+/**
+ * Walks SQLite spooled messages using stable keyset cursor pagination without any
+ * fixed record ceiling, yielding between slices and propagating read errors cleanly
+ * without advancing the cursor.
+ */
+export async function sweepNativeSpoolPages(params: {
+  loadPage: (args: {
+    afterMs?: number | null;
+    afterSpoolId?: string | null;
+    limit?: number;
+  }) => Promise<{ ok: true; page: SpoolLoadPageShape } | { ok: false; error: string }>;
+  onPage: (page: SpoolLoadPageShape) => void | Promise<void>;
+  initialCursor?: SpoolSweepCursor;
+  pageLimit?: number;
+  maxPagesPerSlice?: number;
+  isCancelled?: () => boolean;
+}): Promise<SpoolSweepResult> {
+  let cursorMs: number | null = params.initialCursor?.afterMs ?? null;
+  let cursorId: string | null = params.initialCursor?.afterSpoolId ?? null;
+  const pageLimit = params.pageLimit ?? 128;
+  const maxPages = params.maxPagesPerSlice ?? Number.POSITIVE_INFINITY;
+  let pagesProcessed = 0;
+  let recordsProcessed = 0;
+
+  while (pagesProcessed < maxPages) {
+    if (params.isCancelled?.()) {
+      return {
+        completed: false,
+        pagesProcessed,
+        recordsProcessed,
+        nextCursor: { afterMs: cursorMs, afterSpoolId: cursorId },
+      };
+    }
+
+    const res = await params.loadPage({
+      afterMs: cursorMs,
+      afterSpoolId: cursorId,
+      limit: pageLimit,
+    });
+    if (!res.ok) {
+      return {
+        completed: false,
+        pagesProcessed,
+        recordsProcessed,
+        nextCursor: { afterMs: cursorMs, afterSpoolId: cursorId },
+        error: res.error,
+      };
+    }
+
+    const page = res.page;
+    await params.onPage(page);
+    pagesProcessed += 1;
+    recordsProcessed += page.records.length;
+
+    if (!page.hasMore || page.nextCursorMs == null || !page.nextCursorId) {
+      return {
+        completed: true,
+        pagesProcessed,
+        recordsProcessed,
+        nextCursor: { afterMs: null, afterSpoolId: null },
+      };
+    }
+
+    cursorMs = page.nextCursorMs;
+    cursorId = page.nextCursorId;
+  }
+
+  return {
+    completed: false,
+    pagesProcessed,
+    recordsProcessed,
+    nextCursor: { afterMs: cursorMs, afterSpoolId: cursorId },
+  };
 }
 
 interface ParsedSpooledMessageShape {
@@ -94,6 +274,7 @@ export function recoverSpooledVerifiedRecords(params: {
   const deferredByRoom = new Map<RoomId, number>();
   const corruptSpoolIds: string[] = [];
   const expiredSpoolIds: string[] = [];
+  let deferredOverflow = false;
   let recoveredCount = 0;
 
   const tryDefer = (rec: SpooledRecordInput, roomId: RoomId) => {
@@ -108,6 +289,8 @@ export function recoverSpooledVerifiedRecords(params: {
     ) {
       deferredRecords.push(rec);
       deferredByRoom.set(roomId, perRoomCount + 1);
+    } else {
+      deferredOverflow = true;
     }
   };
 
@@ -207,6 +390,7 @@ export function recoverSpooledVerifiedRecords(params: {
     diagnostics: nextDiag,
     ackableItems,
     deferredRecords,
+    deferredOverflow,
     corruptSpoolIds,
     expiredSpoolIds,
     recoveredCount,

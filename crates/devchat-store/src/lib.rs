@@ -1,8 +1,10 @@
 use devchat_crypto::vault::{platform_default_vault, SecretVault};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
 pub const MAX_WORKSPACE_JSON_BYTES: usize = 16 * 1024 * 1024;
@@ -67,6 +69,55 @@ pub struct SpooledLoadPage {
     pub next_cursor_id: Option<String>,
 }
 
+const REPLAY_SPOOL_RECONCILE_V1_KEY: &str = "replay_spool_reconcile_v1";
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReplayReconcileReport {
+    pub already_migrated: bool,
+    pub skipped_locked_workspace: bool,
+    pub kept_delivered_count: usize,
+    pub kept_spooled_count: usize,
+    pub repaired_lost_spool_count: usize,
+    pub quarantined_count: usize,
+    pub fixed_swapped_spool_count: usize,
+}
+
+fn store_unix_now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn parse_seen_dedup_key(dedup_key: &str, room_id: &str) -> Result<(String, String), &'static str> {
+    if room_id.is_empty() || room_id.len() > MAX_INDEX_ID_BYTES {
+        return Err("invalid_room_id");
+    }
+    let Some(rest) = dedup_key.strip_prefix(room_id).and_then(|s| s.strip_prefix(':')) else {
+        return Err("room_prefix_mismatch");
+    };
+    let Some((sender_id, message_id)) = rest.split_once(':') else {
+        return Err("missing_message_delimiter");
+    };
+    if sender_id.is_empty()
+        || sender_id.len() > MAX_INDEX_AUTHOR_BYTES
+        || message_id.is_empty()
+        || message_id.len() > MAX_INDEX_ID_BYTES
+        || sender_id.chars().any(|c| c.is_control() || c.is_whitespace())
+        || message_id.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err("malformed_sender_or_message_id");
+    }
+    if let Some((msg_author, seq_str)) = message_id.split_once(':') {
+        let valid_seq = seq_str.parse::<u64>().map(|n| n > 0).unwrap_or(false);
+        if msg_author != sender_id || !valid_seq {
+            return Err("inconsistent_author_message_id");
+        }
+    }
+    Ok((sender_id.to_string(), message_id.to_string()))
+}
+
 fn encode_protected_payload(author_name: &str, body: &str) -> Result<Vec<u8>, StoreError> {
     let author_bytes = author_name.as_bytes();
     let author_len = u32::try_from(author_bytes.len()).map_err(|_| StoreError::InvalidPayload)?;
@@ -124,6 +175,7 @@ impl LocalStore {
         };
         store.init_schema()?;
         store.migrate_legacy_plaintext_index()?;
+        store.reconcile_legacy_replay_markers(store_unix_now_ms())?;
         store.hydrate_memory_fts()?;
         Ok(store)
     }
@@ -142,6 +194,7 @@ impl LocalStore {
         };
         store.init_schema()?;
         store.migrate_legacy_plaintext_index()?;
+        store.reconcile_legacy_replay_markers(store_unix_now_ms())?;
         store.hydrate_memory_fts()?;
         Ok(store)
     }
@@ -192,6 +245,29 @@ impl LocalStore {
 
             CREATE INDEX IF NOT EXISTS idx_seen_room
                 ON seen_message_ids(room_id);
+
+            CREATE TABLE IF NOT EXISTS store_meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS quarantined_replay_markers (
+                dedup_key TEXT PRIMARY KEY,
+                room_id TEXT NOT NULL,
+                sender_id TEXT,
+                message_id TEXT,
+                first_seen_ms INTEGER NOT NULL,
+                status TEXT NOT NULL,
+                reason TEXT NOT NULL,
+                quarantined_at_ms INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS pending_sync_notices (
+                notice_key TEXT PRIMARY KEY,
+                room_id TEXT NOT NULL,
+                sender_id TEXT NOT NULL,
+                created_at_ms INTEGER NOT NULL
+            );
             "#,
         )?;
 
@@ -463,6 +539,10 @@ impl LocalStore {
             "DELETE FROM seen_message_ids WHERE room_id = ?1",
             params![room_id],
         )?;
+        self.conn.execute(
+            "DELETE FROM pending_sync_notices WHERE room_id = ?1",
+            params![room_id],
+        )?;
         self.fts_conn.execute(
             "DELETE FROM messages_fts WHERE room_id = ?1",
             params![room_id],
@@ -477,12 +557,265 @@ impl LocalStore {
             DELETE FROM protected_message_index;
             DELETE FROM verified_message_spool;
             DELETE FROM seen_message_ids;
+            DELETE FROM quarantined_replay_markers;
+            DELETE FROM pending_sync_notices;
             PRAGMA wal_checkpoint(TRUNCATE);
             VACUUM;
             "#,
         )?;
         self.fts_conn.execute_batch("DELETE FROM messages_fts;")?;
         Ok(())
+    }
+
+    /// Idempotently reconciles legacy `seen_message_ids` rows created before atomic
+    /// `record_seen_and_spool_verified_message` transactions.
+    ///
+    /// - Rows backed by `verified_message_spool` or already persisted in `workspace_state` /
+    ///   `protected_message_index` are preserved in `seen_message_ids`.
+    /// - Well-formed orphaned replay markers for known rooms whose durable spool write was lost
+    ///   (and never delivered) are audit-logged and cleared from `seen_message_ids` so sync can
+    ///   re-verify and spool them atomically.
+    /// - Malformed or inconsistent markers (and unknown-room orphans when workspace state exists)
+    ///   are recorded in `quarantined_replay_markers` while preserving their `seen_message_ids`
+    ///   entry so replay protection is never weakened.
+    pub fn reconcile_legacy_replay_markers(&self, now_ms: i64) -> Result<ReplayReconcileReport, StoreError> {
+        let existing_flag: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM store_meta WHERE key = ?1",
+                params![REPLAY_SPOOL_RECONCILE_V1_KEY],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if existing_flag.as_deref() == Some("done") {
+            return Ok(ReplayReconcileReport {
+                already_migrated: true,
+                ..Default::default()
+            });
+        }
+
+        let ws_blob: Option<Vec<u8>> = self
+            .conn
+            .query_row(
+                "SELECT protected_blob FROM workspace_state WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+
+        let mut has_workspace_state = false;
+        let mut known_rooms: HashSet<String> = HashSet::new();
+        let mut delivered_set: HashSet<(String, String)> = HashSet::new();
+
+        if let Some(blob) = ws_blob {
+            has_workspace_state = true;
+            let raw = match self.vault.unprotect(&blob) {
+                Ok(bytes) => bytes,
+                Err(err @ devchat_crypto::CryptoError::UnsupportedPlatform) => {
+                    return Err(StoreError::Crypto(err));
+                }
+                Err(_) => {
+                    // Vault temporarily unavailable or locked: do not mutate replay markers
+                    // or mark reconciliation finished so we retry cleanly after unlock.
+                    return Ok(ReplayReconcileReport {
+                        skipped_locked_workspace: true,
+                        ..Default::default()
+                    });
+                }
+            };
+            let Ok(ws_val) = serde_json::from_slice::<serde_json::Value>(&raw) else {
+                return Ok(ReplayReconcileReport {
+                    skipped_locked_workspace: true,
+                    ..Default::default()
+                });
+            };
+            if let Some(rooms_obj) = ws_val.get("rooms").and_then(|v| v.as_object()) {
+                for (room_id, room_val) in rooms_obj {
+                    known_rooms.insert(room_id.clone());
+                    if let Some(msgs) = room_val.get("messages").and_then(|v| v.as_array()) {
+                        for m in msgs {
+                            if let Some(msg_id) = m.get("id").and_then(|v| v.as_str()) {
+                                delivered_set.insert((room_id.clone(), msg_id.to_string()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        {
+            let mut idx_stmt = self
+                .conn
+                .prepare("SELECT room_id, message_id FROM protected_message_index")?;
+            let idx_rows = idx_stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            for row in idx_rows {
+                delivered_set.insert(row?);
+            }
+        }
+
+        let mut spool_set: HashSet<(String, String)> = HashSet::new();
+        let mut swapped_spool_fixes: Vec<(String, String, String)> = Vec::new();
+        {
+            let mut sp_stmt = self.conn.prepare(
+                "SELECT spool_id, room_id, message_id, author_id, protected_payload FROM verified_message_spool",
+            )?;
+            let sp_rows = sp_stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, Vec<u8>>(4)?,
+                ))
+            })?;
+            for row in sp_rows {
+                let (spool_id, room_id, message_id, author_id, blob) = row?;
+                // Repair legacy Windows builds that swapped message_id / author_id parameters.
+                if !message_id.contains(':') && author_id.contains(':') {
+                    if let Ok(raw) = self.vault.unprotect(&blob) {
+                        if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&raw) {
+                            let real_msg_id = val.get("messageId").and_then(|v| v.as_str());
+                            let real_author_id = val.get("authorId").and_then(|v| v.as_str());
+                            if let (Some(rm), Some(ra)) = (real_msg_id, real_author_id) {
+                                if rm == author_id && ra == message_id {
+                                    swapped_spool_fixes.push((
+                                        spool_id,
+                                        rm.to_string(),
+                                        ra.to_string(),
+                                    ));
+                                    spool_set.insert((room_id, rm.to_string()));
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+                spool_set.insert((room_id, message_id));
+            }
+        }
+
+        let mut seen_rows: Vec<(String, String, i64)> = Vec::new();
+        {
+            let mut seen_stmt = self
+                .conn
+                .prepare("SELECT dedup_key, room_id, first_seen_ms FROM seen_message_ids")?;
+            let rows = seen_stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })?;
+            for row in rows {
+                seen_rows.push(row?);
+            }
+        }
+
+        let mut report = ReplayReconcileReport::default();
+        let tx = self.conn.unchecked_transaction()?;
+
+        for (spool_id, real_msg_id, real_author_id) in swapped_spool_fixes {
+            tx.execute(
+                "UPDATE verified_message_spool SET message_id = ?1, author_id = ?2 WHERE spool_id = ?3",
+                params![real_msg_id, real_author_id, spool_id],
+            )?;
+            report.fixed_swapped_spool_count += 1;
+        }
+
+        for (dedup_key, room_id, first_seen_ms) in seen_rows {
+            if first_seen_ms <= 0 {
+                tx.execute(
+                    r#"
+                    INSERT OR IGNORE INTO quarantined_replay_markers
+                        (dedup_key, room_id, sender_id, message_id, first_seen_ms, status, reason, quarantined_at_ms)
+                    VALUES (?1, ?2, NULL, NULL, ?3, 'quarantined_inconsistent', 'invalid_timestamp', ?4)
+                    "#,
+                    params![dedup_key, room_id, first_seen_ms, now_ms],
+                )?;
+                report.quarantined_count += 1;
+                continue;
+            }
+
+            let parsed = match parse_seen_dedup_key(&dedup_key, &room_id) {
+                Ok(pair) => pair,
+                Err(reason) => {
+                    tx.execute(
+                        r#"
+                        INSERT OR IGNORE INTO quarantined_replay_markers
+                            (dedup_key, room_id, sender_id, message_id, first_seen_ms, status, reason, quarantined_at_ms)
+                        VALUES (?1, ?2, NULL, NULL, ?3, 'quarantined_inconsistent', ?4, ?5)
+                        "#,
+                        params![dedup_key, room_id, first_seen_ms, reason, now_ms],
+                    )?;
+                    report.quarantined_count += 1;
+                    continue;
+                }
+            };
+
+            let (sender_id, message_id) = parsed;
+            let key_pair = (room_id.clone(), message_id.clone());
+
+            if spool_set.contains(&key_pair) {
+                report.kept_spooled_count += 1;
+                continue;
+            }
+            if delivered_set.contains(&key_pair) {
+                report.kept_delivered_count += 1;
+                continue;
+            }
+
+            if !has_workspace_state || known_rooms.contains(&room_id) {
+                tx.execute(
+                    r#"
+                    INSERT OR IGNORE INTO quarantined_replay_markers
+                        (dedup_key, room_id, sender_id, message_id, first_seen_ms, status, reason, quarantined_at_ms)
+                    VALUES (?1, ?2, ?3, ?4, ?5, 'repaired_lost_spool', 'orphaned_seen_marker_without_spool_or_delivery', ?6)
+                    "#,
+                    params![dedup_key, room_id, sender_id, message_id, first_seen_ms, now_ms],
+                )?;
+                tx.execute(
+                    "DELETE FROM seen_message_ids WHERE dedup_key = ?1",
+                    params![dedup_key],
+                )?;
+                report.repaired_lost_spool_count += 1;
+            } else {
+                tx.execute(
+                    r#"
+                    INSERT OR IGNORE INTO quarantined_replay_markers
+                        (dedup_key, room_id, sender_id, message_id, first_seen_ms, status, reason, quarantined_at_ms)
+                    VALUES (?1, ?2, ?3, ?4, ?5, 'quarantined_inconsistent', 'unknown_room_orphan_marker', ?6)
+                    "#,
+                    params![dedup_key, room_id, sender_id, message_id, first_seen_ms, now_ms],
+                )?;
+                report.quarantined_count += 1;
+            }
+        }
+
+        tx.execute(
+            "INSERT OR REPLACE INTO store_meta (key, value) VALUES (?1, 'done')",
+            params![REPLAY_SPOOL_RECONCILE_V1_KEY],
+        )?;
+        tx.commit()?;
+        Ok(report)
+    }
+
+    pub fn quarantined_replay_marker_count(&self, status_filter: Option<&str>) -> Result<usize, StoreError> {
+        let count: i64 = if let Some(status) = status_filter {
+            self.conn.query_row(
+                "SELECT COUNT(*) FROM quarantined_replay_markers WHERE status = ?1",
+                params![status],
+                |row| row.get(0),
+            )?
+        } else {
+            self.conn.query_row(
+                "SELECT COUNT(*) FROM quarantined_replay_markers",
+                [],
+                |row| row.get(0),
+            )?
+        };
+        Ok(count.max(0) as usize)
     }
 
     /// Checks whether `(sender_id, message_id)` has already been verified/seen for `room_id`.
@@ -742,6 +1075,74 @@ impl LocalStore {
         )?;
         Ok(deleted > 0)
     }
+
+    /// Persists an overflow or retry-pending required member-log sync notice (room_id, sender_id)
+    /// idempotently without storing any secrets or message contents. Bounds table growth to 512 rows.
+    pub fn record_pending_sync_notice(
+        &self,
+        room_id: &str,
+        sender_id: &str,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        if room_id.is_empty()
+            || room_id.len() > MAX_INDEX_ID_BYTES
+            || sender_id.is_empty()
+            || sender_id.len() > MAX_INDEX_AUTHOR_BYTES
+        {
+            return Err(StoreError::InvalidInput("sync notice id out of bounds"));
+        }
+        let notice_key = format!("{room_id}:{sender_id}");
+        let exists: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM pending_sync_notices WHERE notice_key = ?1",
+                params![notice_key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if exists.is_some() {
+            return Ok(false);
+        }
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM pending_sync_notices",
+            [],
+            |row| row.get(0),
+        )?;
+        if count >= 512 {
+            return Err(StoreError::InvalidInput("pending sync notice limit reached"));
+        }
+        let inserted = self.conn.execute(
+            "INSERT OR IGNORE INTO pending_sync_notices (notice_key, room_id, sender_id, created_at_ms) VALUES (?1, ?2, ?3, ?4)",
+            params![notice_key, room_id, sender_id, now_ms],
+        )?;
+        Ok(inserted > 0)
+    }
+
+    /// Loads queued required member-log sync notices in FIFO order without removing them until acknowledged.
+    pub fn load_pending_sync_notices(&self, limit: usize) -> Result<Vec<(String, String)>, StoreError> {
+        let capped = limit.clamp(1, 256) as i64;
+        let mut stmt = self.conn.prepare(
+            "SELECT room_id, sender_id FROM pending_sync_notices ORDER BY created_at_ms ASC, notice_key ASC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![capped], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Removes a required sync notice strictly after event emission/delivery succeeded.
+    pub fn ack_pending_sync_notice(&self, room_id: &str, sender_id: &str) -> Result<bool, StoreError> {
+        let notice_key = format!("{room_id}:{sender_id}");
+        let deleted = self.conn.execute(
+            "DELETE FROM pending_sync_notices WHERE notice_key = ?1",
+            params![notice_key],
+        )?;
+        Ok(deleted > 0)
+    }
 }
 
 #[cfg(test)]
@@ -961,27 +1362,27 @@ mod tests {
             .index_message(
                 "a:1",
                 "room-a",
-                "Jürgen",
-                "Café résumé naïve — 日本語 🚀 dev-chat.rs",
+                "JÃ¼rgen",
+                "CafÃ© rÃ©sumÃ© naÃ¯ve â€” æ—¥æœ¬èªž ðŸš€ dev-chat.rs",
             )
             .unwrap();
         let long_body = format!("{} needle-token-end", "b".repeat(28 * 1024 - 32));
         store
-            .index_message("a:2", "room-a", "Jürgen", &long_body)
+            .index_message("a:2", "room-a", "JÃ¼rgen", &long_body)
             .unwrap();
 
         // Room B has a distinct message with the same keyword to verify room isolation
         store
-            .index_message("b:1", "room-b", "Alice", "Café discussion in room-b")
+            .index_message("b:1", "room-b", "Alice", "CafÃ© discussion in room-b")
             .unwrap();
 
         // Unicode, punctuation, and unmatched quotes must succeed without FTS5 syntax errors
         assert_eq!(
-            store.search_room_fts("room-a", "Café", 10).unwrap().len(),
+            store.search_room_fts("room-a", "CafÃ©", 10).unwrap().len(),
             1
         );
         assert_eq!(
-            store.search_room_fts("room-a", "日本語", 10).unwrap().len(),
+            store.search_room_fts("room-a", "æ—¥æœ¬èªž", 10).unwrap().len(),
             1
         );
         assert_eq!(
@@ -1018,18 +1419,18 @@ mod tests {
         ));
 
         // Room isolation
-        let room_b_hits = store.search_room_fts("room-b", "Café", 10).unwrap();
+        let room_b_hits = store.search_room_fts("room-b", "CafÃ©", 10).unwrap();
         assert_eq!(room_b_hits.len(), 1);
         assert_eq!(room_b_hits[0].message_id, "b:1");
 
         // Deleting room-a removes room-a hits while preserving room-b
         store.delete_room_messages("room-a").unwrap();
         assert!(store
-            .search_room_fts("room-a", "Café", 10)
+            .search_room_fts("room-a", "CafÃ©", 10)
             .unwrap()
             .is_empty());
         assert_eq!(
-            store.search_room_fts("room-b", "Café", 10).unwrap().len(),
+            store.search_room_fts("room-b", "CafÃ©", 10).unwrap().len(),
             1
         );
     }
@@ -1204,7 +1605,6 @@ mod tests {
         let vault: Arc<dyn SecretVault> = Arc::new(XorTestVault);
         let store = LocalStore::open_with_vault(&db_path, Arc::clone(&vault)).unwrap();
 
-        // Install a SQLite trigger that forces INSERT INTO verified_message_spool to fail
         store
             .conn
             .execute_batch(
@@ -1267,7 +1667,6 @@ mod tests {
         store
             .record_seen_and_spool_verified_message("sp-new", "r2", "a2:1", "a2", r#"{"body":"new"}"#, 10_000)
             .unwrap();
-        // Inject an undecryptable/invalid-UTF-8 corrupt row in the middle
         store
             .conn
             .execute(
@@ -1277,7 +1676,7 @@ mod tests {
             .unwrap();
 
         let pruned = store.prune_expired_spooled_messages(5_000, 10_000).unwrap();
-        assert_eq!(pruned, 2); // sp-old (100 <= 5000) and sp-mid (5000 <= 5000)
+        assert_eq!(pruned, 2);
 
         let page1 = store.load_spooled_messages_page(None, None, 1).unwrap();
         assert!(page1.has_more);
@@ -1295,5 +1694,216 @@ mod tests {
         let _ = std::fs::remove_file(&db_path);
         let _ = std::fs::remove_file(db_path.with_extension("db-wal"));
         let _ = std::fs::remove_file(db_path.with_extension("db-shm"));
+    }
+
+    #[test]
+    fn legacy_replay_reconciliation_distinguishes_delivered_lost_and_corrupt_and_is_idempotent() {
+        let db_path = unique_temp_db_path("reconcile_legacy_seen");
+        let vault: Arc<dyn SecretVault> = Arc::new(XorTestVault);
+
+        // Seed a legacy SQLite database without store_meta migration flag.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                r#"
+                CREATE TABLE workspace_state (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    protected_blob BLOB NOT NULL,
+                    updated_at_ms INTEGER NOT NULL
+                );
+                CREATE TABLE protected_message_index (
+                    message_id TEXT PRIMARY KEY,
+                    room_id TEXT NOT NULL,
+                    protected_payload BLOB NOT NULL
+                );
+                CREATE TABLE verified_message_spool (
+                    spool_id TEXT PRIMARY KEY,
+                    room_id TEXT NOT NULL,
+                    message_id TEXT NOT NULL UNIQUE,
+                    author_id TEXT NOT NULL,
+                    protected_payload BLOB NOT NULL,
+                    received_at_ms INTEGER NOT NULL
+                );
+                CREATE TABLE seen_message_ids (
+                    dedup_key TEXT PRIMARY KEY,
+                    room_id TEXT NOT NULL,
+                    first_seen_ms INTEGER NOT NULL
+                );
+                "#,
+            )
+            .unwrap();
+
+            let ws_json = serde_json::json!({
+                "rooms": {
+                    "r1": {
+                        "messages": [
+                            { "id": "a1:1", "body": "already persisted in workspace" }
+                        ]
+                    }
+                }
+            })
+            .to_string();
+            let ws_blob = vault.protect(ws_json.as_bytes()).unwrap();
+            conn.execute(
+                "INSERT INTO workspace_state (id, protected_blob, updated_at_ms) VALUES (1, ?1, 1000)",
+                params![ws_blob],
+            )
+            .unwrap();
+
+            let idx_blob = vault
+                .protect(&encode_protected_payload("Alice", "indexed already").unwrap())
+                .unwrap();
+            conn.execute(
+                "INSERT INTO protected_message_index (message_id, room_id, protected_payload) VALUES ('a1:2', 'r1', ?1)",
+                params![idx_blob],
+            )
+            .unwrap();
+
+            let sp3_blob = vault
+                .protect(br#"{"spoolId":"sp-3","messageId":"a1:3","authorId":"a1"}"#)
+                .unwrap();
+            conn.execute(
+                "INSERT INTO verified_message_spool (spool_id, room_id, message_id, author_id, protected_payload, received_at_ms) VALUES ('sp-3', 'r1', 'a1:3', 'a1', ?1, 2000)",
+                params![sp3_blob],
+            )
+            .unwrap();
+
+            // Legacy swapped Windows spool columns (message_id='a1', author_id='a1:5')
+            let sp5_blob = vault
+                .protect(br#"{"spoolId":"sp-swap","messageId":"a1:5","authorId":"a1"}"#)
+                .unwrap();
+            conn.execute(
+                "INSERT INTO verified_message_spool (spool_id, room_id, message_id, author_id, protected_payload, received_at_ms) VALUES ('sp-swap', 'r1', 'a1', 'a1:5', ?1, 2500)",
+                params![sp5_blob],
+            )
+            .unwrap();
+
+            for (key, rid, ts) in [
+                ("r1:a1:a1:1", "r1", 1000i64),
+                ("r1:a1:a1:2", "r1", 1500i64),
+                ("r1:a1:a1:3", "r1", 2000i64),
+                ("r1:a1:a1:4", "r1", 2100i64), // Lost spool write, not delivered -> safely recoverable
+                ("r1:a1:a1:5", "r1", 2500i64), // Backed by swapped spool row
+                ("corrupt_key_no_prefix", "r1", 2600i64), // Malformed -> quarantine + preserve replay guard
+                ("r-unknown:u1:u1:1", "r-unknown", 2700i64), // Unknown room orphan -> quarantine + preserve replay guard
+            ] {
+                conn.execute(
+                    "INSERT INTO seen_message_ids (dedup_key, room_id, first_seen_ms) VALUES (?1, ?2, ?3)",
+                    params![key, rid, ts],
+                )
+                .unwrap();
+            }
+        }
+
+        // Opening runs idempotent migration automatically.
+        {
+            let store = LocalStore::open_with_vault(&db_path, Arc::clone(&vault)).unwrap();
+            assert!(store.has_seen_message("r1", "a1", "a1:1").unwrap());
+            assert!(store.has_seen_message("r1", "a1", "a1:2").unwrap());
+            assert!(store.has_seen_message("r1", "a1", "a1:3").unwrap());
+            assert!(store.has_seen_message("r1", "a1", "a1:5").unwrap());
+            assert!(!store.has_seen_message("r1", "a1", "a1:4").unwrap());
+            assert!(store.has_seen_message("r-unknown", "u1", "u1:1").unwrap());
+            assert_eq!(store.quarantined_replay_marker_count(Some("repaired_lost_spool")).unwrap(), 1);
+            assert_eq!(store.quarantined_replay_marker_count(Some("quarantined_inconsistent")).unwrap(), 2);
+
+            let spooled = store.load_spooled_messages(10).unwrap();
+            let swapped = spooled.iter().find(|r| r.spool_id == "sp-swap").unwrap();
+            assert_eq!(swapped.message_id, "a1:5");
+            assert_eq!(swapped.author_id, "a1");
+
+            // Re-running migration manually is a no-op.
+            let second = store.reconcile_legacy_replay_markers(9999).unwrap();
+            assert!(second.already_migrated);
+        }
+
+        // Re-opening preserves exact reconciled state cleanly.
+        {
+            let reopened = LocalStore::open_with_vault(&db_path, Arc::clone(&vault)).unwrap();
+            assert!(!reopened.has_seen_message("r1", "a1", "a1:4").unwrap());
+            assert!(reopened.has_seen_message("r1", "a1", "a1:1").unwrap());
+            assert_eq!(reopened.quarantined_replay_marker_count(Some("quarantined_inconsistent")).unwrap(), 2);
+        }
+
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(db_path.with_extension("db-wal"));
+        let _ = std::fs::remove_file(db_path.with_extension("db-shm"));
+    }
+
+    #[test]
+    fn legacy_replay_reconciliation_skips_when_workspace_locked() {
+        let db_path = unique_temp_db_path("reconcile_locked_ws");
+        let vault: Arc<dyn SecretVault> = Arc::new(XorTestVault);
+
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                r#"
+                CREATE TABLE workspace_state (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    protected_blob BLOB NOT NULL,
+                    updated_at_ms INTEGER NOT NULL
+                );
+                CREATE TABLE seen_message_ids (
+                    dedup_key TEXT PRIMARY KEY,
+                    room_id TEXT NOT NULL,
+                    first_seen_ms INTEGER NOT NULL
+                );
+                INSERT INTO workspace_state (id, protected_blob, updated_at_ms)
+                VALUES (1, X'010203', 1000);
+                INSERT INTO seen_message_ids (dedup_key, room_id, first_seen_ms)
+                VALUES ('r1:a1:a1:9', 'r1', 1000);
+                "#,
+            )
+            .unwrap();
+        }
+
+        struct FailingUnprotectVault;
+        impl SecretVault for FailingUnprotectVault {
+            fn backend_name(&self) -> &'static str {
+                "failing-unprotect"
+            }
+            fn is_os_backed(&self) -> bool {
+                false
+            }
+            fn protect(&self, plaintext: &[u8]) -> Result<Vec<u8>, devchat_crypto::CryptoError> {
+                Ok(plaintext.to_vec())
+            }
+            fn unprotect(&self, _ciphertext: &[u8]) -> Result<Vec<u8>, devchat_crypto::CryptoError> {
+                Err(devchat_crypto::CryptoError::EncryptionFailed)
+            }
+        }
+
+        let store = LocalStore::open_with_vault(&db_path, Arc::new(FailingUnprotectVault)).unwrap();
+        assert!(store.has_seen_message("r1", "a1", "a1:9").unwrap());
+        let report = store.reconcile_legacy_replay_markers(5000).unwrap();
+        assert!(report.skipped_locked_workspace);
+        drop(store);
+        drop(vault);
+
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(db_path.with_extension("db-wal"));
+        let _ = std::fs::remove_file(db_path.with_extension("db-shm"));
+    }
+
+    #[test]
+    fn pending_sync_notices_deduplicate_survive_failure_and_ack_cleanly() {
+        let store = LocalStore::open_in_memory().unwrap();
+        assert!(store.record_pending_sync_notice("room-1", "alice", 1000).unwrap());
+        assert!(!store.record_pending_sync_notice("room-1", "alice", 1001).unwrap());
+        assert!(store.record_pending_sync_notice("room-1", "bob", 1002).unwrap());
+
+        let pending = store.load_pending_sync_notices(10).unwrap();
+        assert_eq!(
+            pending,
+            vec![
+                ("room-1".to_string(), "alice".to_string()),
+                ("room-1".to_string(), "bob".to_string()),
+            ]
+        );
+
+        assert!(store.ack_pending_sync_notice("room-1", "alice").unwrap());
+        let remaining = store.load_pending_sync_notices(10).unwrap();
+        assert_eq!(remaining, vec![("room-1".to_string(), "bob".to_string())]);
     }
 }

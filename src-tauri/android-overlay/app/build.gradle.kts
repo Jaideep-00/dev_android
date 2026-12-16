@@ -8,11 +8,32 @@ plugins {
 }
 
 val keystoreProperties = Properties().apply {
-    val keystoreFile = rootProject.file("../../../keystore.properties")
-    if (keystoreFile.exists()) {
-        keystoreFile.inputStream().use { load(it) }
+    val candidates = listOf("../../../keystore.properties", "../../../signing.properties")
+    for (rel in candidates) {
+        val keystoreFile = rootProject.file(rel)
+        if (keystoreFile.exists()) {
+            keystoreFile.inputStream().use { load(it) }
+            break
+        }
     }
 }
+
+val envStoreFile = System.getenv("DEVCHAT_ANDROID_KEYSTORE")?.trim()?.takeIf { it.isNotEmpty() }
+val envStorePass = System.getenv("DEVCHAT_ANDROID_STORE_PASSWORD")?.takeIf { it.isNotEmpty() }
+val envKeyAlias = System.getenv("DEVCHAT_ANDROID_KEY_ALIAS")?.trim()?.takeIf { it.isNotEmpty() }
+val envKeyPass = System.getenv("DEVCHAT_ANDROID_KEY_PASSWORD")?.takeIf { it.isNotEmpty() }
+
+val releaseStoreFileProp = envStoreFile ?: keystoreProperties.getProperty("storeFile")?.trim()?.takeIf { it.isNotEmpty() }
+val releaseStorePass = envStorePass ?: keystoreProperties.getProperty("storePassword")?.takeIf { it.isNotEmpty() }
+val releaseKeyAliasProp = envKeyAlias ?: keystoreProperties.getProperty("keyAlias")?.trim()?.takeIf { it.isNotEmpty() }
+val releaseKeyPassProp = envKeyPass ?: keystoreProperties.getProperty("keyPassword")?.takeIf { it.isNotEmpty() }
+val resolvedReleaseKeystoreFile = releaseStoreFileProp?.let { rootProject.file(it) }
+val hasCompleteReleaseSigning =
+    resolvedReleaseKeystoreFile != null &&
+        resolvedReleaseKeystoreFile.exists() &&
+        !releaseStorePass.isNullOrEmpty() &&
+        !releaseKeyAliasProp.isNullOrEmpty() &&
+        !releaseKeyPassProp.isNullOrEmpty()
 
 val tauriProperties = Properties().apply {
     val propFile = file("tauri.properties")
@@ -34,20 +55,11 @@ android {
     }
     signingConfigs {
         create("release") {
-            val envStoreFile = System.getenv("DEVCHAT_ANDROID_KEYSTORE")?.trim()?.takeIf { it.isNotEmpty() }
-            val envStorePass = System.getenv("DEVCHAT_ANDROID_STORE_PASSWORD")?.takeIf { it.isNotEmpty() }
-            val envKeyAlias = System.getenv("DEVCHAT_ANDROID_KEY_ALIAS")?.trim()?.takeIf { it.isNotEmpty() }
-            val envKeyPass = System.getenv("DEVCHAT_ANDROID_KEY_PASSWORD")?.takeIf { it.isNotEmpty() }
-
-            val storeFileProp = envStoreFile ?: keystoreProperties.getProperty("storeFile")
-            val storePass = envStorePass ?: keystoreProperties.getProperty("storePassword")
-            val keyAliasProp = envKeyAlias ?: keystoreProperties.getProperty("keyAlias")
-            val keyPassProp = envKeyPass ?: keystoreProperties.getProperty("keyPassword")
-            if (storeFileProp != null && storePass != null) {
-                storeFile = rootProject.file(storeFileProp)
-                storePassword = storePass
-                keyAlias = keyAliasProp ?: "devchat"
-                keyPassword = keyPassProp ?: storePass
+            if (hasCompleteReleaseSigning) {
+                storeFile = resolvedReleaseKeystoreFile
+                storePassword = releaseStorePass
+                keyAlias = releaseKeyAliasProp
+                keyPassword = releaseKeyPassProp
             }
         }
     }
@@ -65,9 +77,8 @@ android {
             }
         }
         getByName("release") {
-            val relSigning = signingConfigs.getByName("release")
-            if (relSigning.storeFile != null) {
-                signingConfig = relSigning
+            if (hasCompleteReleaseSigning) {
+                signingConfig = signingConfigs.getByName("release")
             }
             optimization {
                enable = true
@@ -118,3 +129,18 @@ dependencies {
 }
 
 apply(from = file("tauri.build.gradle.kts"))
+
+gradle.taskGraph.whenReady {
+    val runningReleasePackaging = allTasks.any { task ->
+        task.name.contains("Release") &&
+            (task.name.startsWith("assemble") ||
+                task.name.startsWith("package") ||
+                task.name.startsWith("bundle") ||
+                task.name.startsWith("validateSigning"))
+    }
+    if (runningReleasePackaging && !hasCompleteReleaseSigning) {
+        throw GradleException(
+            "Android release build requires complete signing credentials: configure gitignored keystore.properties/signing.properties (storeFile, storePassword, keyAlias, keyPassword) or DEVCHAT_ANDROID_KEYSTORE/DEVCHAT_ANDROID_STORE_PASSWORD/DEVCHAT_ANDROID_KEY_ALIAS/DEVCHAT_ANDROID_KEY_PASSWORD. Debug builds do not require release signing."
+        )
+    }
+}
