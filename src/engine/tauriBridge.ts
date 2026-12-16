@@ -133,11 +133,7 @@ export async function saveNativeWorkspace(workspaceJson: string): Promise<boolea
 
 export async function clearNativeWorkspace(): Promise<void> {
   if (!isTauriRuntime()) return;
-  try {
-    await invoke('clear_workspace');
-  } catch {
-    // ignore cleanup failures
-  }
+  await invoke('clear_workspace');
 }
 
 export async function indexNativeMessageFts(
@@ -545,6 +541,14 @@ export interface SpooledVerifiedRecord {
   receivedAtMs: number;
 }
 
+export interface SpooledLoadPage {
+  records: SpooledVerifiedRecord[];
+  unreadableSpoolIds: string[];
+  hasMore: boolean;
+  nextCursorMs?: number | null;
+  nextCursorId?: string | null;
+}
+
 export async function syncNativeVerifierRooms(rooms: VerifierRoomSnapshot[]): Promise<void> {
   if (!isTauriRuntime()) return;
   try {
@@ -569,6 +573,34 @@ export async function loadNativeSpooledMessages(): Promise<SpooledVerifiedRecord
     return await invoke<SpooledVerifiedRecord[]>('load_spooled_verified_messages');
   } catch {
     return [];
+  }
+}
+
+export async function loadNativeSpooledMessagesPage(params: {
+  afterMs?: number | null;
+  afterSpoolId?: string | null;
+  limit?: number;
+} = {}): Promise<SpooledLoadPage> {
+  if (!isTauriRuntime()) {
+    return { records: [], unreadableSpoolIds: [], hasMore: false };
+  }
+  try {
+    return await invoke<SpooledLoadPage>('load_spooled_verified_messages_page', {
+      afterMs: params.afterMs ?? null,
+      afterSpoolId: params.afterSpoolId ?? null,
+      limit: params.limit ?? 128,
+    });
+  } catch {
+    return { records: [], unreadableSpoolIds: [], hasMore: false };
+  }
+}
+
+export async function pruneExpiredNativeSpooledMessages(maxAgeMs: number): Promise<number> {
+  if (!isTauriRuntime()) return 0;
+  try {
+    return await invoke<number>('prune_expired_spooled_verified_messages', { maxAgeMs });
+  } catch {
+    return 0;
   }
 }
 

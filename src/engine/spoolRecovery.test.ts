@@ -192,6 +192,7 @@ describe('Rust spool recovery edge cases & durability', () => {
     });
 
     expect(firstPass.corruptSpoolIds).toEqual(['sp-corrupt']);
+    expect(firstPass.expiredSpoolIds).toEqual(['sp-stale']);
     expect(firstPass.recoveredCount).toBe(1);
     expect(firstPass.ackableItems.map((i) => i.spoolId)).toEqual(['sp1']);
     expect(firstPass.rooms['room-ready'].messages[`${alice.authorId}:1`]?.replyTo?.preview).toBe(
@@ -221,5 +222,64 @@ describe('Rust spool recovery edge cases & durability', () => {
     });
     expect(dupPass.recoveredCount).toBe(0);
     expect(dupPass.ackableItems.map((i) => i.spoolId)).toEqual(['sp1']);
+  });
+
+  it('prevents one missing room from starving deferred entries for other rooms', async () => {
+    const alice = await generateIdentityKeypair('Alice', '192.168.1.10:41739');
+    const now = 1_735_000_010_000;
+    const records = [];
+    for (let i = 1; i <= 50; i++) {
+      records.push({
+        spoolId: `sp-flood-${i}`,
+        roomId: 'room-flood',
+        messageId: `${alice.authorId}:${i}`,
+        authorId: alice.authorId,
+        verifiedJson: JSON.stringify({
+          spoolId: `sp-flood-${i}`,
+          messageId: `${alice.authorId}:${i}`,
+          roomId: 'room-flood',
+          epoch: 1,
+          authorId: alice.authorId,
+          authorName: alice.displayName,
+          sequence: i,
+          hlc: { physicalMs: now - 1000 + i, logical: 0 },
+          kindJson: JSON.stringify({ type: 'text' }),
+          plaintextBody: `flood-${i}`,
+          ciphertextHex: 'aa'.repeat(32),
+          signatureHex: 'bb'.repeat(64),
+        }),
+        receivedAtMs: now - 1000 + i,
+      });
+    }
+    records.push({
+      spoolId: 'sp-other-room',
+      roomId: 'room-other',
+      messageId: `${alice.authorId}:1`,
+      authorId: alice.authorId,
+      verifiedJson: JSON.stringify({
+        spoolId: 'sp-other-room',
+        messageId: `${alice.authorId}:1`,
+        roomId: 'room-other',
+        epoch: 1,
+        authorId: alice.authorId,
+        authorName: alice.displayName,
+        sequence: 1,
+        hlc: { physicalMs: now - 10, logical: 0 },
+        kindJson: JSON.stringify({ type: 'text' }),
+        plaintextBody: 'other room waiting on key',
+        ciphertextHex: 'aa'.repeat(32),
+        signatureHex: 'bb'.repeat(64),
+      }),
+      receivedAtMs: now - 10,
+    });
+
+    const outcome = recoverSpooledVerifiedRecords({
+      records,
+      rooms: {},
+      diagnostics: INITIAL_DIAGNOSTICS,
+      nowMs: now,
+    });
+
+    expect(outcome.deferredRecords.some((r) => r.spoolId === 'sp-other-room')).toBe(true);
   });
 });

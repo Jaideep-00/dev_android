@@ -57,6 +57,16 @@ pub struct SpooledVerifiedRecord {
     pub received_at_ms: i64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpooledLoadPage {
+    pub records: Vec<SpooledVerifiedRecord>,
+    pub unreadable_spool_ids: Vec<String>,
+    pub has_more: bool,
+    pub next_cursor_ms: Option<i64>,
+    pub next_cursor_id: Option<String>,
+}
+
 fn encode_protected_payload(author_name: &str, body: &str) -> Result<Vec<u8>, StoreError> {
     let author_bytes = author_name.as_bytes();
     let author_len = u32::try_from(author_bytes.len()).map_err(|_| StoreError::InvalidPayload)?;
@@ -170,6 +180,9 @@ impl LocalStore {
 
             CREATE INDEX IF NOT EXISTS idx_spool_room
                 ON verified_message_spool(room_id);
+
+            CREATE INDEX IF NOT EXISTS idx_spool_received_at
+                ON verified_message_spool(received_at_ms, spool_id);
 
             CREATE TABLE IF NOT EXISTS seen_message_ids (
                 dedup_key TEXT PRIMARY KEY,
@@ -553,41 +566,149 @@ impl LocalStore {
         Ok(inserted > 0)
     }
 
-    /// Loads encrypted spooled messages that were verified before shutdown/crash and not yet ACKed.
-    pub fn load_spooled_messages(&self, limit: usize) -> Result<Vec<SpooledVerifiedRecord>, StoreError> {
-        let capped = limit.clamp(1, 512) as i64;
-        let mut stmt = self.conn.prepare(
-            r#"
-            SELECT spool_id, room_id, message_id, author_id, protected_payload, received_at_ms
-            FROM verified_message_spool
-            ORDER BY received_at_ms ASC
-            LIMIT ?1
-            "#,
+    /// Atomically records `(sender_id, message_id)` in `seen_message_ids` AND persists
+    /// the encrypted verified spool payload in `verified_message_spool` inside one SQLite transaction.
+    /// If vault sealing or either insert fails, SQLite rolls back so replay state is never poisoned.
+    pub fn record_seen_and_spool_verified_message(
+        &self,
+        spool_id: &str,
+        room_id: &str,
+        message_id: &str,
+        author_id: &str,
+        verified_json: &str,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        if spool_id.is_empty()
+            || spool_id.len() > MAX_INDEX_ID_BYTES
+            || room_id.is_empty()
+            || room_id.len() > MAX_INDEX_ID_BYTES
+            || message_id.is_empty()
+            || message_id.len() > MAX_INDEX_ID_BYTES
+            || author_id.is_empty()
+            || author_id.len() > MAX_INDEX_AUTHOR_BYTES
+            || verified_json.is_empty()
+            || verified_json.len() > 256 * 1024
+        {
+            return Err(StoreError::InvalidInput("atomic seen+spool field out of bounds"));
+        }
+        let protected = self.vault.protect(verified_json.as_bytes())?;
+        let dedup_key = format!("{room_id}:{author_id}:{message_id}");
+
+        let tx = self.conn.unchecked_transaction()?;
+        let seen_inserted = tx.execute(
+            "INSERT OR IGNORE INTO seen_message_ids (dedup_key, room_id, first_seen_ms) VALUES (?1, ?2, ?3)",
+            params![dedup_key, room_id, now_ms],
         )?;
-        let rows = stmt.query_map(params![capped], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, Vec<u8>>(4)?,
-                row.get::<_, i64>(5)?,
-            ))
-        })?;
-        let mut out = Vec::new();
-        for row in rows {
-            let (spool_id, room_id, message_id, author_id, blob, received_at_ms) = row?;
+        let spool_inserted = tx.execute(
+            r#"
+            INSERT OR IGNORE INTO verified_message_spool
+                (spool_id, room_id, message_id, author_id, protected_payload, received_at_ms)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            "#,
+            params![spool_id, room_id, message_id, author_id, protected, now_ms],
+        )?;
+        tx.commit()?;
+        Ok(seen_inserted > 0 || spool_inserted > 0)
+    }
+
+    /// Removes expired spooled entries older than `now_ms - max_age_ms` so stale missing-room records
+    /// do not starve newer messages across restarts.
+    pub fn prune_expired_spooled_messages(&self, max_age_ms: i64, now_ms: i64) -> Result<usize, StoreError> {
+        if max_age_ms <= 0 {
+            return Err(StoreError::InvalidInput("max_age_ms must be positive"));
+        }
+        let cutoff = now_ms.saturating_sub(max_age_ms);
+        let deleted = self.conn.execute(
+            "DELETE FROM verified_message_spool WHERE received_at_ms <= ?1",
+            params![cutoff],
+        )?;
+        Ok(deleted)
+    }
+
+    /// Loads one deterministic cursor-paginated batch of encrypted spooled messages.
+    /// Corrupted/undecryptable rows are surfaced explicitly in `unreadable_spool_ids` instead of
+    /// silently disappearing or blocking cursor progression.
+    pub fn load_spooled_messages_page(
+        &self,
+        after_ms: Option<i64>,
+        after_spool_id: Option<&str>,
+        limit: usize,
+    ) -> Result<SpooledLoadPage, StoreError> {
+        let capped = limit.clamp(1, 512) as i64;
+        let query_limit = capped + 1;
+        let mut raw_rows: Vec<(String, String, String, String, Vec<u8>, i64)> = Vec::new();
+        if let (Some(ms), Some(sid)) = (after_ms, after_spool_id) {
+            let mut stmt = self.conn.prepare(
+                r#"
+                SELECT spool_id, room_id, message_id, author_id, protected_payload, received_at_ms
+                FROM verified_message_spool
+                WHERE received_at_ms > ?1 OR (received_at_ms = ?1 AND spool_id > ?2)
+                ORDER BY received_at_ms ASC, spool_id ASC
+                LIMIT ?3
+                "#,
+            )?;
+            let rows = stmt.query_map(params![ms, sid, query_limit], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, Vec<u8>>(4)?,
+                    row.get::<_, i64>(5)?,
+                ))
+            })?;
+            for row in rows {
+                raw_rows.push(row?);
+            }
+        } else {
+            let mut stmt = self.conn.prepare(
+                r#"
+                SELECT spool_id, room_id, message_id, author_id, protected_payload, received_at_ms
+                FROM verified_message_spool
+                ORDER BY received_at_ms ASC, spool_id ASC
+                LIMIT ?1
+                "#,
+            )?;
+            let rows = stmt.query_map(params![query_limit], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, Vec<u8>>(4)?,
+                    row.get::<_, i64>(5)?,
+                ))
+            })?;
+            for row in rows {
+                raw_rows.push(row?);
+            }
+        }
+
+        let has_more = raw_rows.len() > capped as usize;
+        if has_more {
+            raw_rows.truncate(capped as usize);
+        }
+        let next_cursor_ms = raw_rows.last().map(|r| r.5);
+        let next_cursor_id = raw_rows.last().map(|r| r.0.clone());
+
+        let mut records = Vec::new();
+        let mut unreadable_spool_ids = Vec::new();
+        for (spool_id, room_id, message_id, author_id, blob, received_at_ms) in raw_rows {
             let raw = match self.vault.unprotect(&blob) {
                 Ok(b) => b,
                 Err(err @ devchat_crypto::CryptoError::UnsupportedPlatform) => {
                     return Err(StoreError::Crypto(err));
                 }
-                Err(_) => continue,
+                Err(_) => {
+                    unreadable_spool_ids.push(spool_id);
+                    continue;
+                }
             };
             let Ok(verified_json) = String::from_utf8(raw) else {
+                unreadable_spool_ids.push(spool_id);
                 continue;
             };
-            out.push(SpooledVerifiedRecord {
+            records.push(SpooledVerifiedRecord {
                 spool_id,
                 room_id,
                 message_id,
@@ -596,7 +717,18 @@ impl LocalStore {
                 received_at_ms,
             });
         }
-        Ok(out)
+        Ok(SpooledLoadPage {
+            records,
+            unreadable_spool_ids,
+            has_more,
+            next_cursor_ms,
+            next_cursor_id,
+        })
+    }
+
+    /// Loads encrypted spooled messages that were verified before shutdown/crash and not yet ACKed.
+    pub fn load_spooled_messages(&self, limit: usize) -> Result<Vec<SpooledVerifiedRecord>, StoreError> {
+        Ok(self.load_spooled_messages_page(None, None, limit)?.records)
     }
 
     /// Removes a spooled entry strictly after the application confirms durable local persistence.
@@ -1061,6 +1193,105 @@ mod tests {
             assert!(store.load_spooled_messages(10).unwrap().is_empty());
         }
 
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(db_path.with_extension("db-wal"));
+        let _ = std::fs::remove_file(db_path.with_extension("db-shm"));
+    }
+
+    #[test]
+    fn atomic_seen_and_spool_rolls_back_on_error() {
+        let db_path = unique_temp_db_path("atomic_spool_err");
+        let vault: Arc<dyn SecretVault> = Arc::new(XorTestVault);
+        let store = LocalStore::open_with_vault(&db_path, Arc::clone(&vault)).unwrap();
+
+        // Install a SQLite trigger that forces INSERT INTO verified_message_spool to fail
+        store
+            .conn
+            .execute_batch(
+                r#"
+                CREATE TRIGGER fail_spool_insert
+                BEFORE INSERT ON verified_message_spool
+                BEGIN
+                    SELECT RAISE(ABORT, 'simulated disk error on spool');
+                END;
+                "#,
+            )
+            .unwrap();
+
+        let err = store.record_seen_and_spool_verified_message(
+            "sp-atom-1",
+            "r1",
+            "a1:1",
+            "a1",
+            r#"{"body":"hello"}"#,
+            1000,
+        );
+        assert!(err.is_err(), "atomic transaction must fail when spool fails");
+        assert!(
+            !store.has_seen_message("r1", "a1", "a1:1").unwrap(),
+            "seen_message_ids must roll back when spool write fails"
+        );
+
+        store.conn.execute_batch("DROP TRIGGER fail_spool_insert;").unwrap();
+        assert!(store
+            .record_seen_and_spool_verified_message(
+                "sp-atom-1",
+                "r1",
+                "a1:1",
+                "a1",
+                r#"{"body":"hello"}"#,
+                1001,
+            )
+            .unwrap());
+        assert!(store.has_seen_message("r1", "a1", "a1:1").unwrap());
+        assert_eq!(store.load_spooled_messages(10).unwrap().len(), 1);
+
+        drop(store);
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(db_path.with_extension("db-wal"));
+        let _ = std::fs::remove_file(db_path.with_extension("db-shm"));
+    }
+
+    #[test]
+    fn paged_spool_load_surfaces_corrupt_rows_and_prunes_expired() {
+        let db_path = unique_temp_db_path("spool_paged");
+        let vault: Arc<dyn SecretVault> = Arc::new(XorTestVault);
+        let store = LocalStore::open_with_vault(&db_path, Arc::clone(&vault)).unwrap();
+
+        store
+            .record_seen_and_spool_verified_message("sp-old", "r1", "a1:1", "a1", r#"{"body":"old"}"#, 100)
+            .unwrap();
+        store
+            .record_seen_and_spool_verified_message("sp-mid", "r1", "a1:2", "a1", r#"{"body":"mid"}"#, 5_000)
+            .unwrap();
+        store
+            .record_seen_and_spool_verified_message("sp-new", "r2", "a2:1", "a2", r#"{"body":"new"}"#, 10_000)
+            .unwrap();
+        // Inject an undecryptable/invalid-UTF-8 corrupt row in the middle
+        store
+            .conn
+            .execute(
+                "INSERT INTO verified_message_spool (spool_id, room_id, message_id, author_id, protected_payload, received_at_ms) VALUES ('sp-bad', 'r1', 'a1:9', 'a1', X'FFFFFF', 6000)",
+                [],
+            )
+            .unwrap();
+
+        let pruned = store.prune_expired_spooled_messages(5_000, 10_000).unwrap();
+        assert_eq!(pruned, 2); // sp-old (100 <= 5000) and sp-mid (5000 <= 5000)
+
+        let page1 = store.load_spooled_messages_page(None, None, 1).unwrap();
+        assert!(page1.has_more);
+        assert_eq!(page1.unreadable_spool_ids, vec!["sp-bad".to_string()]);
+        assert!(page1.records.is_empty());
+
+        let page2 = store
+            .load_spooled_messages_page(page1.next_cursor_ms, page1.next_cursor_id.as_deref(), 1)
+            .unwrap();
+        assert!(!page2.has_more);
+        assert_eq!(page2.records.len(), 1);
+        assert_eq!(page2.records[0].spool_id, "sp-new");
+
+        drop(store);
         let _ = std::fs::remove_file(&db_path);
         let _ = std::fs::remove_file(db_path.with_extension("db-wal"));
         let _ = std::fs::remove_file(db_path.with_extension("db-shm"));

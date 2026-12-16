@@ -108,6 +108,7 @@ describe('Task B - Unauthenticated join_accept defense', () => {
       pending: { canonicalCode: room.joinCode, expectedHostFingerprint: hostFp },
       replayCache,
       nowMs: 1_700_000_000_000,
+      allowLegacyV1: true,
     });
     expect(resPinned).toEqual({
       ok: true,
@@ -129,6 +130,7 @@ describe('Task B - Unauthenticated join_accept defense', () => {
       pending: { canonicalCode: room.joinCode, expectedHostFingerprint: null },
       replayCache,
       nowMs: 1_700_000_000_000,
+      allowLegacyV1: true,
     });
     expect(resManual.ok).toBe(true);
   });
@@ -162,6 +164,7 @@ describe('Task B - Unauthenticated join_accept defense', () => {
       packet: rogueAccept,
       pending,
       replayCache,
+      allowLegacyV1: true,
     });
     expect(rogueRes).toEqual({ ok: false, reason: 'invalid_code_proof' });
     // Malicious response MUST NOT cancel pending timeout or touch replay cache!
@@ -183,6 +186,7 @@ describe('Task B - Unauthenticated join_accept defense', () => {
         packet: realAccept,
         pending,
         replayCache,
+        allowLegacyV1: true,
       }),
     ).toEqual({ ok: false, reason: 'wrong_target' });
 
@@ -193,6 +197,7 @@ describe('Task B - Unauthenticated join_accept defense', () => {
         packet: realAccept,
         pending: undefined,
         replayCache,
+        allowLegacyV1: true,
       }),
     ).toEqual({ ok: false, reason: 'unsolicited' });
 
@@ -204,6 +209,7 @@ describe('Task B - Unauthenticated join_accept defense', () => {
         packet: realAccept,
         pending: { canonicalCode: room.joinCode, expectedHostFingerprint: attackerFp },
         replayCache,
+        allowLegacyV1: true,
       }),
     ).toEqual({ ok: false, reason: 'wrong_host_fingerprint' });
 
@@ -214,6 +220,7 @@ describe('Task B - Unauthenticated join_accept defense', () => {
         packet: { ...realAccept, senderId: attacker.authorId },
         pending,
         replayCache,
+        allowLegacyV1: true,
       }),
     ).toEqual({ ok: false, reason: 'invalid_structure' });
 
@@ -224,6 +231,7 @@ describe('Task B - Unauthenticated join_accept defense', () => {
         packet: { ...realAccept, signatureHex: '00'.repeat(64) },
         pending,
         replayCache,
+        allowLegacyV1: true,
       }),
     ).toEqual({ ok: false, reason: 'invalid_signature' });
 
@@ -249,6 +257,7 @@ describe('Task B - Unauthenticated join_accept defense', () => {
       packet: wrongRoomCtxAccept,
       pending,
       replayCache,
+      allowLegacyV1: true,
     });
     expect(badWrapRes.ok).toBe(false);
 
@@ -259,6 +268,7 @@ describe('Task B - Unauthenticated join_accept defense', () => {
       pending,
       replayCache,
       nowMs: 1_700_000_000_000,
+      allowLegacyV1: true,
     });
     expect(genuineRes.ok).toBe(true);
     pending.cancelTimeout();
@@ -272,6 +282,7 @@ describe('Task B - Unauthenticated join_accept defense', () => {
         pending,
         replayCache,
         nowMs: 1_700_000_001_000,
+        allowLegacyV1: true,
       }),
     ).toEqual({ ok: false, reason: 'replay' });
   });
@@ -308,6 +319,7 @@ describe('Task C & D - Authenticated replay cache & host rate limiting', () => {
       rateLimiter,
       replayCache,
       nowMs: now,
+      allowLegacyV1: true,
     });
     expect(forgedVerdict.status).toBe('no-match');
     // Crucial: replay cache & guard must NOT contain any entry for the forged packet!
@@ -323,6 +335,7 @@ describe('Task C & D - Authenticated replay cache & host rate limiting', () => {
       rateLimiter,
       replayCache,
       nowMs: now,
+      allowLegacyV1: true,
     });
     expect(realVerdict.status).toBe('ok');
     guard.commitReplay(realReq, now);
@@ -336,6 +349,7 @@ describe('Task C & D - Authenticated replay cache & host rate limiting', () => {
       rateLimiter,
       replayCache,
       nowMs: now + 100,
+      allowLegacyV1: true,
     });
     expect(dupVerdict.status).toBe('replay');
 
@@ -355,6 +369,7 @@ describe('Task C & D - Authenticated replay cache & host rate limiting', () => {
       rateLimiter,
       replayCache,
       nowMs: now + 200,
+      allowLegacyV1: true,
     });
     expect(room2Verdict.status).toBe('ok');
     if (room2Verdict.status === 'ok') {
@@ -386,6 +401,7 @@ describe('Task C & D - Authenticated replay cache & host rate limiting', () => {
         rateLimiter,
         replayCache,
         nowMs: now,
+        allowLegacyV1: true,
       }),
       processIncomingJoinRequest({
         rooms: { [room.roomId]: room },
@@ -395,6 +411,7 @@ describe('Task C & D - Authenticated replay cache & host rate limiting', () => {
         rateLimiter,
         replayCache,
         nowMs: now,
+        allowLegacyV1: true,
       }),
     ]);
 
@@ -450,6 +467,7 @@ describe('Task C & D - Authenticated replay cache & host rate limiting', () => {
         rateLimiter: limiter,
         replayCache,
         nowMs: now + i,
+        allowLegacyV1: true,
       });
       expect(res.status).toBe('invalid_identity');
     }
@@ -469,6 +487,7 @@ describe('Task C & D - Authenticated replay cache & host rate limiting', () => {
       rateLimiter: limiter,
       replayCache,
       nowMs: now + 10,
+      allowLegacyV1: true,
     });
     expect(victimVerdict.status).toBe('ok');
 
@@ -496,6 +515,7 @@ describe('Task C & D - Authenticated replay cache & host rate limiting', () => {
         rateLimiter: bobLimiter,
         replayCache,
         nowMs: now + i,
+        allowLegacyV1: true,
       });
       expect(r.status).toBe('no-match');
     }
@@ -517,6 +537,7 @@ describe('Task C & D - Authenticated replay cache & host rate limiting', () => {
           rateLimiter: bobLimiter,
           replayCache,
           nowMs: now + 100,
+          allowLegacyV1: true,
         })
       ).status,
     ).toBe('rate_limited');
@@ -538,6 +559,7 @@ describe('Task C & D - Authenticated replay cache & host rate limiting', () => {
           rateLimiter: bobLimiter,
           replayCache,
           nowMs: now + 61_000,
+          allowLegacyV1: true,
         })
       ).status,
     ).toBe('ok');
@@ -568,6 +590,7 @@ describe('Task C & D - Authenticated replay cache & host rate limiting', () => {
           rateLimiter: floodLimiter,
           replayCache,
           nowMs: now,
+          allowLegacyV1: true,
         }),
       ),
     );
@@ -578,5 +601,48 @@ describe('Task C & D - Authenticated replay cache & host rate limiting', () => {
       floodLimiter.reserveSourceSlot(`10.0.0.${ip}:41739`, now + ip);
     }
     expect(floodLimiter.bucketCount).toBeLessThanOrEqual(4);
+  });
+
+  it('blocks legacy v1 join_request and v1 join_accept downgrades by default when allowLegacyV1 is omitted', async () => {
+    const now = 1_700_000_000_000;
+    const host = await generateIdentityKeypair('Host');
+    const bob = await generateIdentityKeypair('Bob');
+    const room = makeRoom(host);
+    const rateLimiter = new JoinAttemptRateLimiter();
+    const replayCache = new AuthenticatedReplayCache();
+
+    const v1Request = await createJoinRequest({
+      includeProof: true,
+      identity: bob,
+      canonicalCode: room.joinCode,
+      requestId: 'req-v1-downgrade',
+      timestampMs: now,
+    });
+    const hostVerdict = await processIncomingJoinRequest({
+      rooms: { [room.roomId]: room },
+      hostId: host.authorId,
+      packet: v1Request,
+      sourceAddr: '192.168.1.44:41739',
+      rateLimiter,
+      replayCache,
+      nowMs: now,
+    });
+    expect(hostVerdict.status).toBe('no-match');
+    expect(replayCache.size).toBe(0);
+
+    const { packet: v1Accept } = await buildSignedJoinAcceptFixture({
+      host,
+      joiner: bob,
+      room,
+      requestId: 'req-v1-accept-downgrade',
+    });
+    const joinerVerdict = await authenticateIncomingJoinAccept({
+      identity: bob,
+      packet: v1Accept,
+      pending: { canonicalCode: room.joinCode, expectedHostFingerprint: null },
+      replayCache,
+      nowMs: now,
+    });
+    expect(joinerVerdict).toEqual({ ok: false, reason: 'invalid_host_confirm' });
   });
 });

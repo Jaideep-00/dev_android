@@ -7,6 +7,13 @@ plugins {
     id("rust")
 }
 
+val keystoreProperties = Properties().apply {
+    val keystoreFile = rootProject.file("../../../keystore.properties")
+    if (keystoreFile.exists()) {
+        keystoreFile.inputStream().use { load(it) }
+    }
+}
+
 val tauriProperties = Properties().apply {
     val propFile = file("tauri.properties")
     if (propFile.exists()) {
@@ -25,6 +32,25 @@ android {
         versionCode = tauriProperties.getProperty("tauri.android.versionCode", "1").toInt()
         versionName = tauriProperties.getProperty("tauri.android.versionName", "1.0")
     }
+    signingConfigs {
+        create("release") {
+            val envStoreFile = System.getenv("DEVCHAT_ANDROID_KEYSTORE")?.trim()?.takeIf { it.isNotEmpty() }
+            val envStorePass = System.getenv("DEVCHAT_ANDROID_STORE_PASSWORD")?.takeIf { it.isNotEmpty() }
+            val envKeyAlias = System.getenv("DEVCHAT_ANDROID_KEY_ALIAS")?.trim()?.takeIf { it.isNotEmpty() }
+            val envKeyPass = System.getenv("DEVCHAT_ANDROID_KEY_PASSWORD")?.takeIf { it.isNotEmpty() }
+
+            val storeFileProp = envStoreFile ?: keystoreProperties.getProperty("storeFile")
+            val storePass = envStorePass ?: keystoreProperties.getProperty("storePassword")
+            val keyAliasProp = envKeyAlias ?: keystoreProperties.getProperty("keyAlias")
+            val keyPassProp = envKeyPass ?: keystoreProperties.getProperty("keyPassword")
+            if (storeFileProp != null && storePass != null) {
+                storeFile = rootProject.file(storeFileProp)
+                storePassword = storePass
+                keyAlias = keyAliasProp ?: "devchat"
+                keyPassword = keyPassProp ?: storePass
+            }
+        }
+    }
     buildTypes {
         getByName("debug") {
             manifestPlaceholders["usesCleartextTraffic"] = "true"
@@ -39,6 +65,10 @@ android {
             }
         }
         getByName("release") {
+            val relSigning = signingConfigs.getByName("release")
+            if (relSigning.storeFile != null) {
+                signingConfig = relSigning
+            }
             optimization {
                enable = true
             }

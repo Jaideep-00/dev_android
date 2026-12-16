@@ -1,4 +1,4 @@
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use devchat_core::types::NetworkInterfaceCandidate;
 use devchat_net::update_android_interfaces;
@@ -14,35 +14,38 @@ use crate::android_request_registry::{qr_registry, saf_registry};
 
 static ANDROID_APP_HANDLE: OnceLock<tauri::AppHandle> = OnceLock::new();
 static ANDROID_P2P_MESH: OnceLock<Arc<RwLock<Option<QuinnTransport>>>> = OnceLock::new();
+static ANDROID_NETWORK_MONITOR_ERROR: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct AndroidLifecycleEvent {
-    state: String,
+fn monitor_error_slot() -> &'static Mutex<Option<String>> {
+    ANDROID_NETWORK_MONITOR_ERROR.get_or_init(|| Mutex::new(None))
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct AndroidNetworkChangedEvent {
-    interfaces: Vec<NetworkInterfaceCandidate>,
-    direct_addrs: Vec<String>,
-    relay_urls: Vec<String>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct AndroidTransferServiceEvent {
-    state: String,
-    detail: String,
+pub fn last_network_monitor_error() -> Option<String> {
+    monitor_error_slot().lock().ok().and_then(|g| g.clone())
 }
 
 pub fn register_android_runtime(
     app: tauri::AppHandle,
     p2p_mesh: Arc<RwLock<Option<QuinnTransport>>>,
 ) {
-    let _ = ANDROID_APP_HANDLE.set(app);
+    let _ = ANDROID_APP_HANDLE.set(app.clone());
     let _ = ANDROID_P2P_MESH.set(p2p_mesh);
-    let _ = start_network_monitor();
+    if let Err(err) = start_network_monitor() {
+        if let Ok(mut guard) = monitor_error_slot().lock() {
+            *guard = Some(err.clone());
+        }
+        let _ = app.emit(
+            "devchat://network-changed",
+            serde_json::json!({
+                "interfaces": Vec::<NetworkInterfaceCandidate>::new(),
+                "directAddrs": Vec::<String>::new(),
+                "relayUrls": Vec::<String>::new(),
+                "monitorError": err,
+            }),
+        );
+    } else if let Ok(mut guard) = monitor_error_slot().lock() {
+        *guard = None;
+    }
 }
 
 pub fn app_private_files_dir() -> Result<std::path::PathBuf, String> {
@@ -89,17 +92,58 @@ pub fn app_private_files_dir() -> Result<std::path::PathBuf, String> {
     res
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AndroidLifecycleEvent {
+    state: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AndroidNetworkChangedEvent {
+    interfaces: Vec<NetworkInterfaceCandidate>,
+    direct_addrs: Vec<String>,
+    relay_urls: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AndroidTransferServiceEvent {
+    state: String,
+    detail: String,
+}
+
 pub fn start_network_monitor() -> Result<(), String> {
-    with_bridge_class(|env, cls, ctx| {
-        env.call_static_method(
-            cls,
-            "startNetworkMonitor",
-            "(Landroid/content/Context;)V",
-            &[JValue::Object(ctx)],
-        )
-        .map_err(|e| format!("startNetworkMonitor failed: {e}"))?;
-        Ok(())
-    })
+    let res = with_bridge_class(|env, cls, ctx| {
+        let ok = env
+            .call_static_method(
+                &cls,
+                "startNetworkMonitor",
+                "(Landroid/content/Context;)Z",
+                &[JValue::Object(ctx)],
+            )
+            .and_then(|v| v.z())
+            .map_err(|e| format!("startNetworkMonitor failed: {e}"))?;
+        if ok {
+            return Ok(());
+        }
+        let err_obj = env
+            .call_static_method(cls, "getNetworkMonitorError", "()Ljava/lang/String;", &[])
+            .and_then(|v| v.l())
+            .ok();
+        let detail = err_obj
+            .filter(|o| !o.is_null())
+            .and_then(|o| {
+                let jstr = JString::from(o);
+                env.get_string(&jstr).ok().map(String::from)
+            })
+            .unwrap_or_else(|| "Android network connectivity monitor failed to register.".to_string());
+        Err(detail)
+    });
+    if let Ok(mut guard) = monitor_error_slot().lock() {
+        *guard = res.as_ref().err().cloned();
+    }
+    res
 }
 
 #[allow(dead_code)]

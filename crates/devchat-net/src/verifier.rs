@@ -151,6 +151,7 @@ pub enum VerifierRejectReason {
     DuplicateMessage,
     InvalidPayloadSchema,
     QueueBackpressure,
+    PersistenceFailed,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -208,7 +209,7 @@ impl BoundedVerifiedQueue {
         self.total_items == 0
     }
 
-    pub fn push(&mut self, peer_id: &str, event: VerifiedEvent, byte_len: usize) -> Result<(), VerifierRejectReason> {
+    pub fn can_push(&self, peer_id: &str, byte_len: usize) -> Result<(), VerifierRejectReason> {
         let entry_bytes = byte_len.max(64);
         if self.total_items >= self.limits.max_items
             || self.total_bytes.saturating_add(entry_bytes) > self.limits.max_bytes
@@ -219,6 +220,12 @@ impl BoundedVerifiedQueue {
         if peer_queue_len >= self.limits.max_per_peer {
             return Err(VerifierRejectReason::QueueBackpressure);
         }
+        Ok(())
+    }
+
+    pub fn push(&mut self, peer_id: &str, event: VerifiedEvent, byte_len: usize) -> Result<(), VerifierRejectReason> {
+        self.can_push(peer_id, byte_len)?;
+        let entry_bytes = byte_len.max(64);
         let queue = self.per_peer.entry(peer_id.to_string()).or_insert_with(|| {
             self.peer_order.push_back(peer_id.to_string());
             VecDeque::new()
@@ -259,8 +266,14 @@ impl BoundedVerifiedQueue {
     }
 
     /// Re-inserts an item at the head of a peer's queue when downstream event emission fails,
-    /// ensuring no verified event is silently dropped on emission failure.
-    pub fn requeue_front(&mut self, peer_id: &str, byte_len: usize, event: VerifiedEvent) {
+    /// enforcing the exact same item, byte, and per-peer caps as `push()`.
+    pub fn requeue_front(
+        &mut self,
+        peer_id: &str,
+        byte_len: usize,
+        event: VerifiedEvent,
+    ) -> Result<(), VerifierRejectReason> {
+        self.can_push(peer_id, byte_len)?;
         let entry_bytes = byte_len.max(64);
         let already_in_ring = self.per_peer.contains_key(peer_id);
         let queue = self
@@ -279,6 +292,7 @@ impl BoundedVerifiedQueue {
         }
         self.total_items += 1;
         self.total_bytes += entry_bytes;
+        Ok(())
     }
 
     /// Dequeues up to `max_items` in round-robin order across peers so a noisy peer cannot starve others.
@@ -317,9 +331,8 @@ pub struct IngressContext {
 }
 
 pub trait ReplayAndSpoolBackend: Send + Sync {
-    fn has_seen(&self, room_id: &str, sender_id: &str, message_id: &str) -> bool;
-    fn mark_seen(&self, room_id: &str, sender_id: &str, message_id: &str, now_ms: u64);
-    fn write_spool(&self, msg: &VerifiedMessage, now_ms: u64);
+    fn has_seen(&self, room_id: &str, sender_id: &str, message_id: &str) -> Result<bool, String>;
+    fn record_seen_and_spool(&self, msg: &VerifiedMessage, now_ms: u64) -> Result<(), String>;
 }
 
 #[derive(Default)]
@@ -335,28 +348,22 @@ impl MemoryReplayBackend {
 }
 
 impl ReplayAndSpoolBackend for MemoryReplayBackend {
-    fn has_seen(&self, room_id: &str, sender_id: &str, message_id: &str) -> bool {
-        self.seen
-            .lock()
-            .map(|g| g.contains(&format!("{room_id}:{sender_id}:{message_id}")))
-            .unwrap_or(false)
+    fn has_seen(&self, room_id: &str, sender_id: &str, message_id: &str) -> Result<bool, String> {
+        let guard = self.seen.lock().map_err(|_| "seen lock poisoned".to_string())?;
+        Ok(guard.contains(&format!("{room_id}:{sender_id}:{message_id}")))
     }
 
-    fn mark_seen(&self, room_id: &str, sender_id: &str, message_id: &str, _now_ms: u64) {
-        if let Ok(mut g) = self.seen.lock() {
-            if g.len() >= 50_000 {
-                g.clear();
-            }
-            g.insert(format!("{room_id}:{sender_id}:{message_id}"));
+    fn record_seen_and_spool(&self, msg: &VerifiedMessage, _now_ms: u64) -> Result<(), String> {
+        let mut seen = self.seen.lock().map_err(|_| "seen lock poisoned".to_string())?;
+        let mut spooled = self.spooled.lock().map_err(|_| "spooled lock poisoned".to_string())?;
+        if seen.len() >= 50_000 {
+            seen.clear();
         }
-    }
-
-    fn write_spool(&self, msg: &VerifiedMessage, _now_ms: u64) {
-        if let Ok(mut g) = self.spooled.lock() {
-            if g.len() < 1024 && !g.iter().any(|existing| existing.message_id == msg.message_id) {
-                g.push(msg.clone());
-            }
+        seen.insert(format!("{}:{}:{}", msg.room_id, msg.author_id, msg.message_id));
+        if spooled.len() < 1024 && !spooled.iter().any(|existing| existing.message_id == msg.message_id) {
+            spooled.push(msg.clone());
         }
+        Ok(())
     }
 }
 
@@ -459,6 +466,8 @@ fn decrypt_aes256_gcm_hex(key_b64: &str, aad: &[u8], ciphertext_hex: &str) -> Re
     String::from_utf8(plaintext).map_err(|_| VerifierRejectReason::InvalidPayloadSchema)
 }
 
+pub const MAX_PENDING_NOTICE_EVENTS: usize = 64;
+
 /// Core in-process Rust incoming packet verifier, unknown-sender holder, and bounded queue.
 pub struct IncomingVerifier {
     rooms: HashMap<String, VerifierRoomSnapshot>,
@@ -467,6 +476,7 @@ pub struct IncomingVerifier {
     sync_windows: HashMap<String, u64>,
     held_unknown: VecDeque<HeldUnknownPacket>,
     held_unknown_bytes: usize,
+    pending_notices: VecDeque<VerifiedEvent>,
     pub queue: BoundedVerifiedQueue,
 }
 
@@ -479,8 +489,49 @@ impl IncomingVerifier {
             sync_windows: HashMap::new(),
             held_unknown: VecDeque::new(),
             held_unknown_bytes: 0,
+            pending_notices: VecDeque::new(),
             queue: BoundedVerifiedQueue::new(limits),
         }
+    }
+
+    /// Clears all in-memory room snapshots, sequence caches, pending notices, and held packets on workspace reset.
+    pub fn reset_state(&mut self) {
+        self.rooms.clear();
+        self.rate_windows.clear();
+        self.highest_seq_seen.clear();
+        self.sync_windows.clear();
+        self.held_unknown.clear();
+        self.held_unknown_bytes = 0;
+        self.pending_notices.clear();
+        while self.queue.pop_one().is_some() {}
+    }
+
+    pub fn push_notice(&mut self, evt: VerifiedEvent) {
+        if self.pending_notices.len() >= MAX_PENDING_NOTICE_EVENTS {
+            self.pending_notices.pop_front();
+        }
+        self.pending_notices.push_back(evt);
+    }
+
+    pub fn requeue_notice_front(&mut self, evt: VerifiedEvent) {
+        if self.pending_notices.len() < MAX_PENDING_NOTICE_EVENTS {
+            self.pending_notices.push_front(evt);
+        }
+    }
+
+    pub fn pop_notice(&mut self) -> Option<VerifiedEvent> {
+        self.pending_notices.pop_front()
+    }
+
+    pub fn drain_notices(&mut self, max_items: usize) -> Vec<VerifiedEvent> {
+        let mut out = Vec::new();
+        while out.len() < max_items {
+            let Some(evt) = self.pending_notices.pop_front() else {
+                break;
+            };
+            out.push(evt);
+        }
+        out
     }
 
     pub fn mark_room_sync_active(&mut self, room_id: &str, now_ms: u64) {
@@ -1065,12 +1116,22 @@ impl IncomingVerifier {
         }
 
         // 11. Duplicate and replay detection (persisted across restarts)
-        if backend.has_seen(room_id, author_id, msg_id) {
-            return VerifiedEvent::Rejected {
-                reason: VerifierRejectReason::DuplicateMessage,
-                room_id: Some(room_id.to_string()),
-                sender_id: Some(author_id.to_string()),
-            };
+        match backend.has_seen(room_id, author_id, msg_id) {
+            Ok(true) => {
+                return VerifiedEvent::Rejected {
+                    reason: VerifierRejectReason::DuplicateMessage,
+                    room_id: Some(room_id.to_string()),
+                    sender_id: Some(author_id.to_string()),
+                };
+            }
+            Ok(false) => {}
+            Err(_) => {
+                return VerifiedEvent::Rejected {
+                    reason: VerifierRejectReason::PersistenceFailed,
+                    room_id: Some(room_id.to_string()),
+                    sender_id: Some(author_id.to_string()),
+                };
+            }
         }
 
         // 12. Payload schema & size validation
@@ -1102,7 +1163,27 @@ impl IncomingVerifier {
             sender_endpoint_id: ctx.sender_endpoint_id.clone(),
         };
 
-        let verified_evt = VerifiedEvent::Message(verified_msg.clone());
+        // Check queue capacity BEFORE committing durable seen+spool state so backpressure
+        // never poisons replay detection.
+        if let Err(err) = self.queue.can_push(author_id, raw_bytes.len()) {
+            return VerifiedEvent::Rejected {
+                reason: err,
+                room_id: Some(room_id.to_string()),
+                sender_id: Some(author_id.to_string()),
+            };
+        }
+
+        // Persist seen state + encrypted spool atomically BEFORE enqueuing: if durable storage
+        // fails, replay marker rolls back so sender retries can still recover the message.
+        if backend.record_seen_and_spool(&verified_msg, ctx.now_ms).is_err() {
+            return VerifiedEvent::Rejected {
+                reason: VerifierRejectReason::PersistenceFailed,
+                room_id: Some(room_id.to_string()),
+                sender_id: Some(author_id.to_string()),
+            };
+        }
+
+        let verified_evt = VerifiedEvent::Message(verified_msg);
         if let Err(err) = self.queue.push(author_id, verified_evt.clone(), raw_bytes.len()) {
             return VerifiedEvent::Rejected {
                 reason: err,
@@ -1111,9 +1192,6 @@ impl IncomingVerifier {
             };
         }
 
-        // Persist seen state + encrypted spool ONLY after queue admission succeeds (so backpressure won't poison replay state!)
-        backend.mark_seen(room_id, author_id, msg_id, ctx.now_ms);
-        backend.write_spool(&verified_msg, ctx.now_ms);
         let entry = self
             .highest_seq_seen
             .entry((room_id.to_string(), author_id.to_string()))
@@ -1389,7 +1467,7 @@ mod tests {
         let (peer, bytes, popped1) = queue.pop_one().expect("first pop");
         assert_eq!(queue.len(), 1);
         // Simulate downstream UI emit failure -> must push back without loss or reordering
-        queue.requeue_front(&peer, bytes, popped1);
+        queue.requeue_front(&peer, bytes, popped1).expect("requeue within bounds succeeds");
         assert_eq!(queue.len(), 2);
         assert_eq!(queue.total_bytes(), 220);
         let (_, _, redrained1) = queue.pop_one().expect("redrained1");
@@ -1408,6 +1486,107 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn requeue_front_enforces_queue_limits_under_concurrent_fill() {
+        let mut queue = BoundedVerifiedQueue::new(QueueLimits {
+            max_items: 2,
+            max_bytes: 1024,
+            max_per_peer: 2,
+        });
+        let evt = VerifiedEvent::Rejected {
+            reason: VerifierRejectReason::DuplicateMessage,
+            room_id: Some("r1".to_string()),
+            sender_id: Some("p1".to_string()),
+        };
+        queue.push("p1", evt.clone(), 100).unwrap();
+        queue.push("p1", evt.clone(), 100).unwrap();
+        let (peer, bytes, popped) = queue.pop_one().unwrap();
+        // Another peer fills the freed slot concurrently
+        queue.push("p2", evt.clone(), 100).unwrap();
+        assert_eq!(
+            queue.requeue_front(&peer, bytes, popped),
+            Err(VerifierRejectReason::QueueBackpressure)
+        );
+        assert_eq!(queue.len(), 2);
+    }
+
+    #[test]
+    fn persistence_failure_does_not_poison_replay_state() {
+        struct FailingBackend;
+        impl ReplayAndSpoolBackend for FailingBackend {
+            fn has_seen(&self, _room_id: &str, _sender_id: &str, _message_id: &str) -> Result<bool, String> {
+                Ok(false)
+            }
+            fn record_seen_and_spool(&self, _msg: &VerifiedMessage, _now_ms: u64) -> Result<(), String> {
+                Err("simulated sqlite write failure".to_string())
+            }
+        }
+
+        let mut verifier = IncomingVerifier::new(QueueLimits::android());
+        let signing = SigningKey::random(&mut OsRng);
+        let jwk = jwk_from_signing_key(&signing);
+        let author_id = "author-a".to_string();
+        let room_id = "room-1".to_string();
+        let room_key = [9u8; 32];
+        let now_ms = 1_735_000_005_000u64;
+
+        let mut keys = HashMap::new();
+        keys.insert(1, B64_STD.encode(room_key));
+        let mut members = HashMap::new();
+        members.insert(
+            author_id.clone(),
+            VerifierMemberSnapshot {
+                id: author_id.clone(),
+                display_name: "Alice".to_string(),
+                status: "active".to_string(),
+                joined_epoch: 1,
+                removed_epoch: None,
+                public_key_jwk: Some(jwk),
+                highest_seq: Some(0),
+            },
+        );
+        verifier.sync_rooms(vec![VerifierRoomSnapshot {
+            room_id: room_id.clone(),
+            current_epoch: 1,
+            keys,
+            members,
+        }]);
+
+        let pkt = make_signed_test_packet(
+            &signing,
+            &author_id,
+            &room_id,
+            1,
+            1,
+            1_735_000_000_000,
+            &room_key,
+            "should retry cleanly",
+        );
+        let ctx = IngressContext {
+            source_addr: "192.168.1.50:41739".to_string(),
+            lane: TrafficLane::Control,
+            path_kind: TransportPathKind::LanDirect,
+            sender_endpoint_id: None,
+            now_ms,
+            is_sync_replay: false,
+        };
+
+        let failed = verifier.verify_and_enqueue_bytes(pkt.as_bytes(), &ctx, &FailingBackend);
+        assert!(matches!(
+            failed,
+            VerifiedEvent::Rejected {
+                reason: VerifierRejectReason::PersistenceFailed,
+                ..
+            }
+        ));
+        assert!(verifier.queue.is_empty());
+
+        let healthy = MemoryReplayBackend::default();
+        let retried = verifier.verify_and_enqueue_bytes(pkt.as_bytes(), &ctx, &healthy);
+        assert!(matches!(retried, VerifiedEvent::Message(_)));
+        assert_eq!(healthy.spooled_len(), 1);
     }
 
     #[test]

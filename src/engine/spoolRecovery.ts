@@ -30,6 +30,7 @@ export interface PendingPersistAckItem {
 
 export const SPOOL_DEFER_MAX_AGE_MS = 72 * 60 * 60 * 1000;
 export const MAX_DEFERRED_SPOOL_ITEMS = 128;
+export const MAX_DEFERRED_PER_ROOM = 32;
 
 export interface SpoolRecoveryBatchResult {
   rooms: Record<RoomId, RoomData>;
@@ -37,6 +38,7 @@ export interface SpoolRecoveryBatchResult {
   ackableItems: PendingPersistAckItem[];
   deferredRecords: SpooledRecordInput[];
   corruptSpoolIds: string[];
+  expiredSpoolIds: string[];
   recoveredCount: number;
 }
 
@@ -89,8 +91,25 @@ export function recoverSpooledVerifiedRecords(params: {
   let nextDiag = params.diagnostics;
   const ackableItems: PendingPersistAckItem[] = [];
   const deferredRecords: SpooledRecordInput[] = [];
+  const deferredByRoom = new Map<RoomId, number>();
   const corruptSpoolIds: string[] = [];
+  const expiredSpoolIds: string[] = [];
   let recoveredCount = 0;
+
+  const tryDefer = (rec: SpooledRecordInput, roomId: RoomId) => {
+    if (nowMs - rec.receivedAtMs > SPOOL_DEFER_MAX_AGE_MS) {
+      expiredSpoolIds.push(rec.spoolId);
+      return;
+    }
+    const perRoomCount = deferredByRoom.get(roomId) ?? 0;
+    if (
+      perRoomCount < MAX_DEFERRED_PER_ROOM &&
+      deferredRecords.length < MAX_DEFERRED_SPOOL_ITEMS
+    ) {
+      deferredRecords.push(rec);
+      deferredByRoom.set(roomId, perRoomCount + 1);
+    }
+  };
 
   for (const rec of params.records) {
     let vm: ParsedSpooledMessageShape;
@@ -120,23 +139,13 @@ export function recoverSpooledVerifiedRecords(params: {
 
     const room = nextRooms[vm.roomId];
     if (!room) {
-      // Room does not exist locally yet (or join still completing): defer within TTL.
-      if (
-        nowMs - rec.receivedAtMs <= SPOOL_DEFER_MAX_AGE_MS &&
-        deferredRecords.length < MAX_DEFERRED_SPOOL_ITEMS
-      ) {
-        deferredRecords.push(rec);
-      }
+      // Room does not exist locally yet (or join still completing): defer within TTL & per-room cap.
+      tryDefer(rec, vm.roomId);
       continue;
     }
     if (!room.keys[vm.epoch]) {
       // Room exists locally but missing key for this epoch yet: preserve spool entry until key_rotate/catchup arrives.
-      if (
-        nowMs - rec.receivedAtMs <= SPOOL_DEFER_MAX_AGE_MS &&
-        deferredRecords.length < MAX_DEFERRED_SPOOL_ITEMS
-      ) {
-        deferredRecords.push(rec);
-      }
+      tryDefer(rec, vm.roomId);
       continue;
     }
 
@@ -175,13 +184,9 @@ export function recoverSpooledVerifiedRecords(params: {
       continue;
     }
 
-    if (
-      (res.dropReason === 'stale_epoch' || res.dropReason === 'unknown_author') &&
-      nowMs - rec.receivedAtMs <= SPOOL_DEFER_MAX_AGE_MS &&
-      deferredRecords.length < MAX_DEFERRED_SPOOL_ITEMS
-    ) {
+    if (res.dropReason === 'stale_epoch' || res.dropReason === 'unknown_author') {
       // Preserve spooled message on disk until missing room key / member log arrives.
-      deferredRecords.push(rec);
+      tryDefer(rec, vm.roomId);
       continue;
     }
 
@@ -203,6 +208,7 @@ export function recoverSpooledVerifiedRecords(params: {
     ackableItems,
     deferredRecords,
     corruptSpoolIds,
+    expiredSpoolIds,
     recoveredCount,
   };
 }

@@ -32,19 +32,15 @@ Windows repository (`D:\project\devchat_windows`, commit `e643307`):
 | Network change | `reset_paths_on_network_change` drops pooled connections, binds a fresh socket, re-runs STUN, and calls `Endpoint::rebind` before re-advertising candidates. |
 | Relay | `RelayConfig::custom_relay_urls` is surfaced in status/metadata but never dialed. `PeerRelayService` exists but is constructed with `new(false, …)` in `src-tauri` and has no production caller. |
 
-Android repository (`D:\project\dev_android`, HEAD `cd8d044`, clean):
+Android repository (`D:\project\dev_android`, current `master`):
 
 | Item | State |
 | :--- | :--- |
-| Transport | Still Iroh: `crates/devchat-net` depends on `iroh 1.6` and `p2p.rs` builds an `iroh::Endpoint` (`presets::N0` for default public relays, `presets::Minimal` otherwise). |
-| New crates | `devchat-quinn` and `devchat-identity` are **not present** in the Android workspace. |
-| Shared code | The Android repo carries its own copies of `devchat-core`/`devchat-net`; there is no shared cargo workspace with the Windows repo. |
+| Transport | Unified on `devchat-quinn` (`quinn 0.11.12` + `rustls`), matching Windows; legacy Iroh mesh transport removed from `crates/devchat-net`. |
+| Identity crate | `crates/devchat-identity` uses `iroh 1.6` **only** for permanent Ed25519 identity/rendezvous signing. |
+| Shared code | Both repositories share aligned `devchat-core`, `devchat-crypto`, `devchat-net`, `devchat-quinn`, and `devchat-store` crate implementations and `docs/PROTOCOL_SPEC.md`. |
 
-Consequence: **Windows and Android do not currently share a transport or handshake.**
-The Quinn migration was applied to the Windows repository only. Windows↔Android P2P
-must be treated as unverified and almost certainly non-interoperable until Android is
-moved to the same transport (same ALPN, same certificate/EndpointId pinning, same
-framing).
+Historical snapshot note (prior to 2026-12 unification): earlier commits ran `iroh::Endpoint` on Android (`D:\project\dev_android`). That divergence has now been closed so Windows and Android speak the same Quinn ALPNs (`devchat/ctrl/1`, `devchat/bulk/1`), certificate pinning, and coordinated UDP hole-punching + TURN fallback.
 
 Library versions checked on 2026-12-10:
 

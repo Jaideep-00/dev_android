@@ -60,6 +60,8 @@ object DevChatAndroidBridge {
     private val pendingQrRequestIds = HashSet<String>()
 
     @Volatile
+    private var lastMonitorError: String? = null
+    @Volatile
     private var pendingSafRequestId: String? = null
 
     internal enum class FgsAction {
@@ -190,13 +192,18 @@ object DevChatAndroidBridge {
 
     @Keep
     @JvmStatic
-    fun startNetworkMonitor(context: Context) {
+    fun startNetworkMonitor(context: Context): Boolean {
         val appCtx = context.applicationContext ?: context
-        synchronized(lock) {
+        val registered = synchronized(lock) {
             registerConnectivityCallbacksLocked(appCtx)
         }
         pushNetworkSnapshot(appCtx)
+        return registered
     }
+
+    @Keep
+    @JvmStatic
+    fun getNetworkMonitorError(): String? = lastMonitorError
 
     @Keep
     @JvmStatic
@@ -231,10 +238,17 @@ object DevChatAndroidBridge {
         }
     }
 
-    private fun registerConnectivityCallbacksLocked(appContext: Context) {
-        if (connectivityRegistered && connectivityCallback != null) return
+    private fun registerConnectivityCallbacksLocked(appContext: Context): Boolean {
+        if (connectivityRegistered && connectivityCallback != null) {
+            lastMonitorError = null
+            return true
+        }
         val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-            ?: return
+        if (cm == null) {
+            lastMonitorError = "Android ConnectivityManager service is unavailable."
+            connectivityRegistered = false
+            return false
+        }
         val callback = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
                 synchronized(lock) {
@@ -278,14 +292,23 @@ object DevChatAndroidBridge {
             cm.registerNetworkCallback(request, callback)
             connectivityCallback = callback
             connectivityRegistered = true
-        } catch (_: Throwable) {
+            lastMonitorError = null
+            return true
+        } catch (primaryErr: Throwable) {
             try {
                 cm.registerDefaultNetworkCallback(callback)
                 connectivityCallback = callback
                 connectivityRegistered = true
-            } catch (_: Throwable) {
+                lastMonitorError = null
+                return true
+            } catch (fallbackErr: Throwable) {
                 connectivityCallback = null
                 connectivityRegistered = false
+                lastMonitorError =
+                    fallbackErr.message
+                        ?: primaryErr.message
+                        ?: "Unable to register Android ConnectivityManager network monitor."
+                return false
             }
         }
     }

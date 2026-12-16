@@ -1,0 +1,35 @@
+name: Android Build & Test CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  android-ci:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: android-actions/setup-android@v3
+      - name: Install frontend dependencies
+        run: npm ci
+      - name: Typecheck, test, and build frontend
+        run: |
+          npm run lint
+          npx vitest run --maxWorkers=1
+          npm run build
+      - name: Run Rust workspace unit & security tests
+        run: cargo test --workspace
+      - name: Run Android Gradle JVM unit tests
+        working-directory: src-tauri/gen/android
+        run: chmod +x gradlew && ./gradlew testDebugUnitTest --no-daemon

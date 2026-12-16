@@ -30,7 +30,7 @@ DevChat enables engineering teams and classroom labs to message, share files, an
 
 ## Installation
 
-Install the signed release APK (`DevChat-Android-Signed.apk`, arm64-v8a):
+Install a signed release APK (`app-arm64-release.apk` or `app-universal-release.apk`, built out of source control via `scripts/build-android-apk.ps1 -Profile release`):
 
 1. Copy the APK to the device and enable *Install unknown apps* for your file manager.
 2. Install the APK (minimum Android 7.0 / API 24), then grant camera permission for QR invitations.

@@ -309,6 +309,8 @@ export async function authenticateIncomingJoinAccept(params: {
   isPendingStillActive?: () => boolean;
   replayCache: AuthenticatedReplayCache;
   nowMs?: number;
+  /** Explicit opt-in only for legacy v1 migration tests; disabled in production to prevent PAKE downgrade. */
+  allowLegacyV1?: boolean;
 }): Promise<JoinAcceptAuthResult> {
   const { identity, packet, pending, replayCache } = params;
   const now = params.nowMs ?? Date.now();
@@ -411,6 +413,10 @@ export async function authenticateIncomingJoinAccept(params: {
   // nonce + both shares) before any room key material is unwrapped. Without
   // this check a host that merely knows the join code could skip the
   // interactive round entirely.
+  // Mandatory SPAKE2 (v2) enforcement unless explicitly running a legacy migration test.
+  if (!pending.pake && params.allowLegacyV1 !== true) {
+    return { ok: false, reason: 'invalid_host_confirm' };
+  }
   if (pending.pake) {
     if (pending.pake.roomId !== packet.roomMeta.roomId || pending.pake.epoch !== packet.keyEpoch) {
       return { ok: false, reason: 'invalid_structure' };
@@ -493,6 +499,8 @@ export async function processIncomingJoinRequest(params: {
   nowMs?: number;
   /** True when the caller already reserved the source rate-limit slot synchronously prior to async handoff. */
   sourceSlotReserved?: boolean;
+  /** Explicit opt-in only for legacy v1 unit tests; disabled by default so v1 downgrade is blocked. */
+  allowLegacyV1?: boolean;
 }): Promise<HostJoinRequestVerdict> {
   const { rooms, hostId, packet, sourceAddr, rateLimiter, replayCache } = params;
   const now = params.nowMs ?? Date.now();
@@ -530,10 +538,14 @@ export async function processIncomingJoinRequest(params: {
   }
 
   // v2 requests carry no HMAC proof: they are handled by the SPAKE2 challenge
-  // round (processIncomingJoinRequestV2). Reaching the v1 proof path without a
-  // proof means the sender advertised v2-only, so there is nothing to verify.
+  // round (processIncomingJoinRequestV2). Reject legacy v1 proofHex requests by
+  // default so peers cannot downgrade a v2 host to the offline HMAC oracle.
   if (packet.proofHex === undefined) {
     return { status: 'pake', requesterId };
+  }
+  if (params.allowLegacyV1 !== true) {
+    rateLimiter.recordFailure(sourceAddr, requesterId, now);
+    return { status: 'no-match' };
   }
 
   const match: JoinRequestMatch = await matchJoinRequest({

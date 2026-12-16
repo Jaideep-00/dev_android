@@ -25,11 +25,11 @@ use rcgen::{CertificateParams, KeyPair, PKCS_ED25519};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
-use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
-use tokio::sync::{Mutex as AsyncMutex, Semaphore};
+use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore};
 use tracing::info;
 
 const MAX_P2P_PEERS: usize = 64;
@@ -172,6 +172,47 @@ pub fn build_endpoint_addr(
         relay_url: relay_url.map(|s| s.trim().to_string()),
         relayed_addr,
     })
+}
+
+struct PunchTrainGuard {
+    cancel: Arc<AtomicBool>,
+    notify: Arc<Notify>,
+}
+
+impl Drop for PunchTrainGuard {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+        self.notify.notify_waiters();
+    }
+}
+
+fn send_hole_punch_probes_with_sockets(
+    targets: &[SocketAddr],
+    v4_sock: Option<&UdpSocket>,
+    v6_sock: Option<&UdpSocket>,
+) -> usize {
+    const PUNCH_MAGIC: &[u8; 16] = b"DEVCHAT_PUNCH_v1";
+    let mut sent = 0usize;
+    for target in targets.iter().take(12) {
+        let ip = target.ip();
+        if target.port() == 0 || ip.is_unspecified() || ip.is_multicast() {
+            continue;
+        }
+        if target.is_ipv4() {
+            if let Some(sock) = v4_sock {
+                if sock.send_to(PUNCH_MAGIC, *target).is_ok() {
+                    sent += 1;
+                }
+            }
+        } else if target.is_ipv6() {
+            if let Some(sock) = v6_sock {
+                if sock.send_to(PUNCH_MAGIC, *target).is_ok() {
+                    sent += 1;
+                }
+            }
+        }
+    }
+    sent
 }
 
 /// Quinn-based transport implementation.
@@ -774,7 +815,8 @@ impl QuinnTransport {
         }
 
         // Report Connecting truthfully and emit coordinated UDP hole-punch probes
-        // from the bound endpoint sockets before starting the QUIC dial sequence.
+        // from the bound endpoint sockets before starting the QUIC dial sequence,
+        // plus bounded staggered retries for public candidates during the dial window.
         self.registry.update_peer_state(
             author_id,
             Some(endpoint_addr.endpoint_id.clone()),
@@ -785,6 +827,7 @@ impl QuinnTransport {
             unix_now_ms(),
         );
         let _ = self.send_hole_punch_probes(&ordered_addrs);
+        let _punch_guard = self.spawn_bounded_hole_punch_train(&ordered_addrs);
 
         // Proactively authorize known public peers on the allocation: a TURN
         // server drops inbound datagrams from an address without a permission,
@@ -1130,32 +1173,45 @@ impl QuinnTransport {
     /// coordinated bidirectional traversal. Peers' QUIC endpoints discard short
     /// unauthenticated datagrams safely with zero state allocation.
     pub fn send_hole_punch_probes(&self, targets: &[SocketAddr]) -> usize {
-        const PUNCH_MAGIC: &[u8; 16] = b"DEVCHAT_PUNCH_v1";
-        let mut sent = 0usize;
-        for target in targets.iter().take(12) {
-            let ip = target.ip();
-            if target.port() == 0 || ip.is_unspecified() || ip.is_multicast() {
-                continue;
-            }
-            if target.is_ipv4() {
-                if let Ok(guard) = self.punch_socket.read() {
-                    if let Some(sock) = guard.as_ref() {
-                        if sock.send_to(PUNCH_MAGIC, *target).is_ok() {
-                            sent += 1;
-                        }
-                    }
-                }
-            } else if target.is_ipv6() {
-                if let Ok(guard) = self.punch_socket_v6.read() {
-                    if let Some(sock) = guard.as_ref() {
-                        if sock.send_to(PUNCH_MAGIC, *target).is_ok() {
-                            sent += 1;
-                        }
-                    }
-                }
-            }
+        send_hole_punch_probes_with_sockets(
+            targets,
+            self.punch_socket.read().ok().and_then(|g| g.as_ref().and_then(|s| s.try_clone().ok())).as_ref(),
+            self.punch_socket_v6.read().ok().and_then(|g| g.as_ref().and_then(|s| s.try_clone().ok())).as_ref(),
+        )
+    }
+
+    fn spawn_bounded_hole_punch_train(&self, ordered_addrs: &[SocketAddr]) -> Option<PunchTrainGuard> {
+        let public_targets: Vec<SocketAddr> = ordered_addrs
+            .iter()
+            .copied()
+            .filter(|a| is_publicly_routable(a.ip()))
+            .take(8)
+            .collect();
+        if public_targets.is_empty() {
+            return None;
         }
-        sent
+        let v4 = self.punch_socket.read().ok().and_then(|g| g.as_ref().and_then(|s| s.try_clone().ok()));
+        let v6 = self.punch_socket_v6.read().ok().and_then(|g| g.as_ref().and_then(|s| s.try_clone().ok()));
+        if v4.is_none() && v6.is_none() {
+            return None;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let notify = Arc::new(Notify::new());
+        let cancel_bg = Arc::clone(&cancel);
+        let notify_bg = Arc::clone(&notify);
+        tokio::spawn(async move {
+            for delay_ms in [150u64, 350u64] {
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => {}
+                    _ = notify_bg.notified() => break,
+                }
+                if cancel_bg.load(Ordering::Relaxed) {
+                    break;
+                }
+                let _ = send_hole_punch_probes_with_sockets(&public_targets, v4.as_ref(), v6.as_ref());
+            }
+        });
+        Some(PunchTrainGuard { cancel, notify })
     }
 
     /// Binds a new local socket, discovers its reflexive address, and hands it to

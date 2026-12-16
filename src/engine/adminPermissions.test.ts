@@ -204,6 +204,7 @@ describe('Host and Admin cryptographic permissions', () => {
         expectedHostFingerprint: hostFp,
       },
       replayCache,
+      allowLegacyV1: true,
     });
     expect(acceptAuth.ok).toBe(true);
 

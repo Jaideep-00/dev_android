@@ -220,12 +220,13 @@ import {
   isAndroidTauriRuntime,
   isTauriRuntime,
   listNativeWindowsAdapters,
-  loadNativeSpooledMessages,
+  loadNativeSpooledMessagesPage,
   loadNativeWorkspaceResult,
   lookupNativeRendezvousPeer,
   lookupNativeRendezvousRoom,
   markNativeVerifierSyncActive,
   notifyNativeNetworkChanged,
+  pruneExpiredNativeSpooledMessages,
   punchNativeP2pPeer,
   recordNativeVerifierSeenMessage,
   saveNativeWorkspaceResult,
@@ -306,6 +307,7 @@ import {
 } from './engine/sync';
 import {
   MAX_DEFERRED_SPOOL_ITEMS,
+  SPOOL_DEFER_MAX_AGE_MS,
   recoverSpooledVerifiedRecords,
   type PendingPersistAckItem,
   type SpooledRecordInput,
@@ -2126,6 +2128,11 @@ export default function App() {
           void ackNativeSpooledMessage(badId);
         }
       }
+      if (outcome.expiredSpoolIds.length > 0 && isTauriRuntime()) {
+        for (const oldId of outcome.expiredSpoolIds) {
+          void ackNativeSpooledMessage(oldId);
+        }
+      }
       if (outcome.diagnostics !== stateRef.current.diagnostics) {
         queueMicrotask(() => setDiagnostics(outcome.diagnostics));
       }
@@ -2133,14 +2140,40 @@ export default function App() {
     });
   }, []);
 
-  // Recover any Rust-verified messages spooled on disk before a previous crash/shutdown and flush ACKs after durable save.
+  // Recover any Rust-verified messages spooled on disk before a previous crash/shutdown using cursor pagination.
   useEffect(() => {
     if (!ready || !identity || !isTauriRuntime() || spooledBootRecoveredRef.current) return;
     spooledBootRecoveredRef.current = true;
-    void loadNativeSpooledMessages().then((spooled) => {
-      if (spooled.length === 0) return;
-      applySpooledRecoveryPass(spooled);
-    });
+    void (async () => {
+      await pruneExpiredNativeSpooledMessages(SPOOL_DEFER_MAX_AGE_MS);
+      let cursorMs: number | null = null;
+      let cursorId: string | null = null;
+      for (let pageIdx = 0; pageIdx < 32; pageIdx += 1) {
+        const page = await loadNativeSpooledMessagesPage({
+          afterMs: cursorMs,
+          afterSpoolId: cursorId,
+          limit: 128,
+        });
+        if (page.unreadableSpoolIds.length > 0) {
+          setDiagnostics((d) => {
+            let next = d;
+            for (const badId of page.unreadableSpoolIds) {
+              next = recordDrop(next, 'invalid_signature');
+              void ackNativeSpooledMessage(badId);
+            }
+            return next;
+          });
+        }
+        if (page.records.length > 0) {
+          applySpooledRecoveryPass(page.records);
+        }
+        if (!page.hasMore || page.nextCursorMs == null || !page.nextCursorId) {
+          break;
+        }
+        cursorMs = page.nextCursorMs;
+        cursorId = page.nextCursorId;
+      }
+    })();
   }, [ready, identity, applySpooledRecoveryPass]);
 
   // Retry deferred spooled entries whenever room membership or epoch keys update.
@@ -7590,8 +7623,16 @@ export default function App() {
           try {
             const rawWs = JSON.parse(candidateJson) as Partial<PersistedWorkspace>;
             if (rawWs.identity?.authorId === restored.authorId && rawWs.rooms) {
-              recoveredRooms = rawWs.rooms;
-              recoveredActiveRoomId = rawWs.activeRoomId ?? null;
+              recoveredRooms = Object.fromEntries(
+                Object.entries(rawWs.rooms).map(([roomId, room]) => [
+                  roomId,
+                  sanitizeSelfMemberInRoom(room, restored),
+                ]),
+              ) as Record<RoomId, RoomData>;
+              recoveredActiveRoomId =
+                rawWs.activeRoomId && recoveredRooms[rawWs.activeRoomId]
+                  ? rawWs.activeRoomId
+                  : Object.keys(recoveredRooms)[0] ?? null;
             }
           } catch {
             // Preserve clean room isolation if stored JSON is unreadable
@@ -7643,36 +7684,52 @@ export default function App() {
 
   async function handleDestructiveRecoveryReset() {
     if (!confirmResetChecked) return;
-    await clearPerAccountRuntimeState();
-    if (isTauriRuntime()) {
-      await clearNativeWorkspace();
+    try {
+      if (isTauriRuntime()) {
+        await clearNativeWorkspace();
+      }
+      await clearPerAccountRuntimeState();
+      setStorageRecovery(null);
+      setConfirmResetChecked(false);
+      setRecoveryError(null);
+      setRecoveryPassphrase('');
+      setIdentity(null);
+      setRooms({});
+      setActiveRoomId(null);
+      setDiagnostics(INITIAL_DIAGNOSTICS);
+      setScreen('first-run');
+      setReady(true);
+    } catch (err) {
+      setRecoveryError(
+        err instanceof Error
+          ? err.message
+          : 'Failed to wipe local account storage completely. Reset aborted cleanly.',
+      );
     }
-    setStorageRecovery(null);
-    setConfirmResetChecked(false);
-    setRecoveryError(null);
-    setRecoveryPassphrase('');
-    setIdentity(null);
-    setRooms({});
-    setActiveRoomId(null);
-    setDiagnostics(INITIAL_DIAGNOSTICS);
-    setScreen('first-run');
-    setReady(true);
   }
 
   async function handleResetWorkspace() {
-    await clearPerAccountRuntimeState();
-    if (isTauriRuntime()) {
-      await clearNativeWorkspace();
+    try {
+      if (isTauriRuntime()) {
+        await clearNativeWorkspace();
+      }
+      await clearPerAccountRuntimeState();
+      setStorageRecovery(null);
+      setConfirmResetChecked(false);
+      setIdentity(null);
+      setRooms({});
+      setActiveRoomId(null);
+      setDiagnostics(INITIAL_DIAGNOSTICS);
+      setAllPeersOffline(false);
+      setScreen('first-run');
+      setReady(true);
+    } catch (err) {
+      setComposerNotice(
+        err instanceof Error
+          ? err.message
+          : 'Failed to clear local workspace storage completely.',
+      );
     }
-    setStorageRecovery(null);
-    setConfirmResetChecked(false);
-    setIdentity(null);
-    setRooms({});
-    setActiveRoomId(null);
-    setDiagnostics(INITIAL_DIAGNOSTICS);
-    setAllPeersOffline(false);
-    setScreen('first-run');
-    setReady(true);
   }
 
   if (ready && storageRecovery) {

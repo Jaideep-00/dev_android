@@ -30,7 +30,9 @@ use devchat_net::{
     MAX_UDP_PACKET_BYTES,
 };
 use devchat_quinn::QuinnTransport;
-use devchat_store::{FtsSearchHit, LocalStore, SpooledVerifiedRecord, MAX_FTS_SEARCH_LIMIT};
+use devchat_store::{
+    FtsSearchHit, LocalStore, SpooledLoadPage, SpooledVerifiedRecord, MAX_FTS_SEARCH_LIMIT,
+};
 use rand::RngCore;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -83,51 +85,54 @@ struct AppState {
 struct StoreBackedReplaySpool<'a>(&'a Arc<Mutex<Result<LocalStore, String>>>);
 
 impl<'a> ReplayAndSpoolBackend for StoreBackedReplaySpool<'a> {
-    fn has_seen(&self, room_id: &str, sender_id: &str, message_id: &str) -> bool {
-        let Ok(guard) = self.0.lock() else {
-            return false;
-        };
-        let Ok(store) = guard.as_ref() else {
-            return false;
-        };
-        store.has_seen_message(room_id, sender_id, message_id).unwrap_or(false)
+    fn has_seen(&self, room_id: &str, sender_id: &str, message_id: &str) -> Result<bool, String> {
+        let guard = self.0.lock().map_err(|_| "Local store lock error.".to_string())?;
+        let store = guard.as_ref().map_err(|e| e.clone())?;
+        store
+            .has_seen_message(room_id, sender_id, message_id)
+            .map_err(|e| e.to_string())
     }
 
-    fn mark_seen(&self, room_id: &str, sender_id: &str, message_id: &str, now_ms: u64) {
-        if let Ok(guard) = self.0.lock() {
-            if let Ok(store) = guard.as_ref() {
-                let _ = store.record_seen_message(room_id, sender_id, message_id, now_ms as i64);
-            }
-        }
-    }
-
-    fn write_spool(&self, msg: &VerifiedMessage, now_ms: u64) {
-        if let Ok(guard) = self.0.lock() {
-            if let Ok(store) = guard.as_ref() {
-                if let Ok(json) = serde_json::to_string(msg) {
-                    let _ = store.spool_verified_message(
-                        &msg.spool_id,
-                        &msg.room_id,
-                        &msg.message_id,
-                        &msg.author_id,
-                        &json,
-                        now_ms as i64,
-                    );
-                }
-            }
-        }
+    fn record_seen_and_spool(&self, msg: &VerifiedMessage, now_ms: u64) -> Result<(), String> {
+        let guard = self.0.lock().map_err(|_| "Local store lock error.".to_string())?;
+        let store = guard.as_ref().map_err(|e| e.clone())?;
+        let json = serde_json::to_string(msg).map_err(|e| e.to_string())?;
+        store
+            .record_seen_and_spool_verified_message(
+                &msg.spool_id,
+                &msg.room_id,
+                &msg.message_id,
+                &msg.author_id,
+                &json,
+                now_ms as i64,
+            )
+            .map(|_| ())
+            .map_err(|e| e.to_string())
     }
 }
 
 fn flush_verifier_events_to_app(
     app_handle: &tauri::AppHandle,
     verifier: &Arc<Mutex<IncomingVerifier>>,
-    transient_events: Vec<VerifiedEvent>,
 ) {
-    for evt in transient_events {
-        let _ = app_handle.emit("devchat://verified-event", evt);
-    }
     const MAX_FLUSH_PER_PASS: usize = 256;
+    for _ in 0..MAX_FLUSH_PER_PASS {
+        let notice = {
+            let Ok(mut guard) = verifier.lock() else {
+                break;
+            };
+            guard.pop_notice()
+        };
+        let Some(evt) = notice else {
+            break;
+        };
+        if app_handle.emit("devchat://verified-event", &evt).is_err() {
+            if let Ok(mut guard) = verifier.lock() {
+                guard.requeue_notice_front(evt);
+            }
+            return;
+        }
+    }
     for _ in 0..MAX_FLUSH_PER_PASS {
         let next = {
             let Ok(mut guard) = verifier.lock() else {
@@ -140,7 +145,9 @@ fn flush_verifier_events_to_app(
         };
         if app_handle.emit("devchat://verified-event", &evt).is_err() {
             if let Ok(mut guard) = verifier.lock() {
-                guard.queue.requeue_front(&peer_id, byte_len, evt);
+                // If another peer concurrently filled the in-memory queue while emit failed,
+                // verified messages remain safely stored in SQLite `verified_message_spool`.
+                let _ = guard.queue.requeue_front(&peer_id, byte_len, evt);
             }
             break;
         }
@@ -155,17 +162,16 @@ fn process_inbound_with_verifier(
     ctx: IngressContext,
 ) {
     let backend = StoreBackedReplaySpool(store);
-    let mut transient_events: Vec<VerifiedEvent> = Vec::new();
     if let Ok(mut guard) = verifier.lock() {
         let immediate = guard.verify_and_enqueue_bytes(packet_json.as_bytes(), &ctx, &backend);
-        match immediate {
-            VerifiedEvent::UnknownSenderNeedsLogSync { .. } | VerifiedEvent::Rejected { .. } => {
-                transient_events.push(immediate);
-            }
-            _ => {}
+        if matches!(
+            immediate,
+            VerifiedEvent::UnknownSenderNeedsLogSync { .. } | VerifiedEvent::Rejected { .. }
+        ) {
+            guard.push_notice(immediate);
         }
     }
-    flush_verifier_events_to_app(app_handle, verifier, transient_events);
+    flush_verifier_events_to_app(app_handle, verifier);
 }
 
 #[cfg(test)]
@@ -738,12 +744,39 @@ async fn retry_vault_unlock(
     Ok(true)
 }
 
+fn remove_file_if_exists(path: &Path) -> Result<(), String> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => {
+            let name = path
+                .file_name()
+                .and_then(|value| value.to_str())
+                .unwrap_or("workspace file");
+            Err(format!("Unable to remove {name} during account reset: {err}"))
+        }
+    }
+}
+
+fn remove_dir_if_exists(path: &Path) -> Result<(), String> {
+    match std::fs::remove_dir_all(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => {
+            let name = path
+                .file_name()
+                .and_then(|value| value.to_str())
+                .unwrap_or("workspace directory");
+            Err(format!("Unable to remove {name} during account reset: {err}"))
+        }
+    }
+}
+
 #[tauri::command]
 async fn clear_workspace(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<(), String> {
-    // Always perform full database, Android Keystore DEK, and P2P transport key
-    // teardown + regeneration on reset/account replacement so a new or restored
-    // local identity never inherits the previous account's SQLite state or P2P EndpointId.
-
+    // Always perform full database, Android Keystore DEK, quarantine, verifier,
+    // and P2P transport key teardown + regeneration on reset/account replacement
+    // so a new or restored local identity never inherits previous state.
     let path = {
         let existing = state
             .db_path
@@ -755,12 +788,20 @@ async fn clear_workspace(app: tauri::AppHandle, state: State<'_, AppState>) -> R
             None => resolve_db_path(&app)?,
         }
     };
-    if let Ok(mut db_guard) = state.db_path.lock() {
+    {
+        let mut db_guard = state
+            .db_path
+            .lock()
+            .map_err(|_| "Database path lock error.".to_string())?;
         *db_guard = Ok(path.clone());
     }
 
     if let Some(old_mesh) = state.p2p_mesh.write().await.take() {
         old_mesh.close().await;
+    }
+
+    if let Ok(mut v_guard) = state.verifier.lock() {
+        v_guard.reset_state();
     }
 
     // Close and drop any active SQLite connection before removing database and WAL/SHM files.
@@ -772,20 +813,30 @@ async fn clear_workspace(app: tauri::AppHandle, state: State<'_, AppState>) -> R
         *store_guard = Err("Workspace recovery reset in progress.".to_string());
     }
 
-    for candidate in [
+    let db_name = path
+        .file_name()
+        .ok_or_else(|| "Database path has no filename during account reset.".to_string())?
+        .to_string_lossy();
+    let files_to_remove = [
         path.clone(),
-        path.with_file_name("devchat.db-wal"),
-        path.with_file_name("devchat.db-shm"),
+        path.with_file_name(format!("{db_name}-wal")),
+        path.with_file_name(format!("{db_name}-shm")),
         path.with_file_name("devchat_p2p.key"),
         path.with_file_name("devchat_p2p.key.tmp"),
-    ] {
-        if candidate.exists() {
-            let _ = std::fs::remove_file(&candidate);
-        }
+    ];
+    for candidate in files_to_remove {
+        remove_file_if_exists(&candidate)?;
+    }
+    if let Some(parent) = path.parent() {
+        remove_dir_if_exists(&parent.join("quarantine"))?;
     }
     #[cfg(target_os = "android")]
     {
-        let _ = devchat_crypto::android_keystore::delete_vault_dek();
+        let deleted = devchat_crypto::android_keystore::delete_vault_dek()
+            .map_err(|err| format!("Unable to delete the Android Keystore vault key during account reset: {err}"))?;
+        if !deleted {
+            return Err("Android Keystore did not confirm deletion of the previous account key. Reset stopped to prevent identity reuse.".to_string());
+        }
     }
 
     let reopened = LocalStore::open(&path).map_err(|e| e.to_string())?;
@@ -834,7 +885,6 @@ fn sync_verifier_rooms(
     rooms: Vec<VerifierRoomSnapshot>,
 ) -> Result<(), String> {
     let backend = StoreBackedReplaySpool(&state.store);
-    let mut transient_events: Vec<VerifiedEvent> = Vec::new();
     {
         let mut guard = state
             .verifier
@@ -844,11 +894,11 @@ fn sync_verifier_rooms(
         let drained = guard.drain_reverified_unknown(None, unix_now_ms() as u64, &backend);
         for evt in drained {
             if matches!(evt, VerifiedEvent::Rejected { .. } | VerifiedEvent::UnknownSenderNeedsLogSync { .. }) {
-                transient_events.push(evt);
+                guard.push_notice(evt);
             }
         }
     }
-    flush_verifier_events_to_app(&app, &state.verifier, transient_events);
+    flush_verifier_events_to_app(&app, &state.verifier);
     Ok(())
 }
 
@@ -858,7 +908,9 @@ fn drain_verifier_events(state: State<'_, AppState>) -> Result<Vec<VerifiedEvent
         .verifier
         .lock()
         .map_err(|_| "Verifier lock error.".to_string())?;
-    Ok(guard.queue.pop_batch(256))
+    let mut out = guard.drain_notices(64);
+    out.extend(guard.queue.pop_batch(256));
+    Ok(out)
 }
 
 #[tauri::command]
@@ -877,6 +929,29 @@ fn load_spooled_verified_messages(
     state: State<'_, AppState>,
 ) -> Result<Vec<SpooledVerifiedRecord>, String> {
     with_store(&state, |store| store.load_spooled_messages(256))
+}
+
+#[tauri::command]
+fn load_spooled_verified_messages_page(
+    state: State<'_, AppState>,
+    after_ms: Option<i64>,
+    after_spool_id: Option<String>,
+    limit: Option<usize>,
+) -> Result<SpooledLoadPage, String> {
+    if let Some(ref sid) = after_spool_id {
+        validate_identifier(sid, "Spool cursor ID")?;
+    }
+    with_store(&state, |store| {
+        store.load_spooled_messages_page(after_ms, after_spool_id.as_deref(), limit.unwrap_or(256))
+    })
+}
+
+#[tauri::command]
+fn prune_expired_spooled_verified_messages(
+    state: State<'_, AppState>,
+    max_age_ms: i64,
+) -> Result<usize, String> {
+    with_store(&state, |store| store.prune_expired_spooled_messages(max_age_ms, unix_now_ms()))
 }
 
 #[tauri::command]
@@ -1370,6 +1445,13 @@ async fn notify_network_changed(
     state: State<'_, AppState>,
     app: tauri::AppHandle,
 ) -> Result<(), String> {
+    #[cfg(target_os = "android")]
+    let monitor_error = android_bridge::start_network_monitor()
+        .err()
+        .or_else(android_bridge::last_network_monitor_error);
+    #[cfg(not(target_os = "android"))]
+    let monitor_error: Option<String> = None;
+
     let (direct_addrs, relay_urls) = if let Some(handle) = state.p2p_mesh.read().await.as_ref() {
         handle.reset_paths_on_network_change().await;
         (handle.local_direct_addrs(), handle.local_relay_urls())
@@ -1382,6 +1464,7 @@ async fn notify_network_changed(
             "interfaces": enumerate_lan_interfaces(),
             "directAddrs": direct_addrs,
             "relayUrls": relay_urls,
+            "monitorError": monitor_error,
         }),
     );
     Ok(())
@@ -1838,6 +1921,8 @@ pub fn run() {
             drain_verifier_events,
             mark_verifier_sync_active,
             load_spooled_verified_messages,
+            load_spooled_verified_messages_page,
+            prune_expired_spooled_verified_messages,
             ack_spooled_verified_message,
             record_verifier_seen_message,
             index_message_fts,
@@ -2182,5 +2267,32 @@ mod tests {
             load_quarantined_bytes_in_dir(&qdir, "file_good0001").expect("load unsealed file");
         assert_eq!(loaded, payload);
         let _ = std::fs::remove_dir_all(&qdir);
+    }
+
+    #[test]
+    fn reset_file_cleanup_removes_existing_files_and_accepts_missing_files() {
+        let temp = std::env::temp_dir().join(format!(
+            "devchat-reset-cleanup-{}-{}.tmp",
+            std::process::id(),
+            unix_now_ms()
+        ));
+        std::fs::write(&temp, b"test").expect("create test file");
+        remove_file_if_exists(&temp).expect("remove existing file");
+        assert!(!temp.exists());
+        remove_file_if_exists(&temp).expect("missing file should be harmless");
+    }
+
+    #[test]
+    fn reset_sidecar_names_follow_the_actual_database_filename() {
+        let db_path = std::path::Path::new("/tmp/custom-devchat.sqlite");
+        let db_name = db_path.file_name().unwrap().to_string_lossy();
+        assert_eq!(
+            db_path.with_file_name(format!("{db_name}-wal")),
+            std::path::PathBuf::from("/tmp/custom-devchat.sqlite-wal")
+        );
+        assert_eq!(
+            db_path.with_file_name(format!("{db_name}-shm")),
+            std::path::PathBuf::from("/tmp/custom-devchat.sqlite-shm")
+        );
     }
 }

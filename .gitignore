@@ -17,3 +17,5 @@ src-tauri/gen/
 *.jks
 keystore.properties
 *.idsig
+*.apk
+*.aab
