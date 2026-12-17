@@ -27,6 +27,50 @@ pub const MAX_PEER_PACKETS_PER_WINDOW: usize = 240;
 pub const MAX_SEQUENCE_GAP: u64 = 10_000;
 const MESSAGE_SIGNATURE_DOMAIN: &str = "devchat:message:v1:";
 
+/// Normalizes source IP for rate-limiting keys.
+/// Handles IPv4, IPv6, and IPv4-mapped IPv6 addresses.
+fn normalize_source_ip(source_addr: String) -> String {
+    if source_addr.is_empty() {
+        return "unknown".to_string();
+    }
+    // Parse as socket addr to extract IP
+    if let Ok(socket_addr) = source_addr.parse::<std::net::SocketAddr>() {
+        return normalize_ip(socket_addr.ip()).to_string();
+    }
+    // Fallback: try to extract IP from formats like "192.168.1.1:41739" or "[::1]:41739"
+    if let Some(last_colon) = source_addr.rfind(':') {
+        let potential_ip = &source_addr[..last_colon];
+        // Handle bracketed IPv6
+        if potential_ip.starts_with('[') && potential_ip.ends_with(']') {
+            if let Ok(ip) = potential_ip[1..potential_ip.len()-1].parse::<std::net::IpAddr>() {
+                return normalize_ip(ip).to_string();
+            }
+        }
+        if let Ok(ip) = potential_ip.parse::<std::net::IpAddr>() {
+            return normalize_ip(ip).to_string();
+        }
+    }
+    // If all parsing fails, use the raw address but sanitize
+    source_addr.replace([':', '[', ']'], "_")
+}
+
+fn normalize_ip(ip: std::net::IpAddr) -> std::net::IpAddr {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            // Map IPv4-mapped IPv6 to IPv4
+            std::net::IpAddr::V4(v4)
+        }
+        std::net::IpAddr::V6(v6) => {
+            // Convert IPv4-mapped IPv6 to IPv4
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                std::net::IpAddr::V4(v4)
+            } else {
+                std::net::IpAddr::V6(v6)
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct QueueLimits {
     pub max_items: usize,
@@ -865,10 +909,12 @@ impl IncomingVerifier {
                         .and_then(|v| v.as_str())
                         .map(|s| s.to_string())
                 });
+            // For unauthenticated control packets, rate-limit by normalized source IP.
+            // Only after signature verification (for data packets) do we rate-limit by authenticated author ID.
             let rate_key = if pkt_type == "join_request" || pkt_type == "punch_coord" {
-                format!("ip:{}", ctx.source_addr)
+                format!("ip:{}", normalize_source_ip(ctx.source_addr.clone()))
             } else {
-                envelope_sender_id.to_string()
+                format!("ip:{}", normalize_source_ip(ctx.source_addr.clone()))
             };
             if !self.check_peer_rate_limit(&rate_key, ctx.now_ms) {
                 return VerifiedEvent::Rejected {
@@ -991,15 +1037,6 @@ impl IncomingVerifier {
                 sender_id: Some(author_id.to_string()),
             };
         };
-
-        // 6. Per-peer rate limit before crypto
-        if !self.check_peer_rate_limit(author_id, ctx.now_ms) {
-            return VerifiedEvent::Rejected {
-                reason: VerifierRejectReason::RateLimited,
-                room_id: Some(room_id.to_string()),
-                sender_id: Some(author_id.to_string()),
-            };
-        }
 
         let Some(author_member) = room.members.get(author_id).cloned() else {
             // Bounded Unknown-Sender Holding Area: hold and request missing member log!
@@ -1151,6 +1188,16 @@ impl IncomingVerifier {
         if !verify_p256_ecdsa_message(pub_jwk, &sign_payload, signature_hex) {
             return VerifiedEvent::Rejected {
                 reason: VerifierRejectReason::InvalidSignature,
+                room_id: Some(room_id.to_string()),
+                sender_id: Some(author_id.to_string()),
+            };
+        }
+
+        // 6. Per-peer rate limit AFTER signature verification (authenticated author ID)
+        // This prevents forged messages from exhausting legitimate members' rate limit budgets
+        if !self.check_peer_rate_limit(author_id, ctx.now_ms) {
+            return VerifiedEvent::Rejected {
+                reason: VerifierRejectReason::RateLimited,
                 room_id: Some(room_id.to_string()),
                 sender_id: Some(author_id.to_string()),
             };

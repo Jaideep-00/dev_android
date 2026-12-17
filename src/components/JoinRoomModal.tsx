@@ -65,6 +65,7 @@ export function JoinRoomModal({
   const [hostIdInput, setHostIdInput] = useState('');
   const [expectedFingerprint, setExpectedFingerprint] = useState('');
   const [showAdvancedDev, setShowAdvancedDev] = useState(false);
+  const [showDifferentNetwork, setShowDifferentNetwork] = useState(false);
   const [manualAddr, setManualAddr] = useState('');
   const [searching, setSearching] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -210,9 +211,16 @@ export function JoinRoomModal({
       return;
     }
 
-    const parsedHostId = parseHostDevChatId(hostIdInput);
-    if (!parsedHostId.ok) {
-      setError(parsedHostId.error);
+    // Host DevChat ID is only required when joining from a different network
+    let parsedHostId: { ok: true; authorId: string } | { ok: false; error: string } = { ok: true, authorId: '' };
+    if (showDifferentNetwork && hostIdInput.trim()) {
+      parsedHostId = parseHostDevChatId(hostIdInput);
+      if (!parsedHostId.ok) {
+        setError(parsedHostId.error);
+        return;
+      }
+    } else if (showDifferentNetwork && !hostIdInput.trim()) {
+      setError('Host DevChat ID is required when joining from a different network.');
       return;
     }
 
@@ -225,7 +233,7 @@ export function JoinRoomModal({
         );
         return;
       }
-      if (normalizedFp.slice(0, 32) !== parsedHostId.authorId) {
+      if (parsedHostId.ok && normalizedFp.slice(0, 32) !== parsedHostId.authorId) {
         setError('Host DevChat ID does not match the expected host public-key fingerprint.');
         return;
       }
@@ -243,7 +251,7 @@ export function JoinRoomModal({
     setSearching(true);
     const res = await onJoin(
       parsed.canonical,
-      parsedHostId.authorId,
+      parsedHostId.ok && parsedHostId.authorId ? parsedHostId.authorId : null,
       effectiveSocketHint,
       normalizedFp,
       p2pHint,
@@ -270,7 +278,7 @@ export function JoinRoomModal({
             <div>
               <h1 className="text-[18px] font-semibold m-0 mb-1">Join room</h1>
               <p className="text-xs m-0" style={{ color: 'var(--muted)' }}>
-                Scan an invite QR, paste an invite URI, or enter the room join code and Host DevChat ID. Host approval still applies.
+                Scan an invite QR, paste an invite URI, or enter the room join code. For same-Wi-Fi joining, only the code is needed. Host approval still applies.
               </p>
             </div>
             <button
@@ -387,24 +395,59 @@ export function JoinRoomModal({
             )}
           </label>
 
-          <label className="block space-y-1.5">
-            <span className="block text-xs font-semibold">Host DevChat ID</span>
-            <input
-              type="text"
-              value={hostIdInput}
-              onChange={(e) => setHostIdInput(e.target.value)}
-              placeholder="Enter the host's permanent DevChat ID"
-              className="w-full h-9 px-3 rounded-[8px] border font-mono text-xs"
-              style={{
-                backgroundColor: 'var(--bg)',
-                borderColor: 'var(--border)',
-                color: 'var(--text)',
-              }}
-            />
-            <span className="block text-[11px]" style={{ color: 'var(--muted)' }}>
-              32-character cryptographic ID shown on the host’s Invite card or Settings (never an IP address or room slot like :host or :1).
-            </span>
-          </label>
+          <details className="group">
+            <summary className="cursor-pointer select-none flex items-center gap-2 p-2 rounded-[8px] border" style={{ backgroundColor: 'var(--bg)', borderColor: 'var(--border)', color: 'var(--text)' }}>
+              <span className="font-semibold text-xs">Joining from a different network?</span>
+              <span className="text-[11px]" style={{ color: 'var(--muted)' }}>Click to enter Host DevChat ID for cross-network joins</span>
+            </summary>
+            <div className="mt-2 space-y-3 border-l-2 pl-3" style={{ borderColor: 'var(--border)' }}>
+              <label className="block space-y-1.5">
+                <span className="block text-xs font-semibold">Host DevChat ID</span>
+                <input
+                  type="text"
+                  value={hostIdInput}
+                  onChange={(e) => { setHostIdInput(e.target.value); setShowDifferentNetwork(true); }}
+                  placeholder="Enter the host's permanent DevChat ID"
+                  className="w-full h-9 px-3 rounded-[8px] border font-mono text-xs"
+                  style={{
+                    backgroundColor: 'var(--bg)',
+                    borderColor: 'var(--border)',
+                    color: 'var(--text)',
+                  }}
+                />
+                <span className="block text-[11px]" style={{ color: 'var(--muted)' }}>
+                  32-character cryptographic ID shown on the host's Invite card or Settings (never an IP address or room slot like :host or :1).
+                </span>
+              </label>
+
+              <label className="block space-y-1.5">
+                <span className="block text-xs font-semibold">
+                  Expected host public-key fingerprint (optional SHA-256)
+                </span>
+                <input
+                  type="text"
+                  value={expectedFingerprint}
+                  onChange={(e) => setExpectedFingerprint(e.target.value)}
+                  placeholder="Paste 64-hex host fingerprint to pin before joining"
+                  className="w-full h-9 px-3 rounded-[8px] border font-mono text-xs"
+                  style={{
+                    backgroundColor: 'var(--bg)',
+                    borderColor: 'var(--border)',
+                    color: 'var(--text)',
+                  }}
+                />
+                <span className="block text-[11px]" style={{ color: 'var(--muted)' }}>
+                  Leave blank to inspect and verify the host fingerprint interactively after host approval.
+                </span>
+              </label>
+            </div>
+          </details>
+
+          {showDifferentNetwork && hostIdInput.trim() && (
+            <div className="p-2 rounded-[6px] text-[11px]" style={{ backgroundColor: 'var(--success)', color: 'var(--success-on)' }}>
+              Host DevChat ID provided — cross-network join will use rendezvous lookup.
+            </div>
+          )}
 
           <label className="block space-y-1.5">
             <span className="block text-xs font-semibold">
