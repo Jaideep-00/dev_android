@@ -207,6 +207,7 @@ try {
     Set-Item -Path "Env:AR_$envKey" -Value $arExe
     Set-Item -Path "Env:$envLinkerKey" -Value (Join-Path $llvmBin $spec.clang)
     Set-Item -Path "Env:TAURI_ENV_TARGET_TRIPLE" -Value $target
+    Set-Item -Path "Env:TAURI_ANDROID_PROJECT_PATH" -Value $androidDir
 
     Write-Host "[2/4] Compiling Rust library for $target ($Profile, custom-protocol)..."
     & cargo @cargoArgs --target $target
@@ -220,6 +221,16 @@ try {
     $jniDestDir = Join-Path $androidDir "app\src\main\jniLibs\$abi"
     New-Item -ItemType Directory -Force -Path $jniDestDir | Out-Null
     Copy-Item -Force $soSrc (Join-Path $jniDestDir "libdevchat_desktop_lib.so")
+  }
+
+  foreach ($reqGradle in @(
+    (Join-Path $androidDir "settings.gradle"),
+    (Join-Path $androidDir "tauri.settings.gradle"),
+    (Join-Path $androidDir "app\tauri.build.gradle.kts")
+  )) {
+    if (-not (Test-Path -LiteralPath $reqGradle) -or ((Get-Item -LiteralPath $reqGradle).Length -eq 0)) {
+      throw "Missing or empty required Tauri Android Gradle file '$reqGradle'. Ensure Tauri Android build generated it via TAURI_ANDROID_PROJECT_PATH."
+    }
   }
 
   Push-Location $androidDir

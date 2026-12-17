@@ -43,9 +43,13 @@ jobs:
           npm run lint
           npx vitest run --maxWorkers=1
           npm run build
-      - name: Initialize Tauri Android project and apply overlay
+      - name: Initialize Tauri Android project
         run: |
           npx --no-install tauri android init --ci
+          test -s src-tauri/gen/android/settings.gradle
+          test -f src-tauri/gen/android/gradlew
+      - name: Apply Android overlay
+        run: |
           cp -R src-tauri/android-overlay/. src-tauri/gen/android/
       - name: Run Rust workspace unit & security tests
         run: cargo test --workspace
@@ -56,14 +60,43 @@ jobs:
           export CC_aarch64_linux_android="$LLVM_BIN/aarch64-linux-android24-clang"
           export AR_aarch64_linux_android="$LLVM_BIN/llvm-ar"
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$LLVM_BIN/aarch64-linux-android24-clang"
+          export TAURI_ANDROID_PROJECT_PATH="${{ github.workspace }}/src-tauri/gen/android"
           cargo build --manifest-path src-tauri/Cargo.toml --target aarch64-linux-android --features custom-protocol
           mkdir -p src-tauri/gen/android/app/src/main/jniLibs/arm64-v8a
           cp target/aarch64-linux-android/debug/libdevchat_desktop_lib.so src-tauri/gen/android/app/src/main/jniLibs/arm64-v8a/libdevchat_desktop_lib.so
-      - name: Run Android Gradle JVM unit tests and assemble debug APK
+      - name: Verify Tauri Android Gradle files exist
+        run: |
+          set -euo pipefail
+          ANDROID_DIR="src-tauri/gen/android"
+          for req in \
+            "$ANDROID_DIR/settings.gradle" \
+            "$ANDROID_DIR/tauri.settings.gradle" \
+            "$ANDROID_DIR/build.gradle.kts" \
+            "$ANDROID_DIR/gradlew" \
+            "$ANDROID_DIR/app/build.gradle.kts" \
+            "$ANDROID_DIR/app/tauri.build.gradle.kts"; do
+            if [ ! -s "$req" ]; then
+              echo "::error::Missing or empty required Tauri Android Gradle file: $req (Android initialization is incomplete)"
+              exit 1
+            fi
+          done
+          grep -q 'com\.devchat\.android' "$ANDROID_DIR/app/build.gradle.kts"
+          grep -q 'include .:tauri-android.' "$ANDROID_DIR/tauri.settings.gradle"
+          grep -oE 'new File\("[^"]+"\)' "$ANDROID_DIR/tauri.settings.gradle" | sed -E 's/^new File\("(.*)"\)$/\1/' | while IFS= read -r mod_dir; do
+            if [ ! -d "$mod_dir" ]; then
+              echo "::error::Referenced Tauri Android module directory missing: $mod_dir"
+              exit 1
+            fi
+          done
+      - name: Run Android Gradle JVM unit tests
         working-directory: src-tauri/gen/android
         run: |
           chmod +x gradlew
-          ./gradlew testArm64DebugUnitTest assembleArm64Debug -x rustBuildArm64Debug --no-daemon
+          ./gradlew testArm64DebugUnitTest -x rustBuildArm64Debug --no-daemon
+      - name: Assemble Android debug APK
+        working-directory: src-tauri/gen/android
+        run: |
+          ./gradlew assembleArm64Debug -x rustBuildArm64Debug --no-daemon
       - name: Verify debug APK output exists
         run: |
           test -s src-tauri/gen/android/app/build/outputs/apk/arm64/debug/app-arm64-debug.apk
