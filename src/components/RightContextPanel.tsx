@@ -133,6 +133,7 @@ export function RightContextPanel({
   const activeMembersList = members.filter((m) => m.status === 'active');
   const canInvite = (canManageInvites ?? true) && canMemberManageInvites(room, selfId);
   const [signedQrUri, setSignedQrUri] = useState<string | null>(null);
+  const [copiedHostId, setCopiedHostId] = useState(false);
   useEffect(() => {
     let cancelled = false;
     if (!room.inviteActive || !hostFingerprint || !selfIdentity || !canInvite) {
@@ -656,8 +657,30 @@ export function RightContextPanel({
                       {inviteMin}:{inviteSec}
                     </span>
                   </div>
-                  <div className="text-[11px] font-mono" style={{ color: 'var(--muted)' }}>
-                    {selfListenAddr || selfListenStatus || 'No active LAN IPv4 address'}
+                  <div className="space-y-1 text-[11px]">
+                    <div className="flex items-center justify-between gap-2">
+                      <span style={{ color: 'var(--muted)' }}>Host DevChat ID</span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void navigator.clipboard?.writeText(room.ownerId).catch(() => {});
+                          setCopiedHostId(true);
+                          setTimeout(() => setCopiedHostId(false), 1600);
+                        }}
+                        className="text-[11px] font-semibold cursor-pointer bg-transparent border-0 p-0"
+                        style={{ color: 'var(--accent-text)' }}
+                      >
+                        {copiedHostId ? 'Copied ID' : 'Copy ID'}
+                      </button>
+                    </div>
+                    <div className="font-mono break-all" title={room.ownerId}>
+                      {room.ownerId}
+                    </div>
+                    {(selfListenAddr || selfListenStatus) && (
+                      <div className="font-mono text-[10px]" style={{ color: 'var(--muted)' }}>
+                        LAN hint: {selfListenAddr || selfListenStatus}
+                      </div>
+                    )}
                   </div>
                   {hostFingerprint && (() => {
                     try {
@@ -666,6 +689,7 @@ export function RightContextPanel({
                         createRoomInviteUri({
                           joinCode: room.joinCode,
                           roomId: room.roomId,
+                          hostId: room.ownerId,
                           hostFingerprint,
                           roomName: room.name,
                           hostAddr: selfListenAddr,

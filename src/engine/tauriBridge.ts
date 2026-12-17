@@ -881,6 +881,24 @@ export async function lookupNativeRendezvousPeer(
   }
 }
 
+export async function lookupNativeRendezvousAuthor(
+  serverAddr: string,
+  authorId: string,
+  customCaPem?: string | null,
+): Promise<SignedPeerAnnouncement | null> {
+  if (!isTauriRuntime()) return null;
+  try {
+    const cleanCa = customCaPem?.trim() || null;
+    return await invoke<SignedPeerAnnouncement | null>('lookup_rendezvous_author', {
+      serverAddr,
+      authorId,
+      ...(cleanCa ? { customCaPem: cleanCa } : {}),
+    });
+  } catch {
+    return null;
+  }
+}
+
 export async function lookupNativeRendezvousRoom(
   serverAddr: string,
   roomTag: string,

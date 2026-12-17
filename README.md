@@ -9,7 +9,7 @@ DevChat enables engineering teams and classroom labs to message, share files, an
 ## Key Features
 
 - **End-to-end encrypted messaging:** Encrypts rooms with AES-256-GCM bound to per-room epochs, signs every message with ECDSA P-256 device keys, and distributes room keys via ECDH P-256 + HKDF-SHA256.
-- **LAN discovery and invites:** Connects peers over UDP port `41739` using mDNS, UDP broadcast, or manual IP/port entry, backed by expiring invite codes, QR codes, and host fingerprints.
+- **LAN discovery and invites:** Connects peers over UDP port `41739` using mDNS, UDP broadcast, or permanent **Host DevChat ID** lookup via content-blind rendezvous (with optional developer-only socket override), backed by expiring invite codes, QR codes, and host fingerprints.
 - **Encrypted file and preview sharing:** Transfers files up to `100 MiB` in `24 KiB` encrypted chunks, supports code snippets and pinned messages, and shares scoped `127.0.0.1` localhost previews only with peer approval.
 - **Room controls and Lab Mode:** Supports up to 50 room members, key rotation on member removal or emergency re-key, signed TXT/JSON transcript exports, and Lab Mode announcements and assignment submissions.
 - **Local storage and backups:** Seals the SQLite (`devchat.db`) vault (`workspace_state`) with Android Keystore AES-256-GCM (`DevChatVaultKey_v1`), indexes searchable history with SQLite FTS5, warns locally before sending secrets or sensitive filenames, and exports PBKDF2-SHA256 + AES-256-GCM encrypted backups.

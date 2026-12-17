@@ -2,6 +2,7 @@ import { useRef, useState } from 'react';
 import { ArrowLeft, Camera, Loader2, QrCode, ShieldCheck } from 'lucide-react';
 import {
   formatPublicKeyFingerprint,
+  parseHostDevChatId,
   parsePublicKeyFingerprint,
 } from '../engine/crypto';
 import { parseJoinCode } from '../engine/joinCode';
@@ -23,6 +24,8 @@ export interface PendingHostVerification {
 }
 
 export interface JoinRoomP2pHint {
+  hostId?: string;
+  hostAddr?: string;
   endpointId?: string;
   relayUrl?: string;
   rendezvousServer?: string;
@@ -38,6 +41,7 @@ interface JoinRoomModalProps {
   onRejectHostVerification?: (requestId: string) => void;
   onJoin: (
     canonicalCode: string,
+    expectedHostId: string | null,
     manualAddr: string | null,
     expectedHostFingerprint?: string | null,
     p2pHint?: JoinRoomP2pHint | null,
@@ -58,8 +62,9 @@ export function JoinRoomModal({
   onCancel,
 }: JoinRoomModalProps) {
   const [code, setCode] = useState('');
+  const [hostIdInput, setHostIdInput] = useState('');
   const [expectedFingerprint, setExpectedFingerprint] = useState('');
-  const [showManual, setShowManual] = useState(false);
+  const [showAdvancedDev, setShowAdvancedDev] = useState(false);
   const [manualAddr, setManualAddr] = useState('');
   const [searching, setSearching] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -94,16 +99,18 @@ export function JoinRoomModal({
       return;
     }
     setCode(parsed.invite.groupedCode);
+    const derivedHostId =
+      parsed.invite.hostId ??
+      (parsed.invite.hostFingerprint ? parsed.invite.hostFingerprint.slice(0, 32) : undefined);
+    if (derivedHostId) {
+      setHostIdInput(derivedHostId);
+    }
     if (parsed.invite.hostFingerprint) {
       setExpectedFingerprint(parsed.invite.hostFingerprint);
     }
-    if (parsed.invite.hostAddr) {
-      setManualAddr(parsed.invite.hostAddr);
-      setShowManual(true);
-    } else if (parsed.invite.fromQrUri) {
-      setManualAddr('');
-    }
     if (
+      derivedHostId ||
+      parsed.invite.hostAddr ||
       parsed.invite.hostEndpointId ||
       parsed.invite.hostRelayUrl ||
       parsed.invite.rendezvousServer ||
@@ -111,6 +118,8 @@ export function JoinRoomModal({
       parsed.invite.roomId
     ) {
       setP2pHint({
+        ...(derivedHostId ? { hostId: derivedHostId } : {}),
+        ...(parsed.invite.hostAddr ? { hostAddr: parsed.invite.hostAddr } : {}),
         ...(parsed.invite.hostEndpointId ? { endpointId: parsed.invite.hostEndpointId } : {}),
         ...(parsed.invite.hostRelayUrl ? { relayUrl: parsed.invite.hostRelayUrl } : {}),
         ...(parsed.invite.rendezvousServer ? { rendezvousServer: parsed.invite.rendezvousServer } : {}),
@@ -124,7 +133,7 @@ export function JoinRoomModal({
     setQrStatus(
       `Loaded ${parsed.invite.fromQrUri ? (parsed.invite.signatureValid ? `verified v2 (${roleTag}) QR invite` : 'QR invite') : 'join code'}${
         parsed.invite.roomName ? ` for "${parsed.invite.roomName}"` : ''
-      }${parsed.invite.hostFingerprint ? ' (host fingerprint pinned)' : ''}.`,
+      }${derivedHostId ? ' (host DevChat ID pinned)' : ''}.`,
     );
   }
 
@@ -201,6 +210,12 @@ export function JoinRoomModal({
       return;
     }
 
+    const parsedHostId = parseHostDevChatId(hostIdInput);
+    if (!parsedHostId.ok) {
+      setError(parsedHostId.error);
+      return;
+    }
+
     let normalizedFp: string | null = null;
     if (expectedFingerprint.trim()) {
       normalizedFp = parsePublicKeyFingerprint(expectedFingerprint);
@@ -210,17 +225,26 @@ export function JoinRoomModal({
         );
         return;
       }
+      if (normalizedFp.slice(0, 32) !== parsedHostId.authorId) {
+        setError('Host DevChat ID does not match the expected host public-key fingerprint.');
+        return;
+      }
     }
 
-    if (showManual && manualAddr.trim() && !manualAddr.includes(':')) {
-      setError('Enter host IP and port, e.g. 192.168.1.58:41739.');
+    const devSocketOverride =
+      showAdvancedDev && manualAddr.trim() ? manualAddr.trim() : null;
+    if (devSocketOverride && !devSocketOverride.includes(':')) {
+      setError('Developer socket override must be host:port, e.g. 192.168.1.58:41739.');
       return;
     }
+
+    const effectiveSocketHint = devSocketOverride ?? p2pHint?.hostAddr ?? null;
 
     setSearching(true);
     const res = await onJoin(
       parsed.canonical,
-      showManual && manualAddr.trim() ? manualAddr.trim() : null,
+      parsedHostId.authorId,
+      effectiveSocketHint,
       normalizedFp,
       p2pHint,
     );
@@ -246,7 +270,7 @@ export function JoinRoomModal({
             <div>
               <h1 className="text-[18px] font-semibold m-0 mb-1">Join room</h1>
               <p className="text-xs m-0" style={{ color: 'var(--muted)' }}>
-                Enter a 12-character code, paste an invite QR URI (`devchat://join?...`), or scan a QR image. Host approval still applies.
+                Scan an invite QR, paste an invite URI, or enter the room join code and Host DevChat ID. Host approval still applies.
               </p>
             </div>
             <button
@@ -364,6 +388,25 @@ export function JoinRoomModal({
           </label>
 
           <label className="block space-y-1.5">
+            <span className="block text-xs font-semibold">Host DevChat ID</span>
+            <input
+              type="text"
+              value={hostIdInput}
+              onChange={(e) => setHostIdInput(e.target.value)}
+              placeholder="Enter the host's permanent DevChat ID"
+              className="w-full h-9 px-3 rounded-[8px] border font-mono text-xs"
+              style={{
+                backgroundColor: 'var(--bg)',
+                borderColor: 'var(--border)',
+                color: 'var(--text)',
+              }}
+            />
+            <span className="block text-[11px]" style={{ color: 'var(--muted)' }}>
+              32-character cryptographic ID shown on the host’s Invite card or Settings (never an IP address or room slot like :host or :1).
+            </span>
+          </label>
+
+          <label className="block space-y-1.5">
             <span className="block text-xs font-semibold">
               Expected host public-key fingerprint (optional SHA-256)
             </span>
@@ -438,7 +481,7 @@ export function JoinRoomModal({
 
           {searching && !pendingHostVerification && (
             <p role="status" className="text-xs m-0" style={{ color: 'var(--info)' }}>
-              Sent PAKE join proof over LAN. Waiting for host approval on the owner’s device…
+              Resolving Host DevChat ID via LAN, direct P2P / hole punch, and encrypted relay… Waiting for host approval…
             </p>
           )}
 
@@ -453,7 +496,7 @@ export function JoinRoomModal({
               }}
             >
               <div className="font-semibold" style={{ color: 'var(--warning)' }}>
-                No matching invite found on local network
+                Unable to complete join with host
               </div>
               <p className="m-0" style={{ color: 'var(--muted)' }}>
                 {warnDetail}
@@ -467,7 +510,7 @@ export function JoinRoomModal({
               style={{ backgroundColor: 'var(--bg)', borderColor: 'var(--border)' }}
             >
               <div className="text-xs font-semibold" style={{ color: 'var(--muted)' }}>
-                Nearby peers advertising open invites on 192.168.1.0/24
+                Nearby rooms
               </div>
               <div className="space-y-1.5">
                 {availableHints.map((room) => (
@@ -479,7 +522,7 @@ export function JoinRoomModal({
                       <span className="font-semibold">{room.name}</span>
                       <span style={{ color: 'var(--muted)' }}>
                         {' '}
-                        · hosted by {room.hostName} ({room.hostAddr})
+                        · hosted by {room.hostName}
                       </span>
                     </div>
                     <button
@@ -496,28 +539,30 @@ export function JoinRoomModal({
             </div>
           )}
 
-          <div>
+          <div className="pt-1 border-t" style={{ borderColor: 'var(--border)' }}>
             <button
               type="button"
-              onClick={() => setShowManual((v) => !v)}
-              className="text-xs underline cursor-pointer bg-transparent border-0 p-0"
+              onClick={() => setShowAdvancedDev((v) => !v)}
+              className="text-[11px] underline cursor-pointer bg-transparent border-0 p-0"
               style={{ color: 'var(--muted)' }}
             >
-              {showManual
-                ? 'Hide manual host address'
-                : 'WiFi blocking mDNS discovery? Enter host ip:port manually'}
+              {showAdvancedDev
+                ? 'Hide advanced developer diagnostics'
+                : 'Advanced developer diagnostics (optional socket override)'}
             </button>
           </div>
 
-          {showManual && (
+          {showAdvancedDev && (
             <label className="block space-y-1.5">
-              <span className="block text-xs font-semibold">Host IP and port</span>
+              <span className="block text-xs font-semibold">
+                Developer direct socket override (ip:port, optional)
+              </span>
               <input
                 type="text"
                 value={manualAddr}
                 onChange={(e) => setManualAddr(e.target.value)}
-                placeholder="192.168.1.58:41739"
-                className="w-full h-9 px-3 rounded-[8px] border font-mono text-sm"
+                placeholder="Optional diagnostics override (not required for normal joins)"
+                className="w-full h-9 px-3 rounded-[8px] border font-mono text-xs"
                 style={{
                   backgroundColor: 'var(--bg)',
                   borderColor: 'var(--border)',

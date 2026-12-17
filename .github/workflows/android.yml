@@ -61,6 +61,11 @@ jobs:
           export AR_aarch64_linux_android="$LLVM_BIN/llvm-ar"
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$LLVM_BIN/aarch64-linux-android24-clang"
           export TAURI_ANDROID_PROJECT_PATH="${{ github.workspace }}/src-tauri/gen/android"
+          export TAURI_ANDROID_PACKAGE_UNESCAPED="com.devchat.android"
+          export WRY_ANDROID_PACKAGE="com.devchat.android"
+          export WRY_ANDROID_LIBRARY="devchat_desktop_lib"
+          export WRY_ANDROID_KOTLIN_FILES_OUT_DIR="$TAURI_ANDROID_PROJECT_PATH/app/src/main/java/com/devchat/android/generated"
+          mkdir -p "$WRY_ANDROID_KOTLIN_FILES_OUT_DIR"
           cargo build --manifest-path src-tauri/Cargo.toml --target aarch64-linux-android --features custom-protocol
           mkdir -p src-tauri/gen/android/app/src/main/jniLibs/arm64-v8a
           cp target/aarch64-linux-android/debug/libdevchat_desktop_lib.so src-tauri/gen/android/app/src/main/jniLibs/arm64-v8a/libdevchat_desktop_lib.so
@@ -74,9 +79,11 @@ jobs:
             "$ANDROID_DIR/build.gradle.kts" \
             "$ANDROID_DIR/gradlew" \
             "$ANDROID_DIR/app/build.gradle.kts" \
-            "$ANDROID_DIR/app/tauri.build.gradle.kts"; do
+            "$ANDROID_DIR/app/tauri.build.gradle.kts" \
+            "$ANDROID_DIR/app/proguard-tauri.pro" \
+            "$ANDROID_DIR/app/src/main/java/com/devchat/android/generated/TauriActivity.kt"; do
             if [ ! -s "$req" ]; then
-              echo "::error::Missing or empty required Tauri Android Gradle file: $req (Android initialization is incomplete)"
+              echo "::error::Missing or empty required Tauri Android Gradle/generated file: $req (Android initialization is incomplete)"
               exit 1
             fi
           done

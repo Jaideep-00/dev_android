@@ -174,6 +174,14 @@ fn is_valid_room_tag(tag: &str) -> bool {
     (16..=64).contains(&tag.len()) && tag.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+fn is_valid_author_id(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= 64
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
 impl SignedPeerAnnouncement {
     #[allow(clippy::too_many_arguments)]
     pub fn sign_new_with_seed(
@@ -880,6 +888,24 @@ where
                 }
             }
         }
+        ("GET", p) if p.starts_with("/v1/author/") => {
+            let author_id = p.trim_start_matches("/v1/author/");
+            if !is_valid_author_id(author_id) {
+                write_http_json(&mut stream, 400, r#"{"error":"invalid authorId"}"#).await?;
+                return Ok(());
+            }
+            let found = dir.write().await.lookup_by_author(author_id, now_ms);
+            match found {
+                Some(ann) => {
+                    let json = serde_json::to_string(&ann).unwrap_or_else(|_| "{}".to_string());
+                    write_http_json(&mut stream, 200, &json).await?;
+                }
+                None => {
+                    write_http_json(&mut stream, 404, r#"{"error":"author offline or expired"}"#)
+                        .await?
+                }
+            }
+        }
         ("GET", p) if p.starts_with("/v1/room/") => {
             let tag = p.trim_start_matches("/v1/room/");
             let peers = dir.write().await.lookup_room_tag(tag, now_ms);
@@ -1097,6 +1123,36 @@ impl RendezvousClient {
         if !ann.endpoint_id.eq_ignore_ascii_case(endpoint_id.trim()) {
             return Err(SignalingError::InvalidFormat(
                 "returned peer announcement endpointId mismatched request",
+            ));
+        }
+        Ok(Some(ann))
+    }
+
+    pub async fn lookup_peer_by_author(
+        &self,
+        author_id: &str,
+    ) -> Result<Option<SignedPeerAnnouncement>, SignalingError> {
+        let trimmed = author_id.trim();
+        if !is_valid_author_id(trimmed) {
+            return Err(SignalingError::InvalidFormat("invalid authorId"));
+        }
+        let (status, body) = self
+            .request("GET", &format!("/v1/author/{trimmed}"), None)
+            .await?;
+        if status == 404 {
+            return Ok(None);
+        }
+        if status != 200 {
+            return Err(SignalingError::Protocol(format!(
+                "author lookup failed with status {status}"
+            )));
+        }
+        let ann: SignedPeerAnnouncement =
+            serde_json::from_str(&body).map_err(|e| SignalingError::Protocol(e.to_string()))?;
+        ann.verify(unix_now_ms())?;
+        if ann.author_id != trimmed {
+            return Err(SignalingError::InvalidFormat(
+                "returned peer announcement authorId mismatched request",
             ));
         }
         Ok(Some(ann))
@@ -1392,6 +1448,22 @@ mod tests {
             .expect("peer present");
         assert_eq!(fetched.author_id, "bob-author-5678");
         assert_eq!(fetched.direct_addrs, vec!["198.51.100.44:41740"]);
+
+        let fetched_by_author = client
+            .lookup_peer_by_author("bob-author-5678")
+            .await
+            .expect("TLS author lookup succeeds")
+            .expect("author present");
+        assert_eq!(fetched_by_author.endpoint_id, ann.endpoint_id);
+        assert!(client
+            .lookup_peer_by_author("missing-author-9999")
+            .await
+            .expect("unknown author returns None")
+            .is_none());
+        assert!(matches!(
+            client.lookup_peer_by_author(":host").await,
+            Err(SignalingError::InvalidFormat(_))
+        ));
 
         let room_peers = client
             .lookup_room_tag("fedcba9876543210fedcba9876543210")

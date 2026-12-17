@@ -28,6 +28,7 @@ export interface RoomInvitePayload {
   canonicalCode: string;
   groupedCode: string;
   roomId?: string;
+  hostId?: string;
   hostFingerprint: string;
   inviterRole?: 'owner' | 'admin';
   inviterName?: string;
@@ -45,6 +46,8 @@ export interface ParsedRoomInvite {
   canonicalCode: string;
   groupedCode: string;
   roomId?: string;
+  hostId?: string;
+  explicitHostId?: boolean;
   hostFingerprint: string | null;
   inviterRole?: 'owner' | 'admin';
   inviterName?: string;
@@ -167,6 +170,7 @@ function canonicalSignedQrPayload(params: {
   protocolVersion: 2;
   canonicalCode: string;
   roomId?: string;
+  hostId?: string;
   hostFingerprint: string;
   inviterRole?: 'owner' | 'admin';
   inviterName: string;
@@ -178,7 +182,7 @@ function canonicalSignedQrPayload(params: {
   hostRelayUrl?: string;
   rendezvousServer?: string;
 }): string {
-  return `devchat:qr-invite:v2:${JSON.stringify([
+  const fields: unknown[] = [
     params.protocolVersion,
     params.canonicalCode,
     params.roomId ?? '',
@@ -192,7 +196,11 @@ function canonicalSignedQrPayload(params: {
     params.hostEndpointId ?? '',
     params.hostRelayUrl ?? '',
     params.rendezvousServer ?? '',
-  ])}`;
+  ];
+  if (params.hostId) {
+    fields.push(params.hostId);
+  }
+  return `devchat:qr-invite:v2:${JSON.stringify(fields)}`;
 }
 
 function cleanSafeText(raw: string | null, maxLen: number): string | undefined {
@@ -253,6 +261,7 @@ export function validateSafeRelayUrl(raw: string | null | undefined): string | u
 export function createRoomInviteUri(params: {
   joinCode: string;
   hostFingerprint: string;
+  hostId?: string;
   roomId?: string;
   roomName?: string;
   hostAddr?: string;
@@ -268,10 +277,15 @@ export function createRoomInviteUri(params: {
   if (!fp) {
     throw new Error('Valid 64-character host public-key fingerprint is required for QR invites.');
   }
+  const hostId = fp.slice(0, 32);
+  if (params.hostId && params.hostId.trim().toLowerCase() !== hostId) {
+    throw new Error('Host DevChat ID does not match host fingerprint.');
+  }
 
   const query = new URLSearchParams();
   query.set('code', parsedCode.grouped);
   query.set('fp', fp);
+  query.set('hid', hostId);
 
   const safeRoomId = validateSafeRoomId(params.roomId);
   if (safeRoomId) {
@@ -304,6 +318,7 @@ export function createRoomInviteUri(params: {
     canonicalCode: parsedCode.canonical,
     groupedCode: parsedCode.grouped,
     ...(safeRoomId ? { roomId: safeRoomId } : {}),
+    hostId,
     hostFingerprint: fp,
     ...(safeName ? { roomName: safeName } : {}),
     ...(safeAddr ? { hostAddr: safeAddr } : {}),
@@ -322,6 +337,7 @@ export function createRoomInviteUri(params: {
 export async function createSignedRoomInviteUri(params: {
   joinCode: string;
   roomId?: string;
+  hostId?: string;
   hostFingerprint: string;
   hostPublicKeyJwk: JsonWebKey;
   hostPrivateKeyJwk: JsonWebKey;
@@ -343,6 +359,10 @@ export async function createSignedRoomInviteUri(params: {
   const fp = parsePublicKeyFingerprint(params.hostFingerprint);
   if (!fp) {
     throw new Error('Valid 64-character host public-key fingerprint is required.');
+  }
+  const hostId = fp.slice(0, 32);
+  if (params.hostId && params.hostId.trim().toLowerCase() !== hostId) {
+    throw new Error('Host DevChat ID does not match host fingerprint.');
   }
   const role: 'owner' | 'admin' = params.inviterRole ?? 'owner';
   const safeRoomId = validateSafeRoomId(params.roomId);
@@ -389,6 +409,7 @@ export async function createSignedRoomInviteUri(params: {
     protocolVersion: 2,
     canonicalCode: parsedCode.canonical,
     roomId: safeRoomId,
+    hostId,
     hostFingerprint: fp,
     inviterRole: role,
     inviterName,
@@ -407,6 +428,7 @@ export async function createSignedRoomInviteUri(params: {
   query.set('v', '2');
   query.set('code', parsedCode.grouped);
   if (safeRoomId) query.set('rid', safeRoomId);
+  query.set('hid', hostId);
   query.set('fp', fp);
   if (role === 'admin') query.set('role', 'admin');
   query.set('inv', inviterName);
@@ -437,6 +459,7 @@ export async function createSignedRoomInviteUri(params: {
     canonicalCode: parsedCode.canonical,
     groupedCode: parsedCode.grouped,
     ...(safeRoomId ? { roomId: safeRoomId } : {}),
+    hostId,
     hostFingerprint: fp,
     inviterRole: role,
     inviterName,
@@ -518,6 +541,21 @@ export function parseRoomInviteInput(
           error: 'Invalid host public-key fingerprint in QR invite (expected 64 SHA-256 hex chars).',
         };
       }
+    }
+
+    const rawHid = url.searchParams.get('hid');
+    let hostId: string | undefined = fp ? fp.slice(0, 32) : undefined;
+    let explicitHostId = false;
+    if (rawHid !== null && rawHid.trim() !== '') {
+      const cleanHid = rawHid.trim().toLowerCase();
+      if (!/^[0-9a-f]{32}$/.test(cleanHid)) {
+        return { ok: false, error: 'Malformed host DevChat ID in QR invite.' };
+      }
+      if (fp && cleanHid !== fp.slice(0, 32)) {
+        return { ok: false, error: 'Forged QR invite: host DevChat ID does not match host fingerprint.' };
+      }
+      hostId = cleanHid;
+      explicitHostId = true;
     }
 
     const rawRole = url.searchParams.get('role');
@@ -629,6 +667,8 @@ export function parseRoomInviteInput(
         canonicalCode: parsedCode.canonical,
         groupedCode: parsedCode.grouped,
         ...(roomId ? { roomId } : {}),
+        ...(hostId ? { hostId } : {}),
+        ...(explicitHostId ? { explicitHostId: true } : {}),
         hostFingerprint: fp,
         inviterRole,
         inviterName,
@@ -757,6 +797,7 @@ export async function verifyAndParseRoomInviteInput(
     protocolVersion: 2,
     canonicalCode: inv.canonicalCode,
     roomId: inv.roomId,
+    ...(inv.explicitHostId && inv.hostId ? { hostId: inv.hostId } : {}),
     hostFingerprint: inv.hostFingerprint,
     inviterRole: inv.inviterRole ?? 'owner',
     inviterName: inv.inviterName,

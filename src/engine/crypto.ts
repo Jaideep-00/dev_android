@@ -226,6 +226,45 @@ export function parsePublicKeyFingerprint(raw: string): string | null {
   return /^[0-9a-f]{64}$/.test(clean) ? clean : null;
 }
 
+/**
+ * Validates and normalizes a permanent Host DevChat ID (32-hex public-key-derived authorId).
+ * Explicitly rejects temporary room slot labels (`:host`, `:1`, `:2`) and IP:port strings.
+ */
+export function parseHostDevChatId(
+  raw: string,
+): { ok: true; authorId: AuthorId } | { ok: false; error: string } {
+  if (typeof raw !== 'string') {
+    return { ok: false, error: 'Host DevChat ID is required.' };
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { ok: false, error: 'Host DevChat ID is required.' };
+  }
+  if (/^:?(host|\d{1,6})$/i.test(trimmed)) {
+    return {
+      ok: false,
+      error:
+        'Room slots like ":host" or ":1" are room-local labels, not permanent DevChat IDs. Enter the host’s 32-character DevChat ID.',
+    };
+  }
+  if (trimmed.includes(':') || trimmed.includes('.') || trimmed.includes('[')) {
+    return {
+      ok: false,
+      error:
+        'Enter the host’s permanent 32-character DevChat ID, not an IP address or port.',
+    };
+  }
+  const normalized = trimmed.replace(/\s+/g, '').toLowerCase();
+  if (!/^[0-9a-f]{32}$/.test(normalized)) {
+    return {
+      ok: false,
+      error:
+        'Host DevChat ID must be 32 hexadecimal characters (copy it from the host’s Profile or Invite card).',
+    };
+  }
+  return { ok: true, authorId: normalized };
+}
+
 export function formatPublicKeyFingerprint(fingerprintHex: string): string {
   const clean = normalizePublicKeyFingerprint(fingerprintHex).toUpperCase();
   return clean.match(/.{1,4}/g)?.join('-') ?? clean;

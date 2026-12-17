@@ -258,6 +258,7 @@ export class JoinAttemptRateLimiter {
 
 export interface PendingJoinExpectation {
   canonicalCode: string;
+  expectedHostId?: AuthorId | null;
   expectedHostFingerprint: string | null;
   /**
    * v2 SPAKE2 join state. When present, the accept MUST carry a valid host
@@ -288,6 +289,7 @@ export type JoinAcceptAuthResult =
         | 'unsolicited'
         | 'wrong_target'
         | 'invalid_structure'
+        | 'wrong_host_id'
         | 'wrong_host_fingerprint'
         | 'invalid_code_proof'
         | 'invalid_host_confirm'
@@ -372,6 +374,14 @@ export async function authenticateIncomingJoinAccept(params: {
     !sameEcPublicKey(self.publicKeyJwk, identity.publicKeyJwk)
   ) {
     return { ok: false, reason: 'invalid_structure' };
+  }
+
+  const derivedOwnerId = await deriveAuthorId(owner.publicKeyJwk);
+  if (derivedOwnerId !== packet.roomMeta.ownerId) {
+    return { ok: false, reason: 'invalid_structure' };
+  }
+  if (pending.expectedHostId && packet.roomMeta.ownerId !== pending.expectedHostId.trim().toLowerCase()) {
+    return { ok: false, reason: 'wrong_host_id' };
   }
 
   const hostFingerprint = await computePublicKeyFingerprint(owner.publicKeyJwk);
@@ -643,9 +653,11 @@ export async function processIncomingJoinRequestV2(params: {
     return { status: 'rate_limited' };
   }
 
+  const targetHostId = packet.targetHostId?.trim().toLowerCase();
   const candidates: RoomData[] = [];
   for (const room of Object.values(rooms)) {
     if (candidates.length >= MAX_JOIN_CHALLENGES_PER_REQUEST) break;
+    if (targetHostId && room.ownerId.toLowerCase() !== targetHostId) continue;
     const auth = await verifyRoomDelegationAuthority({
       room,
       actorId: hostId,

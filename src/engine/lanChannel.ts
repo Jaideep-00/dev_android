@@ -341,6 +341,8 @@ export type LanWirePacket =
       proofHex?: string;
       /** Join protocol versions the sender supports (subset of [1, 2]). */
       protocolVersions?: number[];
+      /** Optional permanent DevChat ID of the target host (filters unrelated hosts safely). */
+      targetHostId?: AuthorId;
       /**
        * Optional requester P2P routing hints so a host that received this
        * request over LAN can still reply to a cross-network joiner.
@@ -1205,6 +1207,7 @@ export function validateLanWirePacket(
         Number.isSafeInteger(pkt.timestampMs) &&
         pkt.timestampMs > 0 &&
         (pkt.proofHex === undefined || isValidHmacProofHex(pkt.proofHex)) &&
+        (pkt.targetHostId === undefined || isBoundedNonEmptyString(pkt.targetHostId, MAX_ID_LENGTH)) &&
         versionsOk &&
         hasValidEndpointHintFields(pkt)
       );

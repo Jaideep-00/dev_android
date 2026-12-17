@@ -13,6 +13,7 @@ export interface PersistedPendingJoin {
   requestId: string;
   roomIdHint?: RoomId;
   canonicalCode: string;
+  expectedHostId?: AuthorId | null;
   expectedHostFingerprint: string | null;
   manualAddr: string | null;
   p2pHint: JoinRoomP2pHint | null;
@@ -82,6 +83,7 @@ export function loadPendingJoins(
         requestId: item.requestId,
         ...(typeof item.roomIdHint === 'string' ? { roomIdHint: item.roomIdHint } : {}),
         canonicalCode: item.canonicalCode,
+        ...(typeof item.expectedHostId === 'string' ? { expectedHostId: item.expectedHostId } : {}),
         expectedHostFingerprint:
           typeof item.expectedHostFingerprint === 'string' ? item.expectedHostFingerprint : null,
         manualAddr: typeof item.manualAddr === 'string' ? item.manualAddr : null,

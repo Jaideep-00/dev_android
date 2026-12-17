@@ -383,6 +383,8 @@ export async function createJoinRequest(params: {
    * so captured requests cannot be brute-forced offline.
    */
   includeProof?: boolean;
+  /** Optional permanent DevChat ID of the intended room host. */
+  targetHostId?: AuthorId | null;
   /** Optional local P2P hints so a host can reply to a cross-network joiner. */
   endpointId?: string | null;
   relayUrl?: string | null;
@@ -410,6 +412,7 @@ export async function createJoinRequest(params: {
       )
     : undefined;
   const endpointId = params.endpointId?.trim();
+  const targetHostId = params.targetHostId?.trim().toLowerCase();
   const relayUrl = params.relayUrl?.trim();
   const directAddrs = Array.isArray(params.directAddrs)
     ? params.directAddrs.filter((a) => typeof a === 'string' && a.trim()).slice(0, 8)
@@ -423,6 +426,7 @@ export async function createJoinRequest(params: {
     timestampMs,
     protocolVersions: includeProof ? [1] : [2],
     ...(proofHex ? { proofHex } : {}),
+    ...(targetHostId ? { targetHostId } : {}),
     ...(endpointId ? { endpointId } : {}),
     ...(relayUrl ? { relayUrl } : {}),
     ...(directAddrs.length > 0 ? { directAddrs } : {}),
@@ -938,7 +942,7 @@ export async function buildJoinChallengePacket(params: {
 }
 
 export type JoinChallengeVerifyResult =
-  | { ok: true; hostFingerprint: string; ownerFingerprint: string; roomId: RoomId; epoch: Epoch }
+  | { ok: true; ownerId: AuthorId; hostFingerprint: string; ownerFingerprint: string; roomId: RoomId; epoch: Epoch }
   | { ok: false; reason: 'invalid_structure' | 'invalid_signature' | 'stale' };
 
 /**
@@ -985,6 +989,7 @@ export async function verifyJoinChallengePacket(params: {
   }
   const hostFingerprint = await computePublicKeyFingerprint(packet.senderPublicKeyJwk);
   let ownerFingerprint = hostFingerprint;
+  let ownerId: AuthorId = derivedHost;
   if (packet.adminDelegation || packet.ownerId || packet.ownerPublicKeyJwk) {
     if (
       !packet.ownerId ||
@@ -1027,8 +1032,9 @@ export async function verifyJoinChallengePacket(params: {
       return { ok: false, reason: 'invalid_signature' };
     }
     ownerFingerprint = computedOwnerFp;
+    ownerId = packet.ownerId;
   }
-  return { ok: true, hostFingerprint, ownerFingerprint, roomId: packet.roomId, epoch: packet.epoch };
+  return { ok: true, ownerId, hostFingerprint, ownerFingerprint, roomId: packet.roomId, epoch: packet.epoch };
 }
 
 export interface JoinerAuthBuildResult {

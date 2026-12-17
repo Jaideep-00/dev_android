@@ -123,6 +123,7 @@ export function RoomSettingsScreen({
   const [copiedCode, setCopiedCode] = useState(false);
   const [copiedQrUri, setCopiedQrUri] = useState(false);
   const [copiedFp, setCopiedFp] = useState(false);
+  const [copiedHostId, setCopiedHostId] = useState(false);
   const [eraseOnLeave, setEraseOnLeave] = useState(false);
   const [sharePort, setSharePort] = useState('5173');
   const [shareDuration, setShareDuration] = useState('10');
@@ -197,6 +198,7 @@ export function RoomSettingsScreen({
       const base = createRoomInviteUri({
         joinCode: room.joinCode,
         roomId: room.roomId,
+        hostId: room.ownerId,
         hostFingerprint,
         roomName: room.name,
         hostAddr: hostListenAddr,
@@ -1071,18 +1073,39 @@ export function RoomSettingsScreen({
                     </div>
                   )}
 
-                  <div className="text-center space-y-1">
+                  <div className="text-center space-y-1.5">
                     <div
                       className="font-mono text-lg font-semibold tracking-widest"
                       style={{ color: 'var(--accent-text)' }}
                     >
                       {room.joinCode}
                     </div>
+                    <div
+                      className="p-2 rounded-[8px] border text-left space-y-1"
+                      style={{ backgroundColor: 'var(--bg)', borderColor: 'var(--border)' }}
+                    >
+                      <div className="flex items-center justify-between gap-2 text-[11px]">
+                        <span style={{ color: 'var(--muted)' }}>Host DevChat ID</span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            void navigator.clipboard?.writeText(room.ownerId).catch(() => {});
+                            setCopiedHostId(true);
+                            setTimeout(() => setCopiedHostId(false), 1600);
+                          }}
+                          className="font-semibold cursor-pointer bg-transparent border-0 p-0 text-[11px]"
+                          style={{ color: 'var(--accent-text)' }}
+                        >
+                          {copiedHostId ? 'Copied ID' : 'Copy ID'}
+                        </button>
+                      </div>
+                      <div className="font-mono text-[11px] break-all">{room.ownerId}</div>
+                    </div>
                     {hostListenAddr ? (
-                      <div className="font-mono text-xs space-y-0.5" style={{ color: 'var(--muted)' }}>
-                        <div>{hostListenAddr}</div>
+                      <div className="font-mono text-[11px] space-y-0.5" style={{ color: 'var(--muted)' }}>
+                        <div>LAN hint: {hostListenAddr}</div>
                         {hostAlternateAddrs.length > 0 && (
-                          <div className="text-[11px]">
+                          <div className="text-[10px]">
                             Alt: {hostAlternateAddrs.join(', ')}
                           </div>
                         )}

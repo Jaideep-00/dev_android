@@ -104,6 +104,7 @@ export function SettingsScreen({
   const [importPassphrase, setImportPassphrase] = useState('');
   const [fingerprintHex, setFingerprintHex] = useState<string>('');
   const [copiedFp, setCopiedFp] = useState(false);
+  const [copiedDevChatId, setCopiedDevChatId] = useState(false);
   const [confirmReset, setConfirmReset] = useState(false);
   const [statusMsg, setStatusMsg] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
@@ -512,11 +513,28 @@ export function SettingsScreen({
                   </span>
                 </div>
 
-                <div className="flex items-center justify-between gap-2 text-xs pt-1">
-                  <span style={{ color: 'var(--muted)' }}>Author ID</span>
-                  <span className="font-mono font-medium" title={identity.authorId}>
-                    {identity.authorId.slice(0, 18)}…
-                  </span>
+                <div className="space-y-1 pt-1">
+                  <div className="flex items-center justify-between gap-2 text-xs">
+                    <span style={{ color: 'var(--muted)' }}>Permanent DevChat ID</span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void navigator.clipboard?.writeText(identity.authorId).catch(() => {});
+                        setCopiedDevChatId(true);
+                        setTimeout(() => setCopiedDevChatId(false), 1600);
+                      }}
+                      className="text-[11px] font-semibold cursor-pointer bg-transparent border-0 p-0"
+                      style={{ color: 'var(--accent-text)' }}
+                    >
+                      {copiedDevChatId ? 'Copied ID' : 'Copy DevChat ID'}
+                    </button>
+                  </div>
+                  <div className="font-mono text-[11px] break-all" title={identity.authorId}>
+                    {identity.authorId}
+                  </div>
+                  <div className="text-[11px]" style={{ color: 'var(--muted)' }}>
+                    Cryptographic public-key identity across all rooms and networks (distinct from room slots like :host or :1).
+                  </div>
                 </div>
 
                 <div className="flex flex-wrap items-center gap-3 pt-1">

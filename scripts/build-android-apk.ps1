@@ -208,6 +208,12 @@ try {
     Set-Item -Path "Env:$envLinkerKey" -Value (Join-Path $llvmBin $spec.clang)
     Set-Item -Path "Env:TAURI_ENV_TARGET_TRIPLE" -Value $target
     Set-Item -Path "Env:TAURI_ANDROID_PROJECT_PATH" -Value $androidDir
+    Set-Item -Path "Env:TAURI_ANDROID_PACKAGE_UNESCAPED" -Value "com.devchat.android"
+    Set-Item -Path "Env:WRY_ANDROID_PACKAGE" -Value "com.devchat.android"
+    Set-Item -Path "Env:WRY_ANDROID_LIBRARY" -Value "devchat_desktop_lib"
+    $wryGeneratedDir = Join-Path $androidDir "app\src\main\java\com\devchat\android\generated"
+    New-Item -ItemType Directory -Force -Path $wryGeneratedDir | Out-Null
+    Set-Item -Path "Env:WRY_ANDROID_KOTLIN_FILES_OUT_DIR" -Value $wryGeneratedDir
 
     Write-Host "[2/4] Compiling Rust library for $target ($Profile, custom-protocol)..."
     & cargo @cargoArgs --target $target

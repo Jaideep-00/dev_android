@@ -52,6 +52,7 @@ import {
   generateIdentityKeypair,
   generateRoomKeyBase64,
   importEncryptedIdentityBackup,
+  parseHostDevChatId,
   parsePublicKeyFingerprint,
   randomRoomId,
   sha256Hex,
@@ -223,6 +224,7 @@ import {
   loadNativeSpooledMessagesPage,
   loadNativeWorkspaceResult,
   lookupNativeRendezvousPeer,
+  lookupNativeRendezvousAuthor,
   lookupNativeRendezvousRoom,
   markNativeVerifierSyncActive,
   notifyNativeNetworkChanged,
@@ -242,6 +244,7 @@ import {
   evaluateNativePeerRelay,
   type NativeRuntimeInfo,
   type RelayConfig,
+  type SignedPeerAnnouncement,
   type VerifiedRustMessage,
   type VerifierRoomSnapshot,
 } from './engine/tauriBridge';
@@ -650,6 +653,7 @@ export default function App() {
       string,
       {
         canonicalCode: string;
+        expectedHostId: AuthorId | null;
         expectedHostFingerprint: string | null;
         cancelTimeout?: () => void;
         /** v2 SPAKE2 join state captured from the verified `join_challenge`. */
@@ -3312,6 +3316,13 @@ export default function App() {
             return;
           }
           if (
+            pending.expectedHostId &&
+            verdict.ownerId !== pending.expectedHostId
+          ) {
+            setDiagnostics((d) => recordDrop(d, 'invalid_signature'));
+            return;
+          }
+          if (
             pending.expectedHostFingerprint &&
             pending.expectedHostFingerprint !== verdict.ownerFingerprint
           ) {
@@ -3410,6 +3421,27 @@ export default function App() {
             replayCache: authenticatedReplayCacheRef.current,
           });
           if (!auth.ok) {
+            if (auth.reason === 'wrong_host_id' || auth.reason === 'wrong_host_fingerprint') {
+              pending.cancelTimeout?.();
+              pendingJoinMetaRef.current.delete(pkt.requestId);
+              markPendingJoinOutcome(me.authorId, pkt.requestId, 'rejected', {
+                error:
+                  auth.reason === 'wrong_host_id'
+                    ? 'Host DevChat ID mismatch'
+                    : 'Host fingerprint mismatch',
+              });
+              const resolver = pendingJoinResolversRef.current.get(pkt.requestId);
+              pendingJoinResolversRef.current.delete(pkt.requestId);
+              resolver?.({
+                ok: false,
+                kind: 'wrong-code',
+                message:
+                  auth.reason === 'wrong_host_id'
+                    ? 'Host DevChat ID mismatch: responder identity does not match the requested Host DevChat ID.'
+                    : 'Host public-key fingerprint mismatch: responder does not match pinned host identity.',
+              });
+              return;
+            }
             // Unauthenticated / invalid / wrong-room / wrong-peer / replayed accept:
             // never cancel timeouts, poison replay state, or disturb pending join state.
             return;
@@ -4892,12 +4924,14 @@ export default function App() {
               canonicalCode: pendingEntry.canonicalCode,
               requestId: pendingEntry.requestId,
               timestampMs: now,
+              targetHostId: pendingEntry.expectedHostId ?? null,
               endpointId: nativeEndpointIdRef.current,
               relayUrl: nativeRelayUrlRef.current,
               directAddrs: sanitizeDirectSocketAddrs(nativeDirectAddrsRef.current),
             });
             pendingJoinMetaRef.current.set(pendingEntry.requestId, {
               canonicalCode: pendingEntry.canonicalCode,
+              expectedHostId: pendingEntry.expectedHostId ?? null,
               expectedHostFingerprint: pendingEntry.expectedHostFingerprint,
             });
             if (pendingEntry.manualAddr && isTauriRuntime()) {
@@ -4905,13 +4939,37 @@ export default function App() {
             }
             if (pendingEntry.p2pHint?.endpointId && isTauriRuntime()) {
               void currentMesh.sendP2p({
-                authorId: 'join-host',
+                authorId: pendingEntry.expectedHostId ?? 'join-host',
                 endpointId: pendingEntry.p2pHint.endpointId,
                 relayUrl: pendingEntry.p2pHint.relayUrl ?? null,
                 directAddrs: [],
                 lane: 'control',
                 packet: req,
               });
+            } else if (pendingEntry.expectedHostId && isTauriRuntime()) {
+              const serverAddr = validateRendezvousServerHostPort(
+                pendingEntry.p2pHint?.rendezvousServer ?? stateRef.current.rendezvousServer,
+              );
+              if (serverAddr) {
+                void lookupNativeRendezvousAuthor(
+                  serverAddr,
+                  pendingEntry.expectedHostId,
+                  stateRef.current.rendezvousCustomCaPem,
+                ).then((ann) => {
+                  if (!ann || ann.authorId !== pendingEntry.expectedHostId || ann.expiresAtMs <= Date.now()) {
+                    return;
+                  }
+                  const cleanAddrs = sanitizeDirectSocketAddrs(ann.directAddrs);
+                  return currentMesh.sendP2p({
+                    authorId: ann.authorId,
+                    endpointId: ann.endpointId,
+                    relayUrl: ann.relayUrl ?? null,
+                    directAddrs: cleanAddrs,
+                    lane: 'control',
+                    packet: req,
+                  });
+                });
+              }
             }
             currentMesh.send(req);
           } catch {
@@ -5927,7 +5985,8 @@ export default function App() {
 
   async function handleJoinRoom(
     canonicalCode: string,
-    manualAddr: string | null,
+    expectedHostId: string | null = null,
+    manualAddr: string | null = null,
     expectedHostFingerprint: string | null = null,
     p2pHint: JoinRoomP2pHint | null = null,
   ): Promise<
@@ -5979,6 +6038,34 @@ export default function App() {
       }
     }
 
+    let cleanExpectedHostId: AuthorId | null = null;
+    const rawHostId = expectedHostId?.trim() || p2pHint?.hostId?.trim() || '';
+    if (rawHostId) {
+      const parsedHostId = parseHostDevChatId(rawHostId);
+      if (!parsedHostId.ok) {
+        return {
+          ok: false,
+          kind: 'wrong-code',
+          message: parsedHostId.error,
+        };
+      }
+      if (parsedHostId.authorId === identity.authorId) {
+        return {
+          ok: false,
+          kind: 'wrong-code',
+          message: 'That Host DevChat ID belongs to your own device.',
+        };
+      }
+      if (normalizedExpectedFp && normalizedExpectedFp.slice(0, 32) !== parsedHostId.authorId) {
+        return {
+          ok: false,
+          kind: 'wrong-code',
+          message: 'Host DevChat ID does not match the pinned host public-key fingerprint.',
+        };
+      }
+      cleanExpectedHostId = parsedHostId.authorId;
+    }
+
     const demoMatch = DISCOVERABLE_LAN_ROOMS.find(
       (r) => r.joinCode.replace(/-/g, '').toUpperCase() === canonicalCode.toUpperCase(),
     );
@@ -5994,6 +6081,7 @@ export default function App() {
           canonicalCode,
           requestId,
           timestampMs: reqStartMs,
+          targetHostId: cleanExpectedHostId,
           endpointId: nativeEndpointIdRef.current,
           relayUrl: nativeRelayUrlRef.current,
           directAddrs: sanitizeDirectSocketAddrs(nativeDirectAddrsRef.current),
@@ -6011,6 +6099,7 @@ export default function App() {
           requestId,
           ...(p2pHint?.roomId ? { roomIdHint: p2pHint.roomId } : {}),
           canonicalCode,
+          expectedHostId: cleanExpectedHostId,
           expectedHostFingerprint: normalizedExpectedFp,
           manualAddr,
           p2pHint,
@@ -6039,6 +6128,7 @@ export default function App() {
 
         pendingJoinMetaRef.current.set(requestId, {
           canonicalCode,
+          expectedHostId: cleanExpectedHostId,
           expectedHostFingerprint: normalizedExpectedFp,
           cancelTimeout: () => window.clearTimeout(timeout),
         });
@@ -6050,15 +6140,57 @@ export default function App() {
           resolve(res);
         });
 
+        const tryPunchWithHost = (
+          hostAuthorId: AuthorId,
+          hostEndpointId: string,
+          hostRelayUrl: string | null,
+          hostDirectAddrs: string[],
+        ) => {
+          const localPunchAddrs = sanitizeDirectSocketAddrs(nativeDirectAddrsRef.current);
+          if (
+            hostDirectAddrs.length > 0 &&
+            localPunchAddrs.length > 0 &&
+            isTauriRuntime()
+          ) {
+            const sessionId = createPunchSessionId('join');
+            void coordinateNativeP2pPunchSession({
+              sessionId,
+              directAddrs: hostDirectAddrs,
+              startDelayMs: PUNCH_COORD_DEFAULT_DELAY_MS,
+              durationMs: PUNCH_COORD_DEFAULT_DURATION_MS,
+            });
+            void buildSignedPunchCoordPacket({
+              identity,
+              targetId: hostAuthorId,
+              sessionId,
+              endpointId: nativeEndpointIdRef.current ?? '',
+              directAddrs: localPunchAddrs,
+              phase: 'offer',
+            })
+              .then((coordPkt) =>
+                meshRef.current?.sendP2p({
+                  authorId: hostAuthorId,
+                  endpointId: hostEndpointId,
+                  relayUrl: hostRelayUrl,
+                  directAddrs: hostDirectAddrs,
+                  lane: 'control',
+                  packet: coordPkt,
+                }),
+              )
+              .catch(() => {});
+          }
+        };
+
         // v2 joins send no password-derived material: the host replies with a
         // signed SPAKE2 challenge and the code never leaves this device.
-        if (manualAddr && isTauriRuntime()) {
-          void meshRef.current?.sendUnicast(manualAddr, request);
+        const lanTargetAddr = manualAddr ?? p2pHint?.hostAddr ?? null;
+        if (lanTargetAddr && isTauriRuntime()) {
+          void meshRef.current?.sendUnicast(lanTargetAddr, request);
         }
         if (p2pHint?.endpointId && isTauriRuntime()) {
           const targetEndpointId = p2pHint.endpointId;
           const initialRelayUrl = p2pHint.relayUrl ?? null;
-          const lanFallbackAddrs = manualAddr ? sanitizeDirectSocketAddrs([manualAddr]) : [];
+          const lanFallbackAddrs = lanTargetAddr ? sanitizeDirectSocketAddrs([lanTargetAddr]) : [];
           const serverAddr = validateRendezvousServerHostPort(
             p2pHint.rendezvousServer ?? stateRef.current.rendezvousServer,
           );
@@ -6073,14 +6205,22 @@ export default function App() {
                 const usable =
                   ann &&
                   ann.endpointId === targetEndpointId &&
-                  ann.expiresAtMs > nowMs
+                  ann.expiresAtMs > nowMs &&
+                  (!cleanExpectedHostId || ann.authorId === cleanExpectedHostId)
                     ? ann
                     : null;
+                if (ann && cleanExpectedHostId && ann.authorId !== cleanExpectedHostId) {
+                  return;
+                }
                 const discoveredAddrs = usable ? sanitizeDirectSocketAddrs(usable.directAddrs) : [];
                 const directAddrs = Array.from(new Set([...lanFallbackAddrs, ...discoveredAddrs]));
                 const relayUrl = usable?.relayUrl ?? initialRelayUrl;
+                const resolvedAuthor = usable?.authorId ?? cleanExpectedHostId ?? 'join-host';
+                if (usable && cleanExpectedHostId) {
+                  tryPunchWithHost(usable.authorId, targetEndpointId, relayUrl, directAddrs);
+                }
                 return meshRef.current?.sendP2p({
-                  authorId: 'join-host',
+                  authorId: resolvedAuthor,
                   endpointId: targetEndpointId,
                   relayUrl,
                   directAddrs,
@@ -6090,7 +6230,7 @@ export default function App() {
               })
               .catch(() => {
                 void meshRef.current?.sendP2p({
-                  authorId: 'join-host',
+                  authorId: cleanExpectedHostId ?? 'join-host',
                   endpointId: targetEndpointId,
                   relayUrl: initialRelayUrl,
                   directAddrs: lanFallbackAddrs,
@@ -6100,7 +6240,7 @@ export default function App() {
               });
           } else {
             void meshRef.current?.sendP2p({
-              authorId: 'join-host',
+              authorId: cleanExpectedHostId ?? 'join-host',
               endpointId: targetEndpointId,
               relayUrl: initialRelayUrl,
               directAddrs: lanFallbackAddrs,
@@ -6109,25 +6249,44 @@ export default function App() {
             });
           }
         }
-        // No QR/invite hint: derive the blinded join-code tag and ask the
-        // rendezvous directory which endpoint is hosting this code, so a typed
-        // code can reach a host on a different network.
-        if (!manualAddr && !p2pHint?.endpointId && isTauriRuntime()) {
+        // Host DevChat ID (or typed code) cross-network lookup via rendezvous:
+        // prefer direct /v1/author/<hostId> lookup, falling back to blinded join-code tag lookup.
+        if (!p2pHint?.endpointId && isTauriRuntime()) {
           const serverAddr = validateRendezvousServerHostPort(
             p2pHint?.rendezvousServer ?? stateRef.current.rendezvousServer,
           );
           if (serverAddr) {
             void (async () => {
-              const codeTag = await deriveBlindedJoinCodeTag(canonicalCode);
-              const announcements = await lookupNativeRendezvousRoom(
-                serverAddr,
-                codeTag,
-                stateRef.current.rendezvousCustomCaPem,
-              );
-              const host = selectHostAnnouncement({
-                announcements,
-                selfAuthorId: identity.authorId,
-              });
+              let host: SignedPeerAnnouncement | null = null;
+              if (cleanExpectedHostId) {
+                const byAuthor = await lookupNativeRendezvousAuthor(
+                  serverAddr,
+                  cleanExpectedHostId,
+                  stateRef.current.rendezvousCustomCaPem,
+                );
+                if (
+                  byAuthor &&
+                  byAuthor.authorId === cleanExpectedHostId &&
+                  byAuthor.expiresAtMs > Date.now()
+                ) {
+                  host = byAuthor;
+                }
+              }
+              if (!host) {
+                const codeTag = await deriveBlindedJoinCodeTag(canonicalCode);
+                const announcements = await lookupNativeRendezvousRoom(
+                  serverAddr,
+                  codeTag,
+                  stateRef.current.rendezvousCustomCaPem,
+                );
+                const filtered = cleanExpectedHostId
+                  ? announcements.filter((a) => a.authorId === cleanExpectedHostId)
+                  : announcements;
+                host = selectHostAnnouncement({
+                  announcements: filtered,
+                  selfAuthorId: identity.authorId,
+                });
+              }
               if (!host) return;
               const cleanAddrs = sanitizeDirectSocketAddrs(host.directAddrs);
               peerP2pEndpointsRef.current[host.authorId] = {
@@ -6135,6 +6294,7 @@ export default function App() {
                 ...(host.relayUrl ? { relayUrl: host.relayUrl } : {}),
                 ...(cleanAddrs.length > 0 ? { directAddrs: cleanAddrs } : {}),
               };
+              tryPunchWithHost(host.authorId, host.endpointId, host.relayUrl ?? null, cleanAddrs);
               await meshRef.current?.sendP2p({
                 authorId: host.authorId,
                 endpointId: host.endpointId,

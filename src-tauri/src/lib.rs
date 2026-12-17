@@ -1982,6 +1982,21 @@ async fn lookup_rendezvous_peer(
 }
 
 #[tauri::command]
+async fn lookup_rendezvous_author(
+    server_addr: String,
+    author_id: String,
+    custom_ca_pem: Option<String>,
+) -> Result<Option<SignedPeerAnnouncement>, String> {
+    let clean_server = validate_rendezvous_server_input(&server_addr)?;
+    RendezvousClient::connect_configured(&clean_server, custom_ca_pem.as_deref())
+        .await
+        .map_err(|e| e.to_string())?
+        .lookup_peer_by_author(author_id.trim())
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn lookup_rendezvous_room(
     server_addr: String,
     room_tag: String,
@@ -2543,6 +2558,7 @@ pub fn run() {
             validate_localhost_share,
             announce_rendezvous,
             lookup_rendezvous_peer,
+            lookup_rendezvous_author,
             lookup_rendezvous_room,
             check_rendezvous_health,
             notify_network_changed,
