@@ -10,6 +10,7 @@ import {
   selectRoomsForRendezvousDiscovery,
   validateCustomCaPemInput,
   validateDirectSocketAddr,
+  validateRelayedSocketAddr,
   validateRendezvousServerHostPort,
 } from './rendezvous';
 import type { SignedPeerAnnouncement } from './tauriBridge';
@@ -191,6 +192,44 @@ describe('rendezvous - blinded tags, address sanitization, and peer directory se
     expect(dir.needsRefresh('peer-a', now + 140_000)).toBe(true);
     expect(dir.getCandidate('peer-a', now + 180_001)).toBeUndefined();
     expect(dir.pruneExpired(now + 180_001)).toBe(1);
+  });
+
+  it('keeps relayedAddr separate from directAddrs and rejects invalid relayed addresses', () => {
+    const dir = new PeerEndpointDirectory();
+    const now = 1_700_000_000_000;
+    expect(validateRelayedSocketAddr('198.51.100.20:49152')).toBe('198.51.100.20:49152');
+    expect(validateRelayedSocketAddr('192.168.1.20:49152')).toBeNull();
+    expect(validateRelayedSocketAddr('127.0.0.1:49152')).toBeNull();
+
+    const invalid = dir.upsertRendezvousAnnouncement({
+      announcement: makeAnnouncement({ relayedAddr: '192.168.1.20:49152' }),
+      nowMs: now,
+    });
+    expect(invalid).toEqual({ accepted: false, reason: 'invalid_relayed_addr' });
+
+    const ok = dir.upsertRendezvousAnnouncement({
+      announcement: makeAnnouncement({
+        directAddrs: ['192.168.1.50:41739'],
+        relayedAddr: '198.51.100.20:49152',
+      }),
+      nowMs: now,
+    });
+    expect(ok.accepted).toBe(true);
+    expect(ok.candidate?.directAddrs).toEqual(['192.168.1.50:41739']);
+    expect(ok.candidate?.relayedAddr).toBe('198.51.100.20:49152');
+
+    const cleared = dir.upsertRendezvousAnnouncement({
+      announcement: makeAnnouncement({
+        issuedAtMs: now + 10_000,
+        expiresAtMs: now + 180_000,
+        nonce: 'nonce-relay-cleared',
+        directAddrs: ['192.168.1.50:41739'],
+        relayedAddr: null,
+      }),
+      nowMs: now + 10_000,
+    });
+    expect(cleared.accepted).toBe(true);
+    expect(cleared.candidate?.relayedAddr).toBeUndefined();
   });
 
   it('merges hello directAddrs without clobbering existing candidates on empty updates', () => {

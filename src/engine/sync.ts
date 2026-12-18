@@ -1,4 +1,5 @@
 import { compareMessages, tickReceive } from './clock';
+import { recordRejectedReason } from './diagnostics';
 import { buildDataPacket, validateLanWirePacket } from './lanChannel';
 import { normalizeRoomMemberSlots } from './memberSlot';
 import {
@@ -256,7 +257,7 @@ export function recordDrop(
       next.droppedOther += 1;
       break;
   }
-  return next;
+  return recordRejectedReason(next, reason);
 }
 
 export interface IngestResult {

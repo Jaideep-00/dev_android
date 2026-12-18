@@ -16,9 +16,12 @@ pub use p2p::{
     IncomingP2pPacket, P2pError, RelayConfig, RelayConfigMode,
 };
 pub use peer_relay::{PeerRelayEnvelope, PeerRelayService, RelayDecision};
+
+#[cfg(feature = "quinn")]
+pub use devchat_quinn::QuinnTransport;
 pub use signaling::{
-    parse_rendezvous_endpoint, RendezvousClient, RendezvousDirectory, RendezvousEndpoint,
-    RendezvousServerHandle, SignalingError, SignedPeerAnnouncement,
+    load_tls_identity_from_pem, parse_rendezvous_endpoint, RendezvousClient, RendezvousDirectory,
+    RendezvousEndpoint, RendezvousServerHandle, SignalingError, SignedPeerAnnouncement,
 };
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};

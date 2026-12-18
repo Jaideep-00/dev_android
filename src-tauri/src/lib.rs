@@ -161,10 +161,31 @@ where
 
     for _ in 0..MAX_FLUSH_PER_PASS {
         let notice = {
-            let Ok(mut guard) = verifier.lock() else {
-                return true;
-            };
-            guard.pop_notice()
+            // Handle lock poisoning: if lock is poisoned, try to recover
+            match verifier.lock() {
+                Ok(mut guard) => {
+                    if guard.is_poisoned() {
+                        tracing::warn!("Verifier lock was poisoned, attempting recovery");
+                        let _ = guard.recover_from_poisoned();
+                    }
+                    if guard.is_shutting_down() {
+                        return true;
+                    }
+                    guard.pop_notice()
+                }
+                Err(poisoned) => {
+                    tracing::warn!("Verifier lock poisoned, attempting recovery: {:?}", poisoned);
+                    // Try to recover by creating a new guard from the poisoned mutex
+                    let mut guard = poisoned.into_inner();
+                    if guard.is_poisoned() {
+                        let _ = guard.recover_from_poisoned();
+                    }
+                    if guard.is_shutting_down() {
+                        return true;
+                    }
+                    guard.pop_notice()
+                }
+            }
         };
         let Some(evt) = notice else {
             break;
@@ -193,13 +214,24 @@ where
                 delivered_sync.remove(&(room_id.clone(), sender_id.clone()));
             }
             let overflow = {
-                let Ok(mut guard) = verifier.lock() else {
-                    if let Err(err) = record_fn(&evt) {
-                        eprintln!("[devchat] failed to persist un-emitted required notice: {err}");
+                // Handle lock poisoning for requeue
+                match verifier.lock() {
+                    Ok(mut guard) => {
+                        if guard.is_poisoned() {
+                            tracing::warn!("Verifier lock was poisoned during requeue, attempting recovery");
+                            let _ = guard.recover_from_poisoned();
+                        }
+                        guard.requeue_notice_front(evt).err()
                     }
-                    return true;
-                };
-                guard.requeue_notice_front(evt).err()
+                    Err(poisoned) => {
+                        tracing::warn!("Verifier lock poisoned during requeue, attempting recovery: {:?}", poisoned);
+                        let mut guard = poisoned.into_inner();
+                        if guard.is_poisoned() {
+                            let _ = guard.recover_from_poisoned();
+                        }
+                        guard.requeue_notice_front(evt).err()
+                    }
+                }
             };
             if let Some(overflow_evt) = overflow {
                 if let Err(err) = record_fn(&overflow_evt) {
@@ -252,17 +284,52 @@ where
 
     for _ in 0..MAX_FLUSH_PER_PASS {
         let next = {
-            let Ok(mut guard) = verifier.lock() else {
-                return true;
-            };
-            guard.queue.pop_one()
+            // Handle lock poisoning for queue pop
+            match verifier.lock() {
+                Ok(mut guard) => {
+                    if guard.is_poisoned() {
+                        tracing::warn!("Verifier lock was poisoned during queue pop, attempting recovery");
+                        let _ = guard.recover_from_poisoned();
+                    }
+                    if guard.is_shutting_down() {
+                        return true;
+                    }
+                    guard.queue.pop_one()
+                }
+                Err(poisoned) => {
+                    tracing::warn!("Verifier lock poisoned during queue pop, attempting recovery: {:?}", poisoned);
+                    let mut guard = poisoned.into_inner();
+                    if guard.is_poisoned() {
+                        let _ = guard.recover_from_poisoned();
+                    }
+                    if guard.is_shutting_down() {
+                        return true;
+                    }
+                    guard.queue.pop_one()
+                }
+            }
         };
         let Some((peer_id, byte_len, evt)) = next else {
             break;
         };
         if emit_fn(&evt).is_err() {
-            if let Ok(mut guard) = verifier.lock() {
-                let _ = guard.queue.requeue_front(&peer_id, byte_len, evt);
+            // Handle lock poisoning for requeue
+            match verifier.lock() {
+                Ok(mut guard) => {
+                    if guard.is_poisoned() {
+                        tracing::warn!("Verifier lock was poisoned during requeue after emit failure, attempting recovery");
+                        let _ = guard.recover_from_poisoned();
+                    }
+                    let _ = guard.queue.requeue_front(&peer_id, byte_len, evt);
+                }
+                Err(poisoned) => {
+                    tracing::warn!("Verifier lock poisoned during requeue after emit failure, attempting recovery: {:?}", poisoned);
+                    let mut guard = poisoned.into_inner();
+                    if guard.is_poisoned() {
+                        let _ = guard.recover_from_poisoned();
+                    }
+                    let _ = guard.queue.requeue_front(&peer_id, byte_len, evt);
+                }
             }
             return true;
         }
@@ -358,23 +425,57 @@ fn process_inbound_with_verifier(
     ctx: IngressContext,
 ) {
     let backend = StoreBackedReplaySpool(store);
-    let (persist_candidate, overflow_evt) = if let Ok(mut guard) = verifier.lock() {
-        let immediate = guard.verify_and_enqueue_bytes(packet_json.as_bytes(), &ctx, &backend);
-        if matches!(
-            immediate,
-            VerifiedEvent::UnknownSenderNeedsLogSync { .. } | VerifiedEvent::Rejected { .. }
-        ) {
-            let persist = if matches!(immediate, VerifiedEvent::UnknownSenderNeedsLogSync { .. }) {
-                Some(immediate.clone())
-            } else {
-                None
-            };
-            (persist, guard.push_notice(immediate).err())
-        } else {
-            (None, None)
+    let (persist_candidate, overflow_evt) = {
+        // Handle lock poisoning for inbound processing
+        match verifier.lock() {
+            Ok(mut guard) => {
+                if guard.is_poisoned() {
+                    tracing::warn!("Verifier lock was poisoned during inbound processing, attempting recovery");
+                    let _ = guard.recover_from_poisoned();
+                }
+                if guard.is_shutting_down() {
+                    return;
+                }
+                let immediate = guard.verify_and_enqueue_bytes(packet_json.as_bytes(), &ctx, &backend);
+                if matches!(
+                    immediate,
+                    VerifiedEvent::UnknownSenderNeedsLogSync { .. } | VerifiedEvent::Rejected { .. }
+                ) {
+                    let persist = if matches!(immediate, VerifiedEvent::UnknownSenderNeedsLogSync { .. }) {
+                        Some(immediate.clone())
+                    } else {
+                        None
+                    };
+                    (persist, guard.push_notice(immediate).err())
+                } else {
+                    (None, None)
+                }
+            }
+            Err(poisoned) => {
+                tracing::warn!("Verifier lock poisoned during inbound processing, attempting recovery: {:?}", poisoned);
+                let mut guard = poisoned.into_inner();
+                if guard.is_poisoned() {
+                    let _ = guard.recover_from_poisoned();
+                }
+                if guard.is_shutting_down() {
+                    return;
+                }
+                let immediate = guard.verify_and_enqueue_bytes(packet_json.as_bytes(), &ctx, &backend);
+                if matches!(
+                    immediate,
+                    VerifiedEvent::UnknownSenderNeedsLogSync { .. } | VerifiedEvent::Rejected { .. }
+                ) {
+                    let persist = if matches!(immediate, VerifiedEvent::UnknownSenderNeedsLogSync { .. }) {
+                        Some(immediate.clone())
+                    } else {
+                        None
+                    };
+                    (persist, guard.push_notice(immediate).err())
+                } else {
+                    (None, None)
+                }
+            }
         }
-    } else {
-        (None, None)
     };
     if let Some(evt) = persist_candidate.or(overflow_evt) {
         if let Err(err) = persist_required_notice_to_store(store, &evt) {
@@ -382,6 +483,55 @@ fn process_inbound_with_verifier(
         }
     }
     flush_verifier_events_to_app(app_handle, verifier, store);
+}
+
+/// Flushes all pending verifier events and shuts down the verifier gracefully.
+/// Should be called during application shutdown to ensure no events are lost.
+pub fn shutdown_verifier(
+    app_handle: &tauri::AppHandle,
+    verifier: &Arc<Mutex<IncomingVerifier>>,
+    store: &Arc<Mutex<Result<LocalStore, String>>>,
+) {
+    // Signal shutdown to verifier
+    {
+        match verifier.lock() {
+            Ok(mut guard) => {
+                guard.begin_shutdown();
+            }
+            Err(poisoned) => {
+                let mut guard = poisoned.into_inner();
+                guard.begin_shutdown();
+            }
+        }
+    }
+
+    // Flush all pending events with maximum retries
+    let mut attempts = 0;
+    const MAX_SHUTDOWN_ATTEMPTS: usize = 10;
+    while attempts < MAX_SHUTDOWN_ATTEMPTS {
+        let needs_retry = flush_verifier_events_with_emitter(verifier, store, |evt| {
+            app_handle
+                .emit("devchat://verified-event", evt)
+                .map_err(|e| e.to_string())
+        });
+        if !needs_retry {
+            break;
+        }
+        attempts += 1;
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+
+    // Final check - if there are still events, log a warning
+    if let Ok(guard) = verifier.lock() {
+        if guard.required_notice_len() > 0 || guard.diagnostic_notice_len() > 0 || guard.queue.len() > 0 {
+            tracing::warn!(
+                "Verifier shutdown with pending events: {} required notices, {} diagnostic notices, {} queued events",
+                guard.required_notice_len(),
+                guard.diagnostic_notice_len(),
+                guard.queue.len()
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1957,8 +2107,7 @@ async fn announce_rendezvous(
     );
     p2p_seed.zeroize();
     let ann = sign_res.map_err(|e| e.to_string())?;
-    RendezvousClient::connect_configured(&clean_server, custom_ca_pem.as_deref())
-        .await
+    RendezvousClient::from_endpoint_with_ca(&clean_server, custom_ca_pem.as_deref())
         .map_err(|e| e.to_string())?
         .announce(&ann)
         .await
@@ -1973,8 +2122,7 @@ async fn lookup_rendezvous_peer(
     custom_ca_pem: Option<String>,
 ) -> Result<Option<SignedPeerAnnouncement>, String> {
     let clean_server = validate_rendezvous_server_input(&server_addr)?;
-    RendezvousClient::connect_configured(&clean_server, custom_ca_pem.as_deref())
-        .await
+    RendezvousClient::from_endpoint_with_ca(&clean_server, custom_ca_pem.as_deref())
         .map_err(|e| e.to_string())?
         .lookup_peer(endpoint_id.trim())
         .await
@@ -1988,8 +2136,7 @@ async fn lookup_rendezvous_author(
     custom_ca_pem: Option<String>,
 ) -> Result<Option<SignedPeerAnnouncement>, String> {
     let clean_server = validate_rendezvous_server_input(&server_addr)?;
-    RendezvousClient::connect_configured(&clean_server, custom_ca_pem.as_deref())
-        .await
+    RendezvousClient::from_endpoint_with_ca(&clean_server, custom_ca_pem.as_deref())
         .map_err(|e| e.to_string())?
         .lookup_peer_by_author(author_id.trim())
         .await
@@ -2003,8 +2150,7 @@ async fn lookup_rendezvous_room(
     custom_ca_pem: Option<String>,
 ) -> Result<Vec<SignedPeerAnnouncement>, String> {
     let clean_server = validate_rendezvous_server_input(&server_addr)?;
-    RendezvousClient::connect_configured(&clean_server, custom_ca_pem.as_deref())
-        .await
+    RendezvousClient::from_endpoint_with_ca(&clean_server, custom_ca_pem.as_deref())
         .map_err(|e| e.to_string())?
         .lookup_room_tag(room_tag.trim())
         .await
@@ -2017,8 +2163,7 @@ async fn check_rendezvous_health(
     custom_ca_pem: Option<String>,
 ) -> Result<(), String> {
     let clean_server = validate_rendezvous_server_input(&server_addr)?;
-    RendezvousClient::connect_configured(&clean_server, custom_ca_pem.as_deref())
-        .await
+    RendezvousClient::from_endpoint_with_ca(&clean_server, custom_ca_pem.as_deref())
         .map_err(|e| e.to_string())?
         .healthcheck()
         .await
@@ -2572,8 +2717,14 @@ pub fn run() {
             show_android_notification,
             set_transfer_foreground_service
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running DevChat Windows desktop application");
+        .build(tauri::generate_context!())
+        .expect("error while building DevChat Windows desktop application")
+        .run(|app_handle, event| {
+            if let tauri::RunEvent::Exit = event {
+                let state = app_handle.state::<AppState>();
+                shutdown_verifier(app_handle, &state.verifier, &state.store);
+            }
+        });
 }
 
 #[cfg(test)]

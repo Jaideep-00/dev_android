@@ -156,6 +156,8 @@ export interface PeerP2pCandidate {
   authorId: string;
   endpointId: string;
   relayUrl?: string;
+  /** Separate TURN relayed transport address (never mixed into directAddrs). */
+  relayedAddr?: string;
   directAddrs: string[];
   roomIds: string[];
   source: 'hello' | 'invite' | 'rendezvous';
@@ -261,6 +263,19 @@ function classifyIpAndNormalize(raw: string): { normalized: string; isPublic: bo
 /** Validates a direct IPv4/IPv6 `ip:port` candidate, rejecting loopback, link-local, and low ports. */
 export function validateDirectSocketAddr(raw: string): string | null {
   return classifyIpAndNormalize(raw)?.normalized ?? null;
+}
+
+/**
+ * Validates a TURN relayed transport address. Relayed candidates must be
+ * publicly routable (TURN allocations are public), and are kept in a separate
+ * `relayedAddr` field so direct-address prioritization never treats a relay as
+ * a LAN candidate.
+ */
+export function validateRelayedSocketAddr(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const classified = classifyIpAndNormalize(raw);
+  if (!classified || !classified.isPublic) return null;
+  return classified.normalized;
 }
 
 /**
@@ -460,6 +475,10 @@ export class PeerEndpointDirectory {
     if (ann.relayUrl && !relayUrl) {
       return { accepted: false, reason: 'invalid_relay_url' };
     }
+    const relayedAddr = ann.relayedAddr ? validateRelayedSocketAddr(ann.relayedAddr) : undefined;
+    if (ann.relayedAddr && !relayedAddr) {
+      return { accepted: false, reason: 'invalid_relayed_addr' };
+    }
 
     this.pruneNonces(nowMs);
     const existing = this.peers.get(ann.authorId);
@@ -483,10 +502,9 @@ export class PeerEndpointDirectory {
       return { accepted: false, reason: 'replayed_nonce' };
     }
 
-    const directAddrs = sanitizeDirectSocketAddrs([
-      ...(Array.isArray(ann.directAddrs) ? ann.directAddrs : []),
-      ...(ann.relayedAddr ? [ann.relayedAddr] : []),
-    ]);
+    const directAddrs = sanitizeDirectSocketAddrs(
+      Array.isArray(ann.directAddrs) ? ann.directAddrs : [],
+    );
     const resolvedRoomIds: string[] = [];
     if (params.roomTagToRoomId && Array.isArray(ann.roomTags)) {
       for (const tag of ann.roomTags) {
@@ -498,10 +516,12 @@ export class PeerEndpointDirectory {
     const sameEndpoint = existing?.endpointId === endpointId;
     const mergedAddrs = directAddrs;
     const nextRelayUrl = relayUrl ?? (sameEndpoint ? existing?.relayUrl : undefined);
+    const nextRelayedAddr = relayedAddr;
     const changed =
       !existing ||
       !sameEndpoint ||
       existing.relayUrl !== nextRelayUrl ||
+      existing.relayedAddr !== nextRelayedAddr ||
       existing.directAddrs.length !== mergedAddrs.length ||
       existing.directAddrs.some((addr, idx) => addr !== mergedAddrs[idx]);
 
@@ -514,6 +534,7 @@ export class PeerEndpointDirectory {
       authorId: ann.authorId,
       endpointId,
       relayUrl: nextRelayUrl,
+      ...(nextRelayedAddr ? { relayedAddr: nextRelayedAddr } : {}),
       directAddrs: mergedAddrs,
       roomIds: Array.from(
         new Set([...(sameEndpoint ? existing?.roomIds ?? [] : []), ...resolvedRoomIds]),

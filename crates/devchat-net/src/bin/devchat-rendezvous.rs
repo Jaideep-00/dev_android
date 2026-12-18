@@ -1,104 +1,56 @@
-use devchat_net::RendezvousServerHandle;
-use std::env;
-use std::fs;
-use std::process;
+use devchat_net::{load_tls_identity_from_pem, RendezvousServerHandle};
+use std::net::SocketAddr;
 
-fn print_usage() {
-    eprintln!(
-        "Usage: devchat-rendezvous --bind <ip:port> [--tls-cert <cert.pem> --tls-key <key.pem> | --behind-tls-proxy]\n\
-         Environment alternatives:\n\
-           DEVCHAT_RENDEZVOUS_BIND=0.0.0.0:8787\n\
-           DEVCHAT_RENDEZVOUS_TLS_CERT=/path/to/fullchain.pem\n\
-           DEVCHAT_RENDEZVOUS_TLS_KEY=/path/to/privkey.pem\n\
-           DEVCHAT_RENDEZVOUS_BEHIND_PROXY=1 (only when terminated by Caddy/Nginx HTTPS)"
-    );
+fn arg_value(args: &[String], flag: &str) -> Option<String> {
+    args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
 }
 
 #[tokio::main]
-async fn main() {
-    let args: Vec<String> = env::args().skip(1).collect();
-    let mut bind_addr = env::var("DEVCHAT_RENDEZVOUS_BIND").unwrap_or_default();
-    let mut cert_path = env::var("DEVCHAT_RENDEZVOUS_TLS_CERT").ok();
-    let mut key_path = env::var("DEVCHAT_RENDEZVOUS_TLS_KEY").ok();
-    let mut behind_proxy = env::var("DEVCHAT_RENDEZVOUS_BEHIND_PROXY")
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false);
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args: Vec<String> = std::env::args().collect();
+    let bind = arg_value(&args, "--bind")
+        .or_else(|| std::env::var("DEVCHAT_RENDEZVOUS_BIND").ok())
+        .unwrap_or_else(|| "127.0.0.1:8443".to_string());
+    let tls_cert = arg_value(&args, "--tls-cert")
+        .or_else(|| std::env::var("DEVCHAT_RENDEZVOUS_TLS_CERT").ok());
+    let tls_key =
+        arg_value(&args, "--tls-key").or_else(|| std::env::var("DEVCHAT_RENDEZVOUS_TLS_KEY").ok());
+    let reverse_proxy_http = args.iter().any(|a| a == "--allow-reverse-proxy-http");
 
-    let mut idx = 0usize;
-    while idx < args.len() {
-        match args[idx].as_str() {
-            "--help" | "-h" => {
-                print_usage();
-                return;
-            }
-            "--bind" if idx + 1 < args.len() => {
-                bind_addr = args[idx + 1].clone();
-                idx += 2;
-            }
-            "--tls-cert" if idx + 1 < args.len() => {
-                cert_path = Some(args[idx + 1].clone());
-                idx += 2;
-            }
-            "--tls-key" if idx + 1 < args.len() => {
-                key_path = Some(args[idx + 1].clone());
-                idx += 2;
-            }
-            "--behind-tls-proxy" => {
-                behind_proxy = true;
-                idx += 1;
-            }
-            unknown => {
-                eprintln!("Unknown argument: {unknown}");
-                print_usage();
-                process::exit(2);
-            }
+    let handle = match (tls_cert, tls_key) {
+        (Some(cert_path), Some(key_path)) => {
+            let cert_pem = std::fs::read(&cert_path)?;
+            let key_pem = std::fs::read(&key_path)?;
+            let (chain, key) = load_tls_identity_from_pem(&cert_pem, &key_pem)?;
+            let srv = RendezvousServerHandle::start_tls(&bind, chain, key).await?;
+            eprintln!("DevChat TLS rendezvous listening on {}", srv.local_addr);
+            srv
         }
-    }
-
-    if bind_addr.trim().is_empty() {
-        bind_addr = if behind_proxy {
-            "127.0.0.1:8787".to_string()
-        } else {
-            "0.0.0.0:8443".to_string()
-        };
-    }
-
-    let handle = match (cert_path, key_path, behind_proxy) {
-        (Some(c), Some(k), _) => {
-            let cert_pem = fs::read_to_string(&c).unwrap_or_else(|e| {
-                eprintln!("Failed to read TLS cert {c}: {e}");
-                process::exit(1);
-            });
-            let key_pem = fs::read_to_string(&k).unwrap_or_else(|e| {
-                eprintln!("Failed to read TLS key {k}: {e}");
-                process::exit(1);
-            });
-            RendezvousServerHandle::start_tls(&bind_addr, &cert_pem, &key_pem)
-                .await
-                .unwrap_or_else(|e| {
-                    eprintln!("Failed to start TLS rendezvous server: {e}");
-                    process::exit(1);
-                })
-        }
-        (None, None, true) => RendezvousServerHandle::start(&bind_addr)
-            .await
-            .unwrap_or_else(|e| {
-                eprintln!("Failed to start proxy-backend rendezvous server: {e}");
-                process::exit(1);
-            }),
-        _ => {
+        (None, None) if reverse_proxy_http => {
+            let parsed: SocketAddr = bind.parse()?;
+            if !parsed.ip().is_loopback() {
+                return Err(
+                    "--allow-reverse-proxy-http requires a loopback --bind address; terminate TLS at nginx/Caddy or pass --tls-cert and --tls-key"
+                        .into(),
+                );
+            }
+            let srv = RendezvousServerHandle::start(&bind).await?;
             eprintln!(
-                "Refusing plaintext listener without --tls-cert/--tls-key or --behind-tls-proxy."
+                "DevChat reverse-proxy loopback HTTP rendezvous listening on {}",
+                srv.local_addr
             );
-            print_usage();
-            process::exit(2);
+            srv
+        }
+        _ => {
+            return Err(
+                "TLS is required: pass --tls-cert <cert.pem> --tls-key <key.pem> (or --allow-reverse-proxy-http with a loopback --bind behind a TLS reverse proxy)"
+                    .into(),
+            );
         }
     };
 
-    println!(
-        "DevChat rendezvous server listening on {} (ephemeral signed announcements only; zero message/key storage)",
-        handle.local_addr
-    );
-    let _ = tokio::signal::ctrl_c().await;
-    handle.shutdown();
+    tokio::signal::ctrl_c().await?;
+    let active = handle.active_peer_count().await;
+    eprintln!("Shutting down DevChat rendezvous ({active} active entries discarded)");
+    Ok(())
 }

@@ -41,6 +41,11 @@ import {
   type ResourceProfile,
 } from '../engine/transport';
 import { validateCustomCaPemInput } from '../engine/rendezvous';
+import {
+  formatTransportHealthStatus,
+  normalizeDiagnosticReason,
+  sanitizeDiagnosticsCounters,
+} from '../engine/diagnostics';
 import type {
   DiagnosticsCounters,
   DiscoveryStage,
@@ -227,6 +232,20 @@ export function DiagnosticsScreen({
   const securityAlertCount =
     diagnostics.droppedInvalidSignature + diagnostics.droppedRemovedAuthor;
 
+  // Always sanitize for display/export: fixed reason codes, hashed refs, bounded timeline.
+  const safeDiagnostics = sanitizeDiagnosticsCounters(diagnostics);
+  const safeRejectedReasons = Object.entries(safeDiagnostics.rejectedByReason ?? {})
+    .map(([reason, count]) => ({ reason: normalizeDiagnosticReason(reason), count }))
+    .filter((row) => row.count > 0)
+    .sort((a, b) => b.count - a.count);
+  const safeTimeline = safeDiagnostics.messageTimeline ?? [];
+  const ackAvgLatencyMs =
+    (safeDiagnostics.ackLatencySamples ?? 0) > 0
+      ? Math.round(
+          (safeDiagnostics.ackLatencyTotalMs ?? 0) / (safeDiagnostics.ackLatencySamples ?? 1),
+        )
+      : null;
+
   function scrollToSection(id: SecurityNavId) {
     setActiveNav(id);
     document.getElementById(`security-sec-${id}`)?.scrollIntoView({
@@ -308,7 +327,21 @@ export function DiagnosticsScreen({
       discoveryStage,
       peersSeen: peerRows.length,
       simNet,
-      securityCounters: diagnostics,
+      securityCounters: safeDiagnostics,
+      transportHealth: {
+        turn: formatTransportHealthStatus(safeDiagnostics.turnStatus),
+        stun: formatTransportHealthStatus(safeDiagnostics.stunStatus),
+        lastErrorCode: safeDiagnostics.lastTransportErrorCode
+          ? normalizeDiagnosticReason(safeDiagnostics.lastTransportErrorCode)
+          : null,
+      },
+      simulatedNetwork: {
+        allPeersOffline,
+        discoveryStage,
+        autoReplyEnabled: simNet.autoReplyEnabled,
+        dropRatePercent: simNet.dropRatePercent,
+      },
+      pipelineTimeline: safeTimeline,
       roomDiscoveryTokens: rooms.map((r) => ({
         roomIdPrefix: r.roomId.slice(0, 8),
         epoch: r.currentEpoch,
@@ -1068,6 +1101,241 @@ export function DiagnosticsScreen({
                   </div>
                 </div>
               ))}
+            </div>
+          </section>
+
+          {/* Cross-network message delivery pipeline */}
+          <section
+            id="security-sec-pipeline"
+            className="p-4 rounded-[12px] border space-y-4"
+            style={{ backgroundColor: 'var(--surface)', borderColor: 'var(--border)' }}
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-start gap-2">
+                <Radio className="w-4 h-4 mt-0.5" style={{ color: 'var(--muted)' }} />
+                <div>
+                  <h2 className="text-sm font-semibold m-0">Message delivery pipeline</h2>
+                  <p className="text-[11px] m-0 mt-0.5" style={{ color: 'var(--muted)' }}>
+                    Counts, fixed reason codes and short hashed references only. No message text,
+                    keys, credentials or network addresses are recorded.
+                  </p>
+                </div>
+              </div>
+              <span
+                className="px-2.5 py-1 rounded-[6px] border text-[11px] font-medium shrink-0"
+                style={{
+                  backgroundColor: 'var(--bg)',
+                  borderColor: allPeersOffline ? 'var(--warning)' : 'var(--border)',
+                  color: allPeersOffline ? 'var(--warning)' : 'var(--muted)',
+                }}
+              >
+                {allPeersOffline ? 'Simulated offline' : 'Live'} · {discoveryStage}
+              </span>
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
+              {[
+                { label: 'Send attempts', value: safeDiagnostics.sendAttempts ?? 0, color: 'var(--text)' },
+                {
+                  label: 'Transport errors',
+                  value: safeDiagnostics.sendTransportErrors ?? 0,
+                  color: (safeDiagnostics.sendTransportErrors ?? 0) > 0 ? 'var(--warning)' : 'var(--text)',
+                },
+                { label: 'P2P dials', value: safeDiagnostics.p2pDials ?? 0, color: 'var(--text)' },
+                { label: 'P2P delivered', value: safeDiagnostics.p2pDelivered ?? 0, color: 'var(--text)' },
+                {
+                  label: 'P2P failed',
+                  value: safeDiagnostics.p2pFailed ?? 0,
+                  color: (safeDiagnostics.p2pFailed ?? 0) > 0 ? 'var(--warning)' : 'var(--text)',
+                },
+                { label: 'P2P timeouts', value: safeDiagnostics.p2pTimeouts ?? 0, color: 'var(--text)' },
+                { label: 'Control queued', value: safeDiagnostics.p2pQueued ?? 0, color: 'var(--text)' },
+                {
+                  label: 'Control queue full',
+                  value: safeDiagnostics.p2pQueueFull ?? 0,
+                  color: (safeDiagnostics.p2pQueueFull ?? 0) > 0 ? 'var(--warning)' : 'var(--text)',
+                },
+                { label: 'ACK sent', value: safeDiagnostics.ackSent ?? 0, color: 'var(--text)' },
+                {
+                  label: 'ACK send failed',
+                  value: safeDiagnostics.ackSendFailed ?? 0,
+                  color: (safeDiagnostics.ackSendFailed ?? 0) > 0 ? 'var(--warning)' : 'var(--text)',
+                },
+                { label: 'ACK received', value: safeDiagnostics.ackReceived ?? 0, color: 'var(--text)' },
+                { label: 'ACK validated', value: safeDiagnostics.ackValidated ?? 0, color: 'var(--text)' },
+                {
+                  label: 'ACK rejected',
+                  value: safeDiagnostics.ackRejected ?? 0,
+                  color: (safeDiagnostics.ackRejected ?? 0) > 0 ? 'var(--warning)' : 'var(--text)',
+                },
+                {
+                  label: 'ACK avg latency',
+                  value: ackAvgLatencyMs === null ? 'n/a' : `${ackAvgLatencyMs}ms`,
+                  color: 'var(--text)',
+                },
+                { label: 'Spool deferred', value: safeDiagnostics.spoolDeferred ?? 0, color: 'var(--text)' },
+                {
+                  label: 'Spool overflow',
+                  value: safeDiagnostics.spoolDeferredOverflow ?? 0,
+                  color: (safeDiagnostics.spoolDeferredOverflow ?? 0) > 0 ? 'var(--warning)' : 'var(--text)',
+                },
+                {
+                  label: 'Spool unreadable',
+                  value: safeDiagnostics.spoolPageUnreadable ?? 0,
+                  color: (safeDiagnostics.spoolPageUnreadable ?? 0) > 0 ? 'var(--warning)' : 'var(--text)',
+                },
+                { label: 'Spool recovered', value: safeDiagnostics.spoolRecovered ?? 0, color: 'var(--text)' },
+                { label: 'Spool acked', value: safeDiagnostics.spoolAcked ?? 0, color: 'var(--text)' },
+                { label: 'Outbox pending', value: safeDiagnostics.outboxPending ?? 0, color: 'var(--text)' },
+                {
+                  label: 'Outbox failed',
+                  value: safeDiagnostics.outboxFailed ?? 0,
+                  color: (safeDiagnostics.outboxFailed ?? 0) > 0 ? 'var(--warning)' : 'var(--text)',
+                },
+                { label: 'ACK intents pending', value: safeDiagnostics.ackIntentsPending ?? 0, color: 'var(--text)' },
+                {
+                  label: 'ACK intents failed',
+                  value: safeDiagnostics.ackIntentsFailed ?? 0,
+                  color: (safeDiagnostics.ackIntentsFailed ?? 0) > 0 ? 'var(--warning)' : 'var(--text)',
+                },
+                { label: 'Network changes', value: safeDiagnostics.networkChangeEvents ?? 0, color: 'var(--text)' },
+                { label: 'Poll changes', value: safeDiagnostics.networkPollDetectedChanges ?? 0, color: 'var(--text)' },
+              ].map((stat) => (
+                <div
+                  key={stat.label}
+                  className="p-3 rounded-[10px] border space-y-1"
+                  style={{ backgroundColor: 'var(--bg)', borderColor: 'var(--border)' }}
+                >
+                  <div
+                    className="text-[18px] font-semibold font-mono tabular-nums"
+                    style={{ color: stat.color }}
+                  >
+                    {stat.value}
+                  </div>
+                  <div className="text-[11px]" style={{ color: 'var(--muted)' }}>
+                    {stat.label}
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 text-xs">
+              <div
+                className="p-3 rounded-[10px] border space-y-1.5"
+                style={{ backgroundColor: 'var(--bg)', borderColor: 'var(--border)' }}
+              >
+                <div className="font-semibold">Transport health (fixed codes)</div>
+                <div className="flex justify-between gap-2">
+                  <span style={{ color: 'var(--muted)' }}>TURN / Relay</span>
+                  <span className="font-mono">{formatTransportHealthStatus(safeDiagnostics.turnStatus)}</span>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <span style={{ color: 'var(--muted)' }}>STUN / Candidates</span>
+                  <span className="font-mono">{formatTransportHealthStatus(safeDiagnostics.stunStatus)}</span>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <span style={{ color: 'var(--muted)' }}>Relay config errors</span>
+                  <span className="font-mono tabular-nums">{safeDiagnostics.relayConfigErrors ?? 0}</span>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <span style={{ color: 'var(--muted)' }}>Last transport error code</span>
+                  <span className="font-mono">
+                    {safeDiagnostics.lastTransportErrorCode
+                      ? normalizeDiagnosticReason(safeDiagnostics.lastTransportErrorCode)
+                      : 'none'}
+                  </span>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <span style={{ color: 'var(--muted)' }}>Rendezvous announce</span>
+                  <span className="font-mono tabular-nums">
+                    {safeDiagnostics.rendezvousAnnounceSuccesses ?? 0}/
+                    {safeDiagnostics.rendezvousAnnounceAttempts ?? 0} ok (
+                    {safeDiagnostics.rendezvousAnnounceFailures ?? 0} failed)
+                  </span>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <span style={{ color: 'var(--muted)' }}>Rendezvous lookup</span>
+                  <span className="font-mono tabular-nums">
+                    {safeDiagnostics.rendezvousLookupHits ?? 0}/
+                    {safeDiagnostics.rendezvousLookupAttempts ?? 0} hit (
+                    {safeDiagnostics.rendezvousLookupFailures ?? 0} failed)
+                  </span>
+                </div>
+              </div>
+
+              <div
+                className="p-3 rounded-[10px] border space-y-1.5"
+                style={{ backgroundColor: 'var(--bg)', borderColor: 'var(--border)' }}
+              >
+                <div className="font-semibold">Rejections by normalized reason</div>
+                {safeRejectedReasons.length === 0 ? (
+                  <div style={{ color: 'var(--muted)' }}>No rejected packets recorded.</div>
+                ) : (
+                  <div className="flex flex-wrap gap-1.5">
+                    {safeRejectedReasons.map((row) => (
+                      <span
+                        key={row.reason}
+                        className="px-2 py-0.5 rounded-[6px] border font-mono text-[11px]"
+                        style={{
+                          borderColor: 'var(--border)',
+                          color: row.reason === 'other' ? 'var(--warning)' : 'var(--text)',
+                        }}
+                      >
+                        {row.reason}: {row.count}
+                      </span>
+                    ))}
+                  </div>
+                )}
+                <div className="text-[11px]" style={{ color: 'var(--muted)' }}>
+                  Simulated network: drop {simNet.dropRatePercent}% · auto-reply{' '}
+                  {simNet.autoReplyEnabled ? 'on' : 'off'} · timeline dropped{' '}
+                  {safeDiagnostics.timelineDropped ?? 0}
+                </div>
+              </div>
+            </div>
+
+            <div
+              className="p-3 rounded-[10px] border space-y-1.5"
+              style={{ backgroundColor: 'var(--bg)', borderColor: 'var(--border)' }}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-semibold text-xs">Recent pipeline timeline</span>
+                <span className="text-[11px]" style={{ color: 'var(--muted)' }}>
+                  {safeTimeline.length} event(s) (bounded)
+                </span>
+              </div>
+              {safeTimeline.length === 0 ? (
+                <div className="text-[11px]" style={{ color: 'var(--muted)' }}>
+                  No pipeline events yet.
+                </div>
+              ) : (
+                <div className="max-h-[260px] overflow-y-auto space-y-1">
+                  {[...safeTimeline]
+                    .slice(-25)
+                    .reverse()
+                    .map((evt, idx) => (
+                      <div
+                        key={`${evt.atMs}-${evt.stage}-${idx}`}
+                        className="flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[11px] border-b last:border-b-0 pb-1"
+                        style={{ borderColor: 'var(--border)' }}
+                      >
+                        <span style={{ color: 'var(--muted)' }}>
+                          {new Date(evt.atMs).toLocaleTimeString()}
+                        </span>
+                        <span style={{ color: 'var(--accent-text)' }}>{evt.stage}</span>
+                        {evt.direction && <span style={{ color: 'var(--muted)' }}>{evt.direction}</span>}
+                        {evt.pathKind && <span>{evt.pathKind}</span>}
+                        {evt.lane && <span style={{ color: 'var(--muted)' }}>lane:{evt.lane}</span>}
+                        {evt.reason && <span style={{ color: 'var(--warning)' }}>{evt.reason}</span>}
+                        {evt.durationMs !== undefined && <span>{evt.durationMs}ms</span>}
+                        {evt.count !== undefined && <span>n={evt.count}</span>}
+                        {evt.messageRef && <span style={{ color: 'var(--muted)' }}>msg:{evt.messageRef}</span>}
+                        {evt.roomRef && <span style={{ color: 'var(--muted)' }}>room:{evt.roomRef}</span>}
+                        {evt.peerRef && <span style={{ color: 'var(--muted)' }}>peer:{evt.peerRef}</span>}
+                      </div>
+                    ))}
+                </div>
+              )}
             </div>
           </section>
 

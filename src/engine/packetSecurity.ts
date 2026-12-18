@@ -44,21 +44,6 @@ export interface PacketGuardOptions {
   deferReplayCommit?: boolean;
 }
 
-export function extractSourceIp(sourceAddr?: string): string | null {
-  if (typeof sourceAddr !== 'string') return null;
-  const trimmed = sourceAddr.trim();
-  if (!trimmed) return null;
-  // IPv6 bracketed `[::1]:port`
-  const v6 = /^\[([^\]]+)\]:\d+$/.exec(trimmed);
-  if (v6) return v6[1];
-  // IPv4 `192.168.1.42:41739`
-  const lastColon = trimmed.lastIndexOf(':');
-  if (lastColon > 0 && trimmed.indexOf(':') === lastColon) {
-    return trimmed.slice(0, lastColon);
-  }
-  return trimmed;
-}
-
 /** Normalizes source IP for rate-limiting keys. Handles IPv4, IPv6, and IPv4-mapped IPv6. */
 export function normalizeSourceIp(sourceIp: string | null): string {
   if (!sourceIp) return 'unknown';
@@ -83,6 +68,21 @@ export function normalizeSourceIp(sourceIp: string | null): string {
   } catch {}
   // Fallback: sanitize
   return sourceIp.replace(/[\[\]:]/g, '_');
+}
+
+export function extractSourceIp(sourceAddr?: string): string | null {
+  if (typeof sourceAddr !== 'string') return null;
+  const trimmed = sourceAddr.trim();
+  if (!trimmed) return null;
+  // IPv6 bracketed `[::1]:port`
+  const v6 = /^\[([^\]]+)\]:\d+$/.exec(trimmed);
+  if (v6) return v6[1];
+  // IPv4 `192.168.1.42:41739`
+  const lastColon = trimmed.lastIndexOf(':');
+  if (lastColon > 0 && trimmed.indexOf(':') === lastColon) {
+    return trimmed.slice(0, lastColon);
+  }
+  return trimmed;
 }
 
 /**
@@ -324,10 +324,14 @@ export class NetworkPacketGuard {
     sourceAddr?: string,
   ): boolean {
     const sourceIp = extractSourceIp(sourceAddr);
-    const normalizedIp = normalizeSourceIp(sourceIp);
-    // Always rate-limit by normalized source IP for unauthenticated packets.
-    // Authenticated rate limiting (by verified author ID) happens after signature verification in the verifier.
-    const bucketKey = `ip:${normalizedIp}`;
+    // When OS source IP is available on UDP transport, track join requests by source IP
+    // too so spoofing arbitrary senderId fields cannot bypass limits or starve other peers.
+    // Normalize the source IP to handle IPv4, IPv6, and IPv4-mapped IPv6 consistently.
+    const normalizedIp = sourceIp ? normalizeSourceIp(sourceIp) : null;
+    const bucketKey =
+      (pkt.type === 'join_request' || pkt.type === 'punch_coord') && normalizedIp
+        ? `ip:${normalizedIp}`
+        : pkt.senderId;
     const state = this.getOrCreateSender(bucketKey, nowMs);
 
     const isFileBulkPacket =

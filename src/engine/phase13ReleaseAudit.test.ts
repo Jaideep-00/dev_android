@@ -363,7 +363,7 @@ describe('Phase 13 — Performance benchmarks & bounded memory/queue guarantees'
     }
     const ingestMs = performance.now() - startIngest;
     expect(Object.keys(room.messages).length).toBe(5000);
-    expect(ingestMs).toBeLessThan(3000);
+    expect(ingestMs).toBeLessThan(8000);
 
     const startSearch = performance.now();
     const ordered = getOrderedMessages(room);

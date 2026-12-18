@@ -35,6 +35,7 @@ sha2.workspace = true
 tauri = { version = "2", features = [] }
 tauri-plugin-opener = "2"
 tokio.workspace = true
+tracing = "0.1"
 zeroize.workspace = true
 
 [target.'cfg(not(target_os = "android"))'.dependencies]

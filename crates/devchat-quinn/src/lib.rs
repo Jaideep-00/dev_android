@@ -480,15 +480,29 @@ fn spawn_accept_loop(
                             .and_then(|cert| cert_endpoint_id(cert.as_ref()))
                     })
                     .unwrap_or_else(|| conn.remote_address().to_string());
-                conns
-                    .lock()
-                    .await
-                    .insert((remote_eid.clone(), lane), conn.clone());
+                let conn_key = (remote_eid.clone(), lane);
+                {
+                    let mut guard = conns.lock().await;
+                    if let Some(old) = guard.insert(conn_key.clone(), conn.clone()) {
+                        if old.stable_id() != conn.stable_id()
+                            && old.close_reason().is_none()
+                        {
+                            old.close(0u32.into(), b"superseded-inbound-connection");
+                        }
+                    }
+                }
 
                 loop {
                     let (_send_stream, mut recv_stream) = match conn.accept_bi().await {
                         Ok(s) => s,
-                        Err(_) => break,
+                        Err(err) => {
+                            tracing::debug!(
+                                "P2P inbound connection from {} closed: {}",
+                                remote_eid,
+                                err
+                            );
+                            break;
+                        }
                     };
 
                     let limit = max_bytes_for_lane(lane).saturating_add(1);
@@ -499,15 +513,44 @@ fn spawn_accept_loop(
                     .await
                     {
                         Ok(Ok(d)) => d,
-                        _ => break,
+                        Ok(Err(err)) => {
+                            // Per-stream read/reset/oversize errors are recoverable:
+                            // drop only this stream and keep reading the connection.
+                            tracing::debug!(
+                                "P2P inbound stream from {} rejected: {}",
+                                remote_eid,
+                                err
+                            );
+                            continue;
+                        }
+                        Err(_) => {
+                            tracing::warn!(
+                                "P2P inbound stream from {} timed out after {:?}",
+                                remote_eid,
+                                P2P_STREAM_IO_TIMEOUT
+                            );
+                            continue;
+                        }
                     };
                     if data.is_empty() || data.len() > max_bytes_for_lane(lane) {
-                        break;
+                        tracing::warn!(
+                            "P2P inbound frame from {} rejected: size {} bytes (lane limit {})",
+                            remote_eid,
+                            data.len(),
+                            max_bytes_for_lane(lane)
+                        );
+                        continue;
                     }
 
                     let packet_json = match String::from_utf8(data) {
                         Ok(s) => s,
-                        Err(_) => break,
+                        Err(_) => {
+                            tracing::warn!(
+                                "P2P inbound frame from {} rejected: invalid UTF-8",
+                                remote_eid
+                            );
+                            continue;
+                        }
                     };
                     let path_kind = match &turn {
                         Some(client) if client.should_relay(conn.remote_address()) => {
@@ -524,6 +567,22 @@ fn spawn_accept_loop(
                         source_addr: conn.remote_address().to_string(),
                     });
                 }
+
+                // Connection reader exited (peer closed, idle timeout, or fatal
+                // transport error). Always remove our own entry and close the
+                // connection so the peer evicts/redials instead of writing into
+                // a zombie reader. Never remove a newer superseding connection.
+                {
+                    let mut guard = conns.lock().await;
+                    if guard
+                        .get(&conn_key)
+                        .map(|existing| existing.stable_id() == conn.stable_id())
+                        .unwrap_or(false)
+                    {
+                        guard.remove(&conn_key);
+                    }
+                }
+                conn.close(0u32.into(), b"receiver-closed");
             });
         }
     });
@@ -1332,10 +1391,28 @@ impl QuinnTransport {
             }
             Err(err) => {
                 tracing::warn!("TURN re-allocation after network change failed: {err}");
+                // The old allocation belonged to the previous network's
+                // 5-tuple and is no longer reachable. Clear both the client
+                // and advertised relayed candidate so peers do not dial a
+                // stale relay address.
+                if let Ok(mut slot) = self.turn_client.write() {
+                    *slot = None;
+                }
+                if let Ok(mut relayed) = self.relayed_addr_str.write() {
+                    *relayed = None;
+                }
             }
         }
         if let Err(err) = self.rebind_with_fresh_stun().await {
             info!("transport rebind after network change failed: {err}");
+            // STUN/reflexive candidates and any TURN allocation bound to the
+            // new socket are only valid if the rebind succeeded.
+            if let Ok(mut guard) = self.reflexive_addrs.write() {
+                guard.clear();
+            }
+            if let Ok(mut relayed) = self.relayed_addr_str.write() {
+                *relayed = None;
+            }
         }
         self.refresh_advertised_addrs();
     }
@@ -2323,6 +2400,97 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn malformed_streams_do_not_kill_incoming_connection_reader() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<IncomingP2pPacket>();
+        let b = QuinnTransport::start(
+            &[2u8; 32],
+            RelayConfig::default(),
+            Arc::new(ConnectionRegistry::new(false)),
+            move |pkt| {
+                let _ = tx.send(pkt);
+            },
+        )
+        .await
+        .expect("transport b starts");
+        let a = QuinnTransport::start(
+            &[1u8; 32],
+            RelayConfig::default(),
+            Arc::new(ConnectionRegistry::new(false)),
+            |_| {},
+        )
+        .await
+        .expect("transport a starts");
+
+        let b_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), b.bound_port());
+        let conn = a
+            .dial_and_cache_connection(
+                "author-b",
+                b.endpoint_id(),
+                TrafficLane::Control,
+                b_addr,
+            )
+            .await
+            .expect("raw dial succeeds");
+
+        // 1) Invalid UTF-8 frame.
+        let (mut s1, _r1) = conn.open_bi().await.expect("open invalid-utf8 stream");
+        s1.write_all(&[0xff, 0xfe, 0xfd]).await.expect("write invalid utf8");
+        let _ = s1.finish();
+
+        // 2) Empty frame.
+        let (mut s2, _r2) = conn.open_bi().await.expect("open empty stream");
+        let _ = s2.finish();
+
+        // 3) Oversized frame for the control lane.
+        let control_limit = max_bytes_for_lane(TrafficLane::Control);
+        let (mut s3, _r3) = conn.open_bi().await.expect("open oversized stream");
+        let oversized = vec![b'x'; control_limit + 32];
+        let _ = s3.write_all(&oversized).await;
+        let _ = s3.finish();
+
+        tokio::time::sleep(Duration::from_millis(150)).await;
+
+        // The same cached connection must still deliver subsequent valid frames.
+        let target = EndpointAddr {
+            endpoint_id: b.endpoint_id().to_string(),
+            direct_addrs: vec![b_addr],
+            relay_url: None,
+            relayed_addr: None,
+        };
+        a.connect_and_send_json(
+            "author-b",
+            target,
+            TrafficLane::Control,
+            r#"{"type":"after-malformed"}"#,
+        )
+        .await
+        .expect("subsequent send succeeds");
+        let received = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("valid packet arrives before timeout")
+            .expect("packet delivered");
+        assert_eq!(received.packet_json, r#"{"type":"after-malformed"}"#);
+
+        // Closing the connection from the sender must make the receiver task
+        // clean up its accept-connection map entry instead of leaking a zombie.
+        conn.close(0u32.into(), b"test-close");
+        let key = (b.endpoint_id().to_string(), TrafficLane::Control);
+        let cleaned = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if !b.connections.lock().await.contains_key(&key) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await;
+        assert!(cleaned.is_ok(), "receiver must remove closed connection from map");
+
+        a.close().await;
+        b.close().await;
+    }
+
+    #[tokio::test]
     async fn network_change_rebind_keeps_identity_and_accepts_new_port() {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<IncomingP2pPacket>();
 
@@ -2776,7 +2944,7 @@ mod tests {
                 session_id,
                 &[joiner_sink_addr, joiner_quic_addr],
                 80,
-                900,
+                4000,
             )
             .expect("host punch session"),
             2

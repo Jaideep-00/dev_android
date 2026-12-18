@@ -11,6 +11,14 @@ export const PENDING_CONTROL_MAX_ATTEMPTS = MAX_AUTO_RETRY_ATTEMPTS;
 /** Maximum entries resumed by one flush pass. */
 export const MAX_PENDING_CONTROL_BATCH = 8;
 
+/** State of a pending control entry. */
+export type PendingControlState = 
+  | 'waiting_for_hint'
+  | 'waiting_for_retry'
+  | 'sending'
+  | 'expired'
+  | 'failed';
+
 export interface PendingControlEntry {
   key: string;
   targetId: AuthorId;
@@ -18,6 +26,12 @@ export interface PendingControlEntry {
   enqueuedAtMs: number;
   attempts: number;
   nextAttemptAtMs: number;
+  /** Current state of this entry. */
+  state: PendingControlState;
+  /** Last error message for diagnostics. */
+  lastError?: string;
+  /** Whether we've requested hint discovery for this entry. */
+  hintDiscoveryRequested: boolean;
 }
 
 /**
@@ -57,6 +71,8 @@ export class PendingControlQueue {
       // Same logical message (e.g. a refreshed `have` summary): keep the retry
       // budget but carry the newest payload so peers do not receive stale state.
       existing.packet = packet;
+      existing.state = 'waiting_for_retry';
+      existing.lastError = undefined;
       return existing;
     }
 
@@ -75,6 +91,8 @@ export class PendingControlQueue {
       enqueuedAtMs: nowMs,
       attempts: 0,
       nextAttemptAtMs: nowMs,
+      state: 'waiting_for_hint',
+      hintDiscoveryRequested: false,
     };
     this.entries.set(key, entry);
     return entry;
@@ -86,6 +104,7 @@ export class PendingControlQueue {
     const due: PendingControlEntry[] = [];
     for (const entry of this.entries.values()) {
       if (entry.attempts >= PENDING_CONTROL_MAX_ATTEMPTS) continue;
+      if (entry.state === 'expired' || entry.state === 'failed') continue;
       if (entry.nextAttemptAtMs > nowMs) continue;
       due.push(entry);
     }
@@ -97,22 +116,26 @@ export class PendingControlQueue {
     let earliest: number | null = null;
     for (const entry of this.entries.values()) {
       if (entry.attempts >= PENDING_CONTROL_MAX_ATTEMPTS) continue;
+      if (entry.state === 'expired' || entry.state === 'failed') continue;
       if (earliest === null || entry.nextAttemptAtMs < earliest) earliest = entry.nextAttemptAtMs;
     }
     return earliest;
   }
 
   /** Counts an attempt and drops the entry once the bounded retry budget is spent. */
-  markAttempt(key: string, nowMs: number = Date.now()): void {
+  markAttempt(key: string, nowMs: number = Date.now(), error?: string): void {
     const entry = this.entries.get(key);
     if (!entry) return;
     const attempts = entry.attempts + 1;
     if (attempts >= PENDING_CONTROL_MAX_ATTEMPTS) {
-      this.entries.delete(key);
+      entry.state = 'failed';
+      entry.lastError = error;
       return;
     }
     entry.attempts = attempts;
     entry.nextAttemptAtMs = nowMs + computeRetryDelayMs(attempts);
+    entry.state = 'waiting_for_retry';
+    if (error) entry.lastError = error;
   }
 
   /**
@@ -124,6 +147,29 @@ export class PendingControlQueue {
     const entry = this.entries.get(key);
     if (!entry) return;
     entry.nextAttemptAtMs = Math.max(entry.nextAttemptAtMs, nowMs + Math.max(0, delayMs));
+    entry.state = 'waiting_for_hint';
+  }
+
+  /** Marks an entry as waiting for hint discovery. */
+  markWaitingForHint(key: string): void {
+    const entry = this.entries.get(key);
+    if (!entry) return;
+    entry.state = 'waiting_for_hint';
+    entry.nextAttemptAtMs = Date.now() + 5_000; // Check again soon
+  }
+
+  /** Marks an entry as sending. */
+  markSending(key: string): void {
+    const entry = this.entries.get(key);
+    if (!entry) return;
+    entry.state = 'sending';
+  }
+
+  /** Marks hint discovery as requested for an entry. */
+  setHintDiscoveryRequested(key: string): void {
+    const entry = this.entries.get(key);
+    if (!entry) return;
+    entry.hintDiscoveryRequested = true;
   }
 
   /** Drops entries past their TTL; safe to call when sending is paused. */
@@ -147,12 +193,40 @@ export class PendingControlQueue {
     return removed;
   }
 
+  /** Gets all entries with their current state for diagnostics. */
+  getAllEntries(): PendingControlEntry[] {
+    return Array.from(this.entries.values());
+  }
+
+  /** Gets count of entries by state. */
+  getStateCounts(): Record<PendingControlState, number> {
+    const counts: Record<PendingControlState, number> = {
+      waiting_for_hint: 0,
+      waiting_for_retry: 0,
+      sending: 0,
+      expired: 0,
+      failed: 0,
+    };
+    for (const entry of this.entries.values()) {
+      counts[entry.state]++;
+    }
+    return counts;
+  }
+
   size(): number {
-    return this.entries.size;
+    let count = 0;
+    for (const entry of this.entries.values()) {
+      if (entry.state !== 'expired' && entry.state !== 'failed') count++;
+    }
+    return count;
   }
 
   targets(): AuthorId[] {
-    return Array.from(new Set(Array.from(this.entries.values()).map((entry) => entry.targetId)));
+    return Array.from(new Set(
+      Array.from(this.entries.values())
+        .filter(e => e.state !== 'expired' && e.state !== 'failed')
+        .map((entry) => entry.targetId)
+    ));
   }
 
   clear(): void {
@@ -162,7 +236,9 @@ export class PendingControlQueue {
   private prune(nowMs: number): void {
     for (const [key, entry] of this.entries.entries()) {
       if (nowMs - entry.enqueuedAtMs >= PENDING_CONTROL_TTL_MS) {
-        this.entries.delete(key);
+        entry.state = 'expired';
+        // Don't delete immediately - keep for diagnostics for a short time
+        // but don't retry expired entries
       }
     }
   }

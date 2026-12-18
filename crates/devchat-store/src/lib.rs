@@ -543,6 +543,10 @@ impl LocalStore {
             "DELETE FROM pending_sync_notices WHERE room_id = ?1",
             params![room_id],
         )?;
+        self.conn.execute(
+            "DELETE FROM quarantined_replay_markers WHERE room_id = ?1",
+            params![room_id],
+        )?;
         self.fts_conn.execute(
             "DELETE FROM messages_fts WHERE room_id = ?1",
             params![room_id],
@@ -551,19 +555,36 @@ impl LocalStore {
     }
 
     pub fn clear_workspace(&self) -> Result<(), StoreError> {
-        self.conn.execute_batch(
-            r#"
-            DELETE FROM workspace_state;
-            DELETE FROM protected_message_index;
-            DELETE FROM verified_message_spool;
-            DELETE FROM seen_message_ids;
-            DELETE FROM quarantined_replay_markers;
-            DELETE FROM pending_sync_notices;
-            PRAGMA wal_checkpoint(TRUNCATE);
-            VACUUM;
-            "#,
-        )?;
+        // Clear every workspace-scoped table atomically. Only after the commit
+        // do we scrub free pages/WAL and clear the in-memory search index, so a
+        // failure can never leave a half-cleared workspace behind.
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        let clear_res = (|| -> Result<(), StoreError> {
+            for stmt in [
+                "DELETE FROM workspace_state",
+                "DELETE FROM protected_message_index",
+                "DELETE FROM verified_message_spool",
+                "DELETE FROM seen_message_ids",
+                "DELETE FROM quarantined_replay_markers",
+                "DELETE FROM pending_sync_notices",
+                "DELETE FROM store_meta",
+            ] {
+                self.conn.execute(stmt, [])?;
+            }
+            Ok(())
+        })();
+        match clear_res {
+            Ok(()) => {
+                self.conn.execute_batch("COMMIT")?;
+            }
+            Err(err) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                return Err(err);
+            }
+        }
         self.fts_conn.execute_batch("DELETE FROM messages_fts;")?;
+        self.conn
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM;")?;
         Ok(())
     }
 
@@ -1958,5 +1979,140 @@ mod tests {
         assert!(store.ack_pending_sync_notice("room-1", "alice").unwrap());
         let remaining = store.load_pending_sync_notices(10).unwrap();
         assert_eq!(remaining, vec![("room-1".to_string(), "bob".to_string())]);
+    }
+
+    fn open_test_store() -> LocalStore {
+        LocalStore::open_in_memory_with_vault(test_vault()).unwrap()
+    }
+
+    fn insert_quarantine_marker(
+        store: &LocalStore,
+        room_id: &str,
+        sender_id: &str,
+        message_id: &str,
+    ) {
+        let dedup_key = format!("{room_id}:{sender_id}:{message_id}");
+        store
+            .conn
+            .execute(
+                "INSERT INTO quarantined_replay_markers (dedup_key, room_id, sender_id, message_id, first_seen_ms, status, reason, quarantined_at_ms) VALUES (?1, ?2, ?3, ?4, 1000, 'quarantined', 'test_marker', 1000)",
+                params![dedup_key, room_id, sender_id, message_id],
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn delete_room_messages_clears_quarantine_seen_spool_index_and_notices() {
+        let store = open_test_store();
+        store
+            .index_message("a:1", "room-a", "Alice", "room-a needle body")
+            .unwrap();
+        store
+            .index_message("b:1", "room-b", "Bob", "room-b needle body")
+            .unwrap();
+        assert!(store
+            .record_seen_and_spool_verified_message("spool-a", "room-a", "a:1", "alice", "{}", 1000)
+            .unwrap());
+        assert!(store
+            .record_seen_and_spool_verified_message("spool-b", "room-b", "b:1", "bob", "{}", 1001)
+            .unwrap());
+        assert!(store
+            .record_pending_sync_notice("room-a", "alice", 1000)
+            .unwrap());
+        assert!(store
+            .record_pending_sync_notice("room-b", "bob", 1001)
+            .unwrap());
+        insert_quarantine_marker(&store, "room-a", "alice", "a:1");
+        insert_quarantine_marker(&store, "room-b", "bob", "b:1");
+
+        store.delete_room_messages("room-a").unwrap();
+
+        assert_eq!(store.quarantined_replay_marker_count(None).unwrap(), 1);
+        let room_a_markers: i64 = store
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM quarantined_replay_markers WHERE room_id = ?1",
+                params!["room-a"],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(room_a_markers, 0);
+        assert!(!store.has_seen_message("room-a", "alice", "a:1").unwrap());
+        assert!(store.has_seen_message("room-b", "bob", "b:1").unwrap());
+        assert!(store
+            .search_room_fts("room-a", "needle", 10)
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            store.search_room_fts("room-b", "needle", 10).unwrap().len(),
+            1
+        );
+        assert_eq!(
+            store.load_pending_sync_notices(10).unwrap(),
+            vec![("room-b".to_string(), "bob".to_string())]
+        );
+        let spooled = store.load_spooled_messages(10).unwrap();
+        assert_eq!(spooled.len(), 1);
+        assert_eq!(spooled[0].spool_id, "spool-b");
+    }
+
+    #[test]
+    fn clear_workspace_empties_every_table_including_quarantine_and_search_index() {
+        let store = open_test_store();
+        store
+            .save_workspace_json(r#"{"theme":"dark"}"#, 1_700_000_000_000)
+            .unwrap();
+        store
+            .index_message("a:1", "room-a", "Alice", "clear workspace needle body")
+            .unwrap();
+        store
+            .index_message("b:1", "room-b", "Bob", "clear workspace needle other")
+            .unwrap();
+        assert!(store
+            .record_seen_and_spool_verified_message("spool-a", "room-a", "a:1", "alice", "{}", 1000)
+            .unwrap());
+        assert!(store
+            .record_seen_and_spool_verified_message("spool-b", "room-b", "b:1", "bob", "{}", 1001)
+            .unwrap());
+        assert!(store
+            .record_pending_sync_notice("room-a", "alice", 1000)
+            .unwrap());
+        assert!(store
+            .record_pending_sync_notice("room-b", "bob", 1001)
+            .unwrap());
+        insert_quarantine_marker(&store, "room-a", "alice", "a:1");
+        insert_quarantine_marker(&store, "room-b", "bob", "b:1");
+
+        store.clear_workspace().unwrap();
+
+        assert!(store.load_workspace_json().unwrap().is_none());
+        assert_eq!(store.quarantined_replay_marker_count(None).unwrap(), 0);
+        assert!(store.load_pending_sync_notices(10).unwrap().is_empty());
+        assert!(store.load_spooled_messages(10).unwrap().is_empty());
+        assert!(store
+            .search_room_fts("room-a", "needle", 10)
+            .unwrap()
+            .is_empty());
+        assert!(store
+            .search_room_fts("room-b", "needle", 10)
+            .unwrap()
+            .is_empty());
+        assert!(!store.has_seen_message("room-a", "alice", "a:1").unwrap());
+        assert!(!store.has_seen_message("room-b", "bob", "b:1").unwrap());
+        for table in [
+            "workspace_state",
+            "protected_message_index",
+            "verified_message_spool",
+            "seen_message_ids",
+            "quarantined_replay_markers",
+            "pending_sync_notices",
+            "store_meta",
+        ] {
+            let count: i64 = store
+                .conn
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(count, 0, "table {table} should be empty after clear_workspace");
+        }
     }
 }

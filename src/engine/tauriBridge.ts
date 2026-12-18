@@ -411,6 +411,7 @@ export async function sendNativeP2pPacket(params: {
   authorId: string;
   endpointId: string;
   directAddrs?: string[];
+  relayedAddr?: string | null;
   relayUrl?: string | null;
   lane: TrafficLane;
   packet: unknown;
@@ -432,6 +433,7 @@ export async function sendNativeP2pPacket(params: {
       authorId: params.authorId,
       endpointId: params.endpointId,
       directAddrs: params.directAddrs ?? [],
+      relayedAddr: params.relayedAddr ?? null,
       relayUrl: params.relayUrl ?? null,
       lane: params.lane,
       packetJson,
@@ -555,6 +557,7 @@ export type VerifiedRustEvent =
   | ({ kind: 'message' } & VerifiedRustMessage)
   | ({ kind: 'control' } & VerifiedRustControlEvent)
   | { kind: 'unknown_sender_needs_log_sync'; roomId: string; senderId: string }
+  | { kind: 'room_snapshot_pending'; roomId: string; senderId: string }
   | { kind: 'rejected'; reason: string; roomId?: string | null; senderId?: string | null };
 
 export interface SpooledVerifiedRecord {
@@ -967,6 +970,20 @@ export async function subscribeNativeNetworkChanged(
         directAddrs: event.payload?.directAddrs,
         relayUrls: event.payload?.relayUrls,
       });
+    });
+  } catch {
+    return null;
+  }
+}
+
+/** Subscribes to Android lifecycle events (foreground/background). */
+export async function subscribeNativeLifecycle(
+  onLifecycle: (payload: { state: 'foreground' | 'background' }) => void,
+): Promise<UnlistenFn | null> {
+  if (!isTauriRuntime()) return null;
+  try {
+    return await listen<{ state: 'foreground' | 'background' }>('devchat://lifecycle', (event) => {
+      onLifecycle({ state: event.payload?.state ?? 'foreground' });
     });
   } catch {
     return null;

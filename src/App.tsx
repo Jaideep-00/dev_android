@@ -91,10 +91,21 @@ import {
   applyMessageAckToRoom,
   applySendOutcomeToRoom,
   buildMessageAckPacket,
+  createOutboxMessage,
   getMessagesDueForRetry,
+  getOutboxDueForRetry,
+  loadOutbox,
   markMessageDeliveryPending,
+  OUTBOX_STORAGE_KEY,
   prepareDataPacketForSend,
+  DURABLE_ACK_INTENT_STORAGE_KEY,
+  clearPerAccountOutboxStorage,
+  pruneOutbox,
+  removeAckedFromOutbox,
+  rearmOutboxOnConnectivity,
   requeueUnackedMessagesOnReconnect,
+  saveOutbox,
+  updateOutboxAfterSend,
   verifyMessageAckPacket,
 } from './engine/delivery';
 import {
@@ -103,10 +114,12 @@ import {
   buildCollabEventPacket,
   buildDataPacket,
   isValidGitHubRepoUrl,
+  type CombinedSendResult,
   type IncomingPacketMeta,
   type LanSendResult,
   type LanWireCollabEvent,
   type LanWirePacket,
+  type P2pTargetResult,
   wireMessageToMessage,
 } from './engine/lanChannel';
 import {
@@ -208,6 +221,18 @@ import {
   INITIAL_DIAGNOSTICS,
 } from './engine/seed';
 import {
+  appendDiagnosticTimeline,
+  applyDiagnosticDelta,
+  deriveStunStatus,
+  deriveTurnStatus,
+  incrementDiagnostics,
+  normalizeDiagnosticReason,
+  recordRejectedReason,
+  sanitizeDiagnosticsCounters,
+  updateDiagnosticFields,
+  type DiagnosticTimelineInput,
+} from './engine/diagnostics';
+import {
   ackNativeSpooledMessage,
   announceNativeRendezvous,
   checkNativeRendezvousHealth,
@@ -235,6 +260,7 @@ import {
   saveNativeWorkspaceResult,
   setNativeResourceProfile,
   subscribeCliFileOffers,
+  subscribeNativeLifecycle,
   subscribeNativeNetworkChanged,
   subscribeNativeP2pStatus,
   syncNativePeerRelayMembers,
@@ -262,7 +288,7 @@ import {
   PUNCH_COORD_DEFAULT_DELAY_MS,
   PUNCH_COORD_DEFAULT_DURATION_MS,
 } from './engine/punchCoordination';
-import { PendingControlQueue } from './engine/pendingControl';
+import { PendingControlQueue, type PendingControlState } from './engine/pendingControl';
 import {
   PeerEndpointDirectory,
   RENDEZVOUS_DEFAULT_TTL_MS,
@@ -347,7 +373,9 @@ import {
   type AuthorId,
   type DiagnosticsCounters,
   type DiscoveryStage,
+  type DurableAckIntent,
   type Epoch,
+  type OutboxMessage,
   type LocalIdentity,
   type Member,
   type Message,
@@ -359,6 +387,7 @@ import {
   type RoomData,
   type RoomId,
   type SecretScanPreferences,
+  type Sequence,
   type SharedCollaborationOp,
   type SimNetSettings,
   type SyncDotState,
@@ -395,7 +424,15 @@ interface PersistedWorkspace {
 interface PeerEndpointHint {
   endpointId: string;
   relayUrl?: string;
+  relayedAddr?: string;
   directAddrs?: string[];
+}
+
+function hasDialableP2pHint(hint: PeerEndpointHint | undefined): boolean {
+  return Boolean(
+    hint?.endpointId &&
+      ((hint.directAddrs?.length ?? 0) > 0 || Boolean(hint.relayedAddr)),
+  );
 }
 
 const CODE_LANGUAGES = [
@@ -537,9 +574,10 @@ export default function App() {
             me.authorId,
             created.packet,
           );
-          if (!sendRes.ok) {
+          const lanRes = sendRes.lan;
+          if (!lanRes.ok && !sendRes.p2pAnyDelivered) {
             setComposerNotice(
-              `Saved pin/task change locally, but LAN broadcast failed (${sendRes.error}); peers will catch up on reconnect.`,
+              `Saved pin/task change locally, but LAN broadcast failed (${lanRes.error}); peers will catch up on reconnect.`,
             );
           } else if (getConnectedPeerCount(baseRoom, me.authorId) > 0) {
             pulseSync(roomId);
@@ -833,6 +871,115 @@ export default function App() {
   const spooledBootCursorRef = useRef<SpoolSweepCursor>({ afterMs: null, afterSpoolId: null });
   const spooledRetryCountRef = useRef<number>(0);
   const [spoolRecoveryTick, setSpoolRecoveryTick] = useState<number>(0);
+
+  /** Durable ACK intent constants. */
+  const DURABLE_ACK_INTENT_KEY = DURABLE_ACK_INTENT_STORAGE_KEY;
+  const DURABLE_ACK_MAX_ATTEMPTS = 10;
+  const DURABLE_ACK_BASE_RETRY_MS = 5_000;
+  const DURABLE_ACK_MAX_RETRY_MS = 60_000;
+  const DURABLE_ACK_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
+
+  const [durableAckIntents, setDurableAckIntents] = useState<DurableAckIntent[]>(() => {
+    try {
+      const raw = typeof localStorage !== 'undefined' ? localStorage.getItem(DURABLE_ACK_INTENT_KEY) : null;
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          return parsed.filter((v): v is DurableAckIntent =>
+            v && typeof v.key === 'string' && typeof v.roomId === 'string' && typeof v.messageId === 'string'
+          );
+        }
+      }
+    } catch {
+      // ignore storage failures
+    }
+    return [];
+  });
+  const durableAckIntentsRef = useRef<DurableAckIntent[]>(durableAckIntents);
+  durableAckIntentsRef.current = durableAckIntents;
+
+  /** Persistent outbox state. */
+  const [outbox, setOutbox] = useState<OutboxMessage[]>(() => loadOutbox());
+  const outboxRef = useRef<OutboxMessage[]>(outbox);
+  outboxRef.current = outbox;
+
+  /** Tracks last outbound send time per message for ACK latency telemetry. */
+  const messageSentAtRef = useRef<Map<string, number>>(new Map());
+
+  /** Save outbox to localStorage and refresh outbox health counters. */
+  const persistOutbox = useCallback((newOutbox: OutboxMessage[]) => {
+    outboxRef.current = newOutbox;
+    setOutbox(newOutbox);
+    saveOutbox(newOutbox);
+    const now = Date.now();
+    let pending = 0;
+    let failed = 0;
+    for (const msg of newOutbox) {
+      if (msg.attempts >= msg.maxAttempts || now - msg.createdAtMs >= msg.ttlMs) failed += 1;
+      else pending += 1;
+    }
+    setDiagnostics((d) => ({ ...d, outboxPending: pending, outboxFailed: failed }));
+  }, []);
+
+  /** Record a local send attempt timestamp for ACK latency telemetry. */
+  const noteMessageSent = useCallback((messageId: string, atMs: number) => {
+    const map = messageSentAtRef.current;
+    map.set(messageId, atMs);
+    if (map.size > 256) {
+      const oldest = map.keys().next();
+      if (!oldest.done) map.delete(oldest.value);
+    }
+  }, []);
+
+  /**
+   * Record a P2P dial result without exposing peer addresses or raw error text.
+   * Counters track attempted/delivered/failed/timeout dials; the bounded
+   * timeline gets one privacy-safe event with the normalized path/reason.
+   */
+  const recordP2pSendOutcome = useCallback(
+    (
+      peerId: string,
+      res: { ok: boolean; error?: string; transports?: { nativeP2p?: string } },
+      lane: string = 'control',
+    ) => {
+      const pathKind = res.ok ? res.transports?.nativeP2p : undefined;
+      const reason = res.ok ? undefined : normalizeDiagnosticReason(res.error);
+      const timedOut = !res.ok && /timeout|timed out|deadline/i.test(res.error ?? '');
+      setDiagnostics((d) => {
+        let next = incrementDiagnostics(
+          d,
+          res.ok
+            ? { p2pDelivered: 1 }
+            : { p2pFailed: 1, ...(timedOut ? { p2pTimeouts: 1 } : {}) },
+        );
+        if (!res.ok) {
+          next = updateDiagnosticFields(next, { lastTransportErrorCode: res.error });
+        }
+        return appendDiagnosticTimeline(next, {
+          stage: 'p2p_dial',
+          direction: 'out',
+          peerRef: peerId,
+          lane,
+          ...(pathKind ? { pathKind } : {}),
+          ...(reason ? { reason } : {}),
+        });
+      });
+    },
+    [],
+  );
+
+  // Seed truthful outbox health counters from any outbox persisted across restart.
+  useEffect(() => {
+    const now = Date.now();
+    const total = outboxRef.current.length;
+    const failed = outboxRef.current.filter(
+      (m) => m.attempts >= m.maxAttempts || now - m.createdAtMs >= m.ttlMs,
+    ).length;
+    if (total > 0) {
+      setDiagnostics((d) => ({ ...d, outboxPending: total - failed, outboxFailed: failed }));
+    }
+  }, []);
+
   const logEndRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
@@ -1055,7 +1202,31 @@ export default function App() {
           };
           setRelayConfigState(restoredRelay);
           if (isTauriRuntime() && restoredRelay.mode !== 'default_public') {
-            void configureNativeP2pRelay(restoredRelay);
+            void configureNativeP2pRelay(restoredRelay)
+              .then((eid) => {
+                setDiagnostics((d) => {
+                  let next = updateDiagnosticFields(d, {
+                    lastTransportErrorCode: eid ? null : 'config_invalid',
+                  });
+                  if (!eid) next = incrementDiagnostics(next, { relayConfigErrors: 1 });
+                  return appendDiagnosticTimeline(next, {
+                    stage: 'relay_config',
+                    direction: 'local',
+                    reason: eid ? 'configured' : 'relay_config_invalid',
+                    relayUrlConfigured:
+                      restoredRelay.mode === 'default_public' || restoredRelay.customRelayUrls.length > 0,
+                  });
+                });
+              })
+              .catch(() => {
+                setDiagnostics((d) =>
+                  appendDiagnosticTimeline(incrementDiagnostics(d, { relayConfigErrors: 1 }), {
+                    stage: 'relay_config',
+                    direction: 'local',
+                    reason: 'config_invalid',
+                  }),
+                );
+              });
           }
           const restoredRendezvous =
             validateRendezvousServerHostPort(reconciled.workspace.rendezvousServer ?? '') ??
@@ -1075,7 +1246,10 @@ export default function App() {
               Object.keys(reconciledRooms)[0] ??
               null,
           );
-          setDiagnostics(reconciled.workspace.diagnostics ?? INITIAL_DIAGNOSTICS);
+          setDiagnostics({
+            ...INITIAL_DIAGNOSTICS,
+            ...sanitizeDiagnosticsCounters(reconciled.workspace.diagnostics),
+          });
           if (reconciled.recoveredPendingCount > 0 || reconciled.preservedFailedCount > 0) {
             setComposerNotice(
               `Restored ${reconciled.recoveredPendingCount} pending (auto-retrying) and ${reconciled.preservedFailedCount} failed message(s) across restart.`,
@@ -1166,6 +1340,7 @@ export default function App() {
     const endpointId = dirEntry?.endpointId ?? cached?.endpointId;
     if (!endpointId) return undefined;
     const relayUrl = dirEntry?.relayUrl ?? cached?.relayUrl;
+    const relayedAddr = dirEntry?.relayedAddr ?? cached?.relayedAddr;
     const directAddrs = sanitizeDirectSocketAddrs([
       ...(dirEntry?.directAddrs ?? []),
       ...(cached?.directAddrs ?? []),
@@ -1173,6 +1348,7 @@ export default function App() {
     return {
       endpointId,
       ...(relayUrl ? { relayUrl } : {}),
+      ...(relayedAddr ? { relayedAddr } : {}),
       ...(directAddrs.length > 0 ? { directAddrs } : {}),
     };
   }, []);
@@ -1183,7 +1359,9 @@ export default function App() {
     async (authorId: AuthorId): Promise<PeerEndpointHint | undefined> => {
       const current = getP2pHintForPeer(authorId);
       if (!isTauriRuntime() || !current?.endpointId) return current;
-      if (sanitizeDirectSocketAddrs(current.directAddrs).length > 0) return current;
+      if (sanitizeDirectSocketAddrs(current.directAddrs).length > 0 || current.relayedAddr) {
+        return current;
+      }
       const now = Date.now();
       if ((peerHintRefreshAtRef.current[authorId] ?? 0) + PEER_HINT_REFRESH_INTERVAL_MS > now) {
         return current;
@@ -1213,6 +1391,9 @@ export default function App() {
       peerP2pEndpointsRef.current[authorId] = {
         endpointId: upserted.candidate.endpointId,
         ...(upserted.candidate.relayUrl ? { relayUrl: upserted.candidate.relayUrl } : {}),
+        ...(upserted.candidate.relayedAddr
+          ? { relayedAddr: upserted.candidate.relayedAddr }
+          : {}),
         ...(upserted.candidate.directAddrs.length > 0
           ? { directAddrs: upserted.candidate.directAddrs }
           : {}),
@@ -1244,29 +1425,34 @@ export default function App() {
     let needsHintDiscovery = false;
     await Promise.all(
       due.map(async (entry) => {
+        pendingControlQueueRef.current.markSending(entry.key);
         const hinted = await refreshPeerP2pHint(entry.targetId);
         const directAddrs = sanitizeDirectSocketAddrs(hinted?.directAddrs);
-        if (!hinted?.endpointId || directAddrs.length === 0) {
+        if (!hinted?.endpointId || (directAddrs.length === 0 && !hinted.relayedAddr)) {
           needsHintDiscovery = true;
           // No hint/address means no dial was attempted; defer instead of
           // spending retry budget so a slow rendezvous reply still gets a
           // fair chance.
-          pendingControlQueueRef.current.defer(entry.key, Date.now());
+          pendingControlQueueRef.current.markWaitingForHint(entry.key);
+          pendingControlQueueRef.current.setHintDiscoveryRequested(entry.key);
           return;
         }
+        setDiagnostics((d) => incrementDiagnostics(d, { p2pDials: 1 }));
         const res = await mesh.sendP2p({
           authorId: entry.targetId,
           endpointId: hinted.endpointId,
           relayUrl: hinted.relayUrl ?? null,
+          relayedAddr: hinted.relayedAddr ?? null,
           directAddrs,
           lane: 'control',
           packet: entry.packet,
         });
+        recordP2pSendOutcome(entry.targetId, res, 'control');
         if (res.ok) {
           delivered += 1;
           pendingControlQueueRef.current.remove(entry.key);
         } else {
-          pendingControlQueueRef.current.markAttempt(entry.key, Date.now());
+          pendingControlQueueRef.current.markAttempt(entry.key, Date.now(), res.error);
         }
       }),
     );
@@ -1279,7 +1465,7 @@ export default function App() {
       schedulePendingControlFlushRef.current(Math.max(500, nextDueAtMs - Date.now()));
     }
     return delivered;
-  }, [refreshPeerP2pHint]);
+  }, [recordP2pSendOutcome, refreshPeerP2pHint]);
 
   schedulePendingControlFlushRef.current = (delayMs = 2_000) => {
     if (pendingControlFlushTimerRef.current !== null) return;
@@ -1315,13 +1501,14 @@ export default function App() {
         return { ok: false, reason: 'transport_error', error: 'no peer hint' };
       }
       const directAddrs = sanitizeDirectSocketAddrs(hint.directAddrs);
-      if (directAddrs.length === 0) {
-        return { ok: false, reason: 'transport_error', error: 'no direct addrs' };
+      if (directAddrs.length === 0 && !hint.relayedAddr) {
+        return { ok: false, reason: 'transport_error', error: 'no dialable addrs' };
       }
       return mesh.sendP2p({
         authorId: targetId,
         endpointId: hint.endpointId,
         relayUrl: hint.relayUrl ?? null,
+        relayedAddr: hint.relayedAddr ?? null,
         directAddrs,
         lane: 'control',
         packet,
@@ -1332,7 +1519,33 @@ export default function App() {
 
   const queuePendingControl = useCallback((packet: LanWirePacket, targetId: AuthorId): boolean => {
     const entry = pendingControlQueueRef.current.enqueue(packet, targetId, Date.now());
-    if (!entry) return false;
+    if (!entry) {
+      setDiagnostics((d) =>
+        appendDiagnosticTimeline(
+          incrementDiagnostics(d, { p2pQueueFull: 1 }),
+          {
+            stage: 'control_queue_full',
+            direction: 'out',
+            peerRef: targetId,
+            lane: 'control',
+            reason: 'queue_full',
+          },
+        ),
+      );
+      return false;
+    }
+    setDiagnostics((d) =>
+      appendDiagnosticTimeline(
+        incrementDiagnostics(d, { p2pQueued: 1 }),
+        {
+          stage: 'p2p_queued',
+          direction: 'out',
+          peerRef: targetId,
+          lane: 'control',
+          reason: 'queued',
+        },
+      ),
+    );
     schedulePendingControlFlushRef.current();
     return true;
   }, []);
@@ -1367,7 +1580,7 @@ export default function App() {
         if (!relayHint?.endpointId) continue;
 
         const directAddrs = sanitizeDirectSocketAddrs(relayHint.directAddrs);
-        if (directAddrs.length === 0) continue;
+        if (directAddrs.length === 0 && !relayHint.relayedAddr) continue;
 
         const unsigned = {
           version: 1,
@@ -1390,14 +1603,17 @@ export default function App() {
             ...unsigned,
             signatureHex,
           };
+          setDiagnostics((d) => incrementDiagnostics(d, { p2pDials: 1 }));
           const res = await mesh.sendP2p({
             authorId: relayPeer.id,
             endpointId: relayHint.endpointId,
             relayUrl: relayHint.relayUrl ?? null,
+            relayedAddr: relayHint.relayedAddr ?? null,
             directAddrs,
             lane: 'control',
             packet: relayPacket,
           });
+          recordP2pSendOutcome(relayPeer.id, res, 'relay');
           if (res.ok) {
             // Track the frame so the relay's signed receipt can be matched to
             // this origin. Acceptance is NOT delivery: the message stays in
@@ -1419,7 +1635,7 @@ export default function App() {
       
       return { ok: false, error: 'All relay candidates failed' };
     },
-    [getP2pHintForPeer, identity],
+    [getP2pHintForPeer, identity, recordP2pSendOutcome],
   );
 
   const fanoutControlP2p = useCallback(
@@ -1434,13 +1650,15 @@ export default function App() {
       pending: number;
       relayed: number;
       lastPathKind?: TransportPathKind;
+      /** Per-target P2P results for truthful reporting. */
+      targetResults: { targetId: string; ok: boolean; pathKind?: TransportPathKind; error?: string; queued: boolean }[];
     }> => {
       if (!isTauriRuntime() || stateRef.current.allPeersOffline) {
-        return { attempted: 0, delivered: 0, pending: 0, relayed: 0 };
+        return { attempted: 0, delivered: 0, pending: 0, relayed: 0, targetResults: [] };
       }
       const selfId = stateRef.current.identity?.authorId;
       if (!selfId) {
-        return { attempted: 0, delivered: 0, pending: 0, relayed: 0 };
+        return { attempted: 0, delivered: 0, pending: 0, relayed: 0, targetResults: [] };
       }
       const uniqueTargets = Array.from(new Set(targets)).filter(
         (id) => id !== excludePeerId && id !== selfId,
@@ -1453,10 +1671,6 @@ export default function App() {
       // Without a rendezvous directory a missing hint can never be filled, so
       // hold-on-to-it queueing would only collect dead entries. LAN delivery
       // (the preferred path) still happens in that configuration.
-      const canDiscoverHints = Boolean(
-        validateRendezvousServerHostPort(stateRef.current.rendezvousServer),
-      );
-      
       // Relay only through members of the room this packet belongs to. Control
       // packets such as `hello` carry no room, so fall back to a room with
       // active remote members.
@@ -1472,40 +1686,64 @@ export default function App() {
             (r) => Object.values(r.members).some((m) => m.id !== selfId && m.status === 'active'),
           );
       
+      // Check if rendezvous is configured for hint discovery.
+      const canDiscoverHints = Boolean(
+        validateRendezvousServerHostPort(stateRef.current.rendezvousServer),
+      );
+      
+      const targetResults: { targetId: string; ok: boolean; pathKind?: TransportPathKind; error?: string; queued: boolean }[] = [];
       await Promise.all(
         uniqueTargets.map(async (peerId) => {
           let hint = getP2pHintForPeer(peerId);
           if (!hint?.endpointId) {
-            if (!canDiscoverHints) return;
             // Never drop a control packet because the hint has not arrived yet:
             // keep it queued and ask discovery to fill in the gap.
-            if (queuePendingControl(packet, peerId)) pending += 1;
+            if (queuePendingControl(packet, peerId)) {
+              pending += 1;
+              targetResults.push({ targetId: peerId, ok: false, queued: true, error: 'no hint' });
+              if (canDiscoverHints) {
+                requestPeerHintDiscoveryRef.current();
+              }
+            }
             return;
           }
-          if (sanitizeDirectSocketAddrs(hint.directAddrs).length === 0) {
+          if (
+            sanitizeDirectSocketAddrs(hint.directAddrs).length === 0 &&
+            !hint.relayedAddr
+          ) {
             hint = (await refreshPeerP2pHint(peerId)) ?? hint;
           }
           const directAddrs = sanitizeDirectSocketAddrs(hint.directAddrs);
-          if (directAddrs.length === 0) {
+          if (directAddrs.length === 0 && !hint.relayedAddr) {
             // Endpoint known but nothing dialable yet: hold the packet instead
             // of letting the transport reject it immediately.
-            if (canDiscoverHints && queuePendingControl(packet, peerId)) pending += 1;
+            if (queuePendingControl(packet, peerId)) {
+              pending += 1;
+              targetResults.push({ targetId: peerId, ok: false, queued: true, error: 'no dialable addrs' });
+              if (canDiscoverHints) {
+                requestPeerHintDiscoveryRef.current();
+              }
+            }
             return;
           }
           attempted += 1;
+          setDiagnostics((d) => incrementDiagnostics(d, { p2pDials: 1 }));
           const res = await mesh.sendP2p({
             authorId: peerId,
             endpointId: hint.endpointId,
             relayUrl: hint.relayUrl ?? null,
+            relayedAddr: hint.relayedAddr ?? null,
             directAddrs,
             lane: 'control',
             packet,
           });
+          recordP2pSendOutcome(peerId, res, 'control');
           if (res.ok) {
             delivered += 1;
             if (res.transports.nativeP2p) {
               lastPathKind = res.transports.nativeP2p;
             }
+            targetResults.push({ targetId: peerId, ok: true, pathKind: res.transports.nativeP2p, queued: false });
           } else {
             // Direct P2P failed - try peer relay as fallback
             if (activeRoom) {
@@ -1515,21 +1753,28 @@ export default function App() {
                 // only the recipient's authenticated ACK establishes delivery.
                 relayed += 1;
                 lastPathKind = 'peer_relay';
+                targetResults.push({ targetId: peerId, ok: true, pathKind: 'peer_relay', queued: false });
               } else {
-                if (queuePendingControl(packet, peerId)) pending += 1;
+                if (queuePendingControl(packet, peerId)) {
+                  pending += 1;
+                  targetResults.push({ targetId: peerId, ok: false, queued: true, error: relayResult.error });
+                }
               }
             } else {
-              if (queuePendingControl(packet, peerId)) pending += 1;
+              if (queuePendingControl(packet, peerId)) {
+                pending += 1;
+                targetResults.push({ targetId: peerId, ok: false, queued: true, error: 'no active room for relay' });
+              }
             }
           }
         }),
       );
-      if (pending > 0) {
+      if (pending > 0 && canDiscoverHints) {
         requestPeerHintDiscoveryRef.current();
       }
-      return { attempted, delivered, pending, relayed, lastPathKind };
+      return { attempted, delivered, pending, relayed, lastPathKind, targetResults };
     },
-    [getP2pHintForPeer, queuePendingControl, refreshPeerP2pHint, sendViaPeerRelay],
+    [getP2pHintForPeer, queuePendingControl, recordP2pSendOutcome, refreshPeerP2pHint, sendViaPeerRelay],
   );
 
   const sendControlEverywhere = useCallback(
@@ -1538,42 +1783,39 @@ export default function App() {
       packet: LanWirePacket,
       targetIds: AuthorId[],
       excludePeerId?: AuthorId,
-    ): Promise<LanSendResult> => {
+    ): Promise<CombinedSendResult> => {
       if (!mesh) {
-        return { ok: false, reason: 'transport_error', error: 'Transport mesh is unavailable.' };
+        const emptyResult: CombinedSendResult = {
+          lan: { ok: false, reason: 'transport_error', error: 'Transport mesh is unavailable.' },
+          p2pTargets: [],
+          p2pAnyDelivered: false,
+          p2pAnyPending: false,
+        };
+        return emptyResult;
       }
       const [lanRes, p2pRes] = await Promise.all([
         mesh.send(packet),
         fanoutControlP2p(mesh, targetIds, packet, excludePeerId),
       ]);
-      // LAN stays the preferred path; only fall through to P2P when the local
-      // broadcast did not succeed. A P2P result is reported only when the
-      // transport returned a real path kind, so queued sends cannot masquerade
-      // as a relayed link.
-      if (lanRes.ok) return lanRes;
-      if (p2pRes.delivered > 0 && p2pRes.lastPathKind) {
-        return {
-          ok: true,
-          serializedBytes: lanRes.serializedBytes ?? 0,
-          transports: {
-            broadcastChannel: false,
-            nativeP2p: p2pRes.lastPathKind,
-          },
-        };
-      }
-      if (p2pRes.relayed > 0) {
-        // Handed to a peer relay: reported as 'sent' (awaiting the
-        // recipient's ACK), never as delivery.
-        return {
-          ok: true,
-          serializedBytes: lanRes.serializedBytes ?? 0,
-          transports: {
-            broadcastChannel: false,
-            nativeP2p: 'peer_relay',
-          },
-        };
-      }
-      return lanRes;
+      const p2pTargets: P2pTargetResult[] = p2pRes.targetResults.map((tr) => ({
+        targetId: tr.targetId,
+        ok: tr.ok,
+        pathKind: tr.pathKind,
+        error: tr.error,
+        queued: tr.queued,
+      }));
+      const p2pAnyDelivered = p2pTargets.some((tr) => tr.ok && !tr.queued);
+      const p2pAnyPending = p2pTargets.some((tr) => tr.queued);
+      const p2pPathKind = p2pTargets.find((tr) => tr.ok && !tr.queued && tr.pathKind)?.pathKind;
+      // Return combined result with both LAN and per-target P2P results.
+      // This prevents LAN local success from masking P2P failures.
+      return {
+        lan: lanRes,
+        p2pTargets,
+        p2pAnyDelivered,
+        p2pAnyPending,
+        p2pPathKind,
+      };
     },
     [fanoutControlP2p],
   );
@@ -1584,7 +1826,7 @@ export default function App() {
       room: RoomData,
       senderId: AuthorId,
       packet: LanWirePacket,
-    ): Promise<LanSendResult> => {
+    ): Promise<CombinedSendResult> => {
       const targetIds = Object.values(room.members)
         .filter((m) => m.id !== senderId && m.status === 'active')
         .map((m) => m.id);
@@ -1651,7 +1893,37 @@ export default function App() {
       for (const room of batch) {
         const tag = await deriveBlindedRoomTag(room.roomId);
         roomTagToRoomId.set(tag, room.roomId);
-        const announcements = await lookupNativeRendezvousRoom(serverAddr, tag, customCaPem);
+        const lookupStartedAtMs = Date.now();
+        setDiagnostics((d) => incrementDiagnostics(d, { rendezvousLookupAttempts: 1 }));
+        let announcements: Awaited<ReturnType<typeof lookupNativeRendezvousRoom>> = [];
+        try {
+          announcements = await lookupNativeRendezvousRoom(serverAddr, tag, customCaPem);
+        } catch {
+          setDiagnostics((d) => {
+            const next = incrementDiagnostics(d, { rendezvousLookupFailures: 1 });
+            return appendDiagnosticTimeline(next, {
+              stage: 'error',
+              direction: 'local',
+              roomRef: room.roomId,
+              durationMs: Date.now() - lookupStartedAtMs,
+              reason: 'rendezvous_failed',
+            });
+          });
+          continue;
+        }
+        setDiagnostics((d) => {
+          const next = incrementDiagnostics(d, {
+            rendezvousLookupHits: announcements.length > 0 ? 1 : 0,
+          });
+          return appendDiagnosticTimeline(next, {
+            stage: 'rendezvous_lookup',
+            direction: 'local',
+            roomRef: room.roomId,
+            durationMs: Date.now() - lookupStartedAtMs,
+            reason: announcements.length > 0 ? 'ready' : 'no_hint',
+            count: announcements.length,
+          });
+        });
         for (const ann of announcements) {
           if (ann.authorId === me.authorId) continue;
           const upserted = peerEndpointDirectoryRef.current.upsertRendezvousAnnouncement({
@@ -1667,6 +1939,9 @@ export default function App() {
             peerP2pEndpointsRef.current[upserted.candidate.authorId] = {
               endpointId: upserted.candidate.endpointId,
               ...(upserted.candidate.relayUrl ? { relayUrl: upserted.candidate.relayUrl } : {}),
+              ...(upserted.candidate.relayedAddr
+                ? { relayedAddr: upserted.candidate.relayedAddr }
+                : {}),
               ...(upserted.candidate.directAddrs.length > 0
                 ? { directAddrs: upserted.candidate.directAddrs }
                 : {}),
@@ -1814,6 +2089,18 @@ export default function App() {
       return;
     }
 
+    const announceStartedAtMs = Date.now();
+    setDiagnostics((d) =>
+      incrementDiagnostics(
+        appendDiagnosticTimeline(d, {
+          stage: 'rendezvous_announce',
+          direction: 'local',
+          reason: 'queued',
+          count: directAddrs.length,
+        }),
+        { rendezvousAnnounceAttempts: 1 },
+      ),
+    );
     const res = await announceNativeRendezvous({
       serverAddr,
       authorId: me.authorId,
@@ -1821,6 +2108,20 @@ export default function App() {
       roomTags,
       ttlMs: RENDEZVOUS_DEFAULT_TTL_MS,
       customCaPem,
+    });
+    setDiagnostics((d) => {
+      let next = incrementDiagnostics(
+        d,
+        res.ok ? { rendezvousAnnounceSuccesses: 1 } : { rendezvousAnnounceFailures: 1 },
+      );
+      if (!res.ok) next = updateDiagnosticFields(next, { lastTransportErrorCode: res.error });
+      return appendDiagnosticTimeline(next, {
+        stage: res.ok ? 'rendezvous_announce' : 'error',
+        direction: 'local',
+        durationMs: Date.now() - announceStartedAtMs,
+        reason: res.ok ? 'ready' : 'rendezvous_failed',
+        ...(res.ok ? { count: res.announcement.directAddrs.length } : {}),
+      });
     });
     if (res.ok) {
       lastRendezvousSignatureRef.current = signature;
@@ -1874,6 +2175,15 @@ export default function App() {
       if (prevSig && prevSig !== sig) {
         const now = Date.now();
         lastNetworkTransitionAtRef.current = now;
+        setDiagnostics((d) =>
+          appendDiagnosticTimeline(
+            updateDiagnosticFields(
+              incrementDiagnostics(d, { networkPollDetectedChanges: 1 }),
+              { lastNetworkTransitionAtMs: now },
+            ),
+            { stage: 'network_change', direction: 'local', reason: 'network_changed' },
+          ),
+        );
         const me = stateRef.current.identity;
         if (me) {
           markAllRoomsForHandoff(me.authorId, now);
@@ -1909,6 +2219,7 @@ export default function App() {
 
     let unlistenP2pStatus: (() => void) | null = null;
     let unlistenNetChanged: (() => void) | null = null;
+    let unlistenLifecycle: (() => void) | null = null;
     let cancelled = false;
 
     void subscribeNativeP2pStatus((status) => {
@@ -1932,6 +2243,17 @@ export default function App() {
             }
           : prev,
       );
+      setDiagnostics((d) =>
+        updateDiagnosticFields(d, {
+          turnStatus: deriveTurnStatus(
+            stateRef.current.relayConfigState.mode,
+            status.relayUrls,
+            status.error ?? null,
+          ),
+          stunStatus: deriveStunStatus(status.directAddrs, status.error ?? null),
+          ...(status.error ? { lastTransportErrorCode: status.error } : {}),
+        }),
+      );
       if (status.ready) {
         void runRendezvousAnnounce(false);
         // A ready endpoint (or a refreshed address list) can make queued
@@ -1945,7 +2267,23 @@ export default function App() {
 
     void subscribeNativeNetworkChanged((payload) => {
       if (cancelled) return;
-      lastNetworkTransitionAtRef.current = Date.now();
+      const networkChangedAtMs = Date.now();
+      lastNetworkTransitionAtRef.current = networkChangedAtMs;
+      setDiagnostics((d) =>
+        appendDiagnosticTimeline(
+          updateDiagnosticFields(
+            incrementDiagnostics(d, { networkChangeEvents: 1 }),
+            { lastNetworkTransitionAtMs: networkChangedAtMs },
+          ),
+          {
+            stage: 'network_change',
+            direction: 'local',
+            reason: 'network_changed',
+            directAddrCount: payload.directAddrs?.length ?? 0,
+            relayUrlConfigured: (payload.relayUrls?.length ?? 0) > 0,
+          },
+        ),
+      );
       setNativeAdapters(payload.interfaces);
       if (payload.directAddrs) nativeDirectAddrsRef.current = payload.directAddrs;
       if (payload.relayUrls !== undefined) {
@@ -1978,6 +2316,39 @@ export default function App() {
       else unlistenNetChanged = unlisten;
     });
 
+    // Android lifecycle events (foreground/background)
+    void subscribeNativeLifecycle((payload) => {
+      if (cancelled) return;
+      const state = payload.state;
+      const now = Date.now();
+      lastNetworkTransitionAtRef.current = now;
+      if (state === 'foreground') {
+        // App came to foreground - refresh everything
+        const me = stateRef.current.identity;
+        if (me) {
+          const activeRooms = Object.values(stateRef.current.rooms).filter(
+            (r) => r.members[me.authorId]?.status === 'active',
+          );
+          // Clear hint cache to force fresh discovery
+          peerHintRefreshAtRef.current = {};
+          lastPeerHintDiscoveryAtRef.current = 0;
+          // Re-arm outbox on connectivity recovery
+          if (outboxRef.current.length > 0) {
+            persistOutbox(rearmOutboxOnConnectivity(outboxRef.current, now));
+          }
+          void runRendezvousAnnounce(true);
+          void runRendezvousRoomDiscovery(activeRooms, true);
+          void flushPendingControl();
+        }
+      } else if (state === 'background') {
+        // App went to background - could pause non-essential work
+        // but keep outbox and spool for recovery
+      }
+    }).then((unlisten) => {
+      if (cancelled) unlisten?.();
+      else unlistenLifecycle = unlisten;
+    });
+
     return () => {
       cancelled = true;
       window.clearTimeout(bootFollowup);
@@ -1987,6 +2358,7 @@ export default function App() {
       window.removeEventListener('offline', onNetworkChange);
       unlistenP2pStatus?.();
       unlistenNetChanged?.();
+      unlistenLifecycle?.();
     };
   }, [
     refreshLanReachability,
@@ -2052,6 +2424,89 @@ export default function App() {
     }
   }, [ready, identity, lanReachability.primaryAddr]);
 
+  /** Persist durable ACK intents to localStorage. */
+  const persistDurableAckIntents = useCallback((intents: DurableAckIntent[]) => {
+    try {
+      localStorage.setItem(DURABLE_ACK_INTENT_KEY, JSON.stringify(intents));
+    } catch {
+      // ignore storage failures
+    }
+  }, []);
+
+  /** Create durable ACK intent for a received message. */
+  const createDurableAckIntent = useCallback((
+    roomId: RoomId,
+    targetId: AuthorId,
+    messageId: string,
+    epoch: Epoch,
+    sequence: Sequence,
+    spoolId?: string
+  ): DurableAckIntent => {
+    const key = `${roomId}:${messageId}`;
+    const now = Date.now();
+    return {
+      key,
+      roomId,
+      messageId,
+      targetId,
+      epoch,
+      sequence,
+      spoolId,
+      createdAtMs: now,
+      attempts: 0,
+      nextRetryAtMs: now,
+      maxAttempts: DURABLE_ACK_MAX_ATTEMPTS,
+    };
+  }, []);
+
+  /** Send ACK for a durable intent and update its retry state. */
+  const sendDurableAck = useCallback(async (intent: DurableAckIntent, mesh: BrowserLanMesh, identity: LocalIdentity) => {
+    try {
+      const ack = await buildMessageAckPacket({
+        roomId: intent.roomId,
+        targetId: intent.targetId,
+        messageId: intent.messageId,
+        epoch: intent.epoch,
+        sequence: intent.sequence,
+        senderIdentity: identity,
+      });
+      const res = await sendControlEverywhere(mesh, ack, [intent.targetId]);
+      const ok = res.lan.ok || res.p2pAnyDelivered;
+      const ackAtMs = Date.now();
+      setDiagnostics((d) => {
+        let next = incrementDiagnostics(d, ok ? { ackSent: 1 } : { ackSendFailed: 1 });
+        next = updateDiagnosticFields(next, {
+          lastAckSentAtMs: ackAtMs,
+          ...(ok ? {} : { lastTransportErrorCode: res.lan.ok ? 'transport_error' : res.lan.error }),
+        });
+        return appendDiagnosticTimeline(next, {
+          stage: ok ? 'ack_sent' : 'ack_send_failed',
+          direction: 'out',
+          roomRef: intent.roomId,
+          messageRef: intent.messageId,
+          peerRef: intent.targetId,
+          lane: 'ack',
+          pathKind: res.lan.ok ? 'lan_ok' : res.p2pAnyDelivered ? 'p2p_ok' : 'transport_error',
+          ...(ok ? { reason: 'ready' } : { reason: res.lan.ok ? 'transport_error' : res.lan.error }),
+        });
+      });
+      return ok;
+    } catch {
+      setDiagnostics((d) =>
+        appendDiagnosticTimeline(incrementDiagnostics(d, { ackSendFailed: 1 }), {
+          stage: 'ack_send_failed',
+          direction: 'out',
+          roomRef: intent.roomId,
+          messageRef: intent.messageId,
+          peerRef: intent.targetId,
+          lane: 'ack',
+          reason: 'ack_failed',
+        }),
+      );
+      return false;
+    }
+  }, [sendControlEverywhere]);
+
   // Persist workspace to Rust SQLite + DPAPI (Tauri) or sealed browser storage (never duplicate plaintext in localStorage)
   useEffect(() => {
     if (!ready || !identity || storageRecovery) return;
@@ -2089,9 +2544,23 @@ export default function App() {
             const activeId = stateRef.current.identity;
             const currentMesh = meshRef.current;
             const offline = stateRef.current.allPeersOffline;
+            const now = Date.now();
+            const newIntents: DurableAckIntent[] = [];
             for (const item of ackBatch) {
               if (item.spoolId && isTauriRuntime()) {
-                await ackNativeSpooledMessage(item.spoolId);
+                const spoolAckedOk = await ackNativeSpooledMessage(item.spoolId);
+                if (spoolAckedOk) {
+                  setDiagnostics((d) =>
+                    appendDiagnosticTimeline(incrementDiagnostics(d, { spoolAcked: 1 }), {
+                      stage: 'spool_ack_sent',
+                      direction: 'local',
+                      roomRef: item.roomId,
+                      messageRef: item.messageId,
+                      peerRef: item.targetId,
+                      reason: 'acked',
+                    }),
+                  );
+                }
               }
               if (
                 activeId &&
@@ -2099,20 +2568,26 @@ export default function App() {
                 !offline &&
                 item.targetId !== activeId.authorId
               ) {
-                try {
-                  const ack = await buildMessageAckPacket({
-                    roomId: item.roomId,
-                    targetId: item.targetId,
-                    messageId: item.messageId,
-                    epoch: item.epoch,
-                    sequence: item.sequence,
-                    senderIdentity: activeId,
-                  });
-                  void sendControlEverywhere(currentMesh, ack, [item.targetId]);
-                } catch {
-                  // Will be retried cleanly on subsequent sync if needed
-                }
+                // Create durable ACK intent for retry tracking
+                const intent = createDurableAckIntent(
+                  item.roomId,
+                  item.targetId,
+                  item.messageId,
+                  item.epoch,
+                  item.sequence,
+                  item.spoolId
+                );
+                newIntents.push(intent);
+                // Send immediately (fire-and-forget); retries handled by durable intent timer
+                void sendDurableAck(intent, currentMesh, activeId);
               }
+            }
+            if (newIntents.length > 0) {
+              const merged = [...durableAckIntentsRef.current, ...newIntents];
+              durableAckIntentsRef.current = merged;
+              setDurableAckIntents(merged);
+              persistDurableAckIntents(merged);
+              setDiagnostics((d) => ({ ...d, ackIntentsPending: merged.length }));
             }
           }
         })
@@ -2129,7 +2604,7 @@ export default function App() {
       setPersistenceError(detail);
       setComposerNotice(detail);
     }
-  }, [ready, storageRecovery, theme, identity, rooms, activeRoomId, diagnostics, notificationPrefs, secretScanPrefs, relayConfigState, rendezvousServer]);
+  }, [ready, storageRecovery, theme, identity, rooms, activeRoomId, diagnostics, notificationPrefs, secretScanPrefs, relayConfigState, rendezvousServer, createDurableAckIntent, sendDurableAck, persistDurableAckIntents]);
 
   const pulseSync = useCallback((roomId: RoomId) => {
     setSyncingRooms((prev) => ({ ...prev, [roomId]: true }));
@@ -2175,10 +2650,11 @@ export default function App() {
   const applySpooledRecoveryPass = useCallback((records: SpooledRecordInput[]) => {
     if (records.length === 0) return;
     setRooms((prev) => {
+      const beforeDiag = stateRef.current.diagnostics;
       const outcome = recoverSpooledVerifiedRecords({
         records,
         rooms: prev,
-        diagnostics: stateRef.current.diagnostics,
+        diagnostics: beforeDiag,
       });
       const processedIds = new Set<string>();
       for (const item of outcome.ackableItems) {
@@ -2209,8 +2685,63 @@ export default function App() {
           void ackNativeSpooledMessage(oldId);
         }
       }
-      if (outcome.diagnostics !== stateRef.current.diagnostics) {
-        queueMicrotask(() => setDiagnostics(outcome.diagnostics));
+      const recoveredCount = outcome.ackableItems.length;
+      const deferredCount = outcome.deferredRecords.length;
+      const corruptCount = outcome.corruptSpoolIds.length;
+      const overflowedSpool = outcome.deferredOverflow || merged.overflowed;
+      if (
+        recoveredCount > 0 ||
+        deferredCount > 0 ||
+        corruptCount > 0 ||
+        overflowedSpool ||
+        outcome.diagnostics !== beforeDiag
+      ) {
+        queueMicrotask(() => {
+          setDiagnostics((latest) => {
+            let next = applyDiagnosticDelta(latest, beforeDiag, outcome.diagnostics);
+            next = incrementDiagnostics(next, {
+              ...(recoveredCount > 0 ? { spoolRecovered: recoveredCount } : {}),
+              ...(deferredCount > 0 ? { spoolDeferred: deferredCount } : {}),
+              ...(overflowedSpool ? { spoolDeferredOverflow: 1 } : {}),
+            });
+            for (let i = 0; i < corruptCount; i += 1) {
+              next = recordRejectedReason(next, 'spool_unreadable');
+            }
+            const events: DiagnosticTimelineInput[] = [];
+            if (recoveredCount > 0) {
+              events.push({
+                stage: 'ingest_accepted',
+                direction: 'local',
+                reason: 'spool_recovered',
+                count: recoveredCount,
+              });
+            }
+            if (deferredCount > 0) {
+              events.push({
+                stage: 'spool_deferred',
+                direction: 'local',
+                reason: 'deferred',
+                count: deferredCount,
+              });
+            }
+            if (corruptCount > 0) {
+              events.push({
+                stage: 'spool_page_unreadable',
+                direction: 'local',
+                reason: 'spool_unreadable',
+                count: corruptCount,
+              });
+            }
+            if (overflowedSpool) {
+              events.push({
+                stage: 'spool_deferred_overflow',
+                direction: 'local',
+                reason: 'spool_overflow',
+              });
+            }
+            return events.length > 0 ? appendDiagnosticTimeline(next, events) : next;
+          });
+        });
       }
       return outcome.rooms;
     });
@@ -2248,12 +2779,20 @@ export default function App() {
           onPage: (page) => {
             if (page.unreadableSpoolIds.length > 0) {
               setDiagnostics((d) => {
-                let next = d;
+                let next = incrementDiagnostics(d, {
+                  spoolPageUnreadable: page.unreadableSpoolIds.length,
+                });
                 for (const badId of page.unreadableSpoolIds) {
                   next = recordDrop(next, 'invalid_signature');
+                  next = recordRejectedReason(next, 'spool_unreadable');
                   void ackNativeSpooledMessage(badId);
                 }
-                return next;
+                return appendDiagnosticTimeline(next, {
+                  stage: 'spool_page_unreadable',
+                  direction: 'local',
+                  reason: 'spool_unreadable',
+                  count: page.unreadableSpoolIds.length,
+                });
               });
             }
             if (page.records.length > 0) {
@@ -2453,12 +2992,53 @@ export default function App() {
       if (pkt.type === 'message_ack' && pkt.targetId === me.authorId) {
         const room = currentRooms[pkt.roomId];
         if (!room) return;
+        const ackReceivedAtMs = Date.now();
         void (async () => {
           const valid = await verifyMessageAckPacket({ room, packet: pkt });
           if (!valid) {
-            setDiagnostics((d) => recordDrop(d, 'invalid_signature'));
+            setDiagnostics((d) => {
+              let next = incrementDiagnostics(d, { ackReceived: 1, ackRejected: 1 });
+              next = recordDrop(next, 'invalid_signature');
+              return appendDiagnosticTimeline(next, {
+                stage: 'ack_rejected',
+                direction: 'in',
+                roomRef: pkt.roomId,
+                messageRef: pkt.messageId,
+                peerRef: pkt.senderId,
+                lane: 'ack',
+                reason: 'invalid_ack',
+              });
+            });
             return;
           }
+          const sentAt = messageSentAtRef.current.get(pkt.messageId);
+          messageSentAtRef.current.delete(pkt.messageId);
+          const latencyMs = sentAt !== undefined ? Math.max(0, ackReceivedAtMs - sentAt) : undefined;
+          setDiagnostics((d) => {
+            let next = incrementDiagnostics(
+              d,
+              latencyMs !== undefined
+                ? {
+                    ackReceived: 1,
+                    ackValidated: 1,
+                    ackLatencySamples: 1,
+                    ackLatencyTotalMs: latencyMs,
+                  }
+                : { ackReceived: 1, ackValidated: 1 },
+            );
+            if (latencyMs !== undefined) {
+              next = updateDiagnosticFields(next, { ackLastLatencyMs: latencyMs });
+            }
+            return appendDiagnosticTimeline(next, {
+              stage: 'ack_validated',
+              direction: 'in',
+              roomRef: pkt.roomId,
+              messageRef: pkt.messageId,
+              peerRef: pkt.senderId,
+              lane: 'ack',
+              ...(latencyMs !== undefined ? { durationMs: latencyMs } : {}),
+            });
+          });
           guard.commitReplay(pkt);
           notePeerActivity(pkt.roomId, pkt.senderId);
           setRooms((prev) => {
@@ -2469,6 +3049,8 @@ export default function App() {
               [pkt.roomId]: applyMessageAckToRoom(target, pkt.senderId, pkt.messageId),
             };
           });
+          // Remove acknowledged message from persistent outbox
+          persistOutbox(removeAckedFromOutbox(outboxRef.current, pkt.messageId));
           pulseSync(pkt.roomId);
         })();
         return;
@@ -2586,7 +3168,30 @@ export default function App() {
                 sequence: pkt.message.sequence,
                 senderIdentity: me,
               });
-              void sendControlEverywhere(mesh, ack, [pkt.message.authorId]);
+              const ackRes = await sendControlEverywhere(mesh, ack, [pkt.message.authorId]);
+              const ackOk = ackRes.lan.ok || ackRes.p2pAnyDelivered;
+              const ackAtMs = Date.now();
+              setDiagnostics((d) => {
+                let next = incrementDiagnostics(d, ackOk ? { ackSent: 1 } : { ackSendFailed: 1 });
+                next = updateDiagnosticFields(next, {
+                  lastAckSentAtMs: ackAtMs,
+                  ...(ackOk
+                    ? {}
+                    : { lastTransportErrorCode: ackRes.lan.ok ? 'transport_error' : ackRes.lan.error }),
+                });
+                return appendDiagnosticTimeline(next, {
+                  stage: ackOk ? 'ack_sent' : 'ack_send_failed',
+                  direction: 'out',
+                  roomRef: pkt.roomId,
+                  messageRef: pkt.message.id,
+                  peerRef: pkt.message.authorId,
+                  lane: 'ack',
+                  pathKind: ackOk ? (ackRes.lan.ok ? 'lan_ok' : 'p2p_ok') : 'transport_error',
+                  ...(ackOk
+                    ? { reason: 'ready' }
+                    : { reason: ackRes.lan.ok ? 'transport_error' : ackRes.lan.error }),
+                });
+              });
             })();
           }
           setDiagnostics((d) => recordDrop(d, 'duplicate'));
@@ -2680,9 +3285,43 @@ export default function App() {
                 sequence: pkt.message.sequence,
                 senderIdentity: me,
               });
-              void sendControlEverywhere(mesh, ack, [pkt.message.authorId]);
+              const ackRes = await sendControlEverywhere(mesh, ack, [pkt.message.authorId]);
+              const ackOk = ackRes.lan.ok || ackRes.p2pAnyDelivered;
+              const ackAtMs = Date.now();
+              setDiagnostics((d) => {
+                let next = incrementDiagnostics(d, ackOk ? { ackSent: 1 } : { ackSendFailed: 1 });
+                next = updateDiagnosticFields(next, {
+                  lastAckSentAtMs: ackAtMs,
+                  ...(ackOk
+                    ? {}
+                    : { lastTransportErrorCode: ackRes.lan.ok ? 'transport_error' : ackRes.lan.error }),
+                });
+                return appendDiagnosticTimeline(next, {
+                  stage: ackOk ? 'ack_sent' : 'ack_send_failed',
+                  direction: 'out',
+                  roomRef: pkt.roomId,
+                  messageRef: pkt.message.id,
+                  peerRef: pkt.message.authorId,
+                  lane: 'ack',
+                  pathKind: ackOk ? (ackRes.lan.ok ? 'lan_ok' : 'p2p_ok') : 'transport_error',
+                  ...(ackOk
+                    ? { reason: 'ready' }
+                    : { reason: ackRes.lan.ok ? 'transport_error' : ackRes.lan.error }),
+                });
+              });
             } catch {
               // Ack signing/sending failure does not block local ingestion.
+              setDiagnostics((d) =>
+                appendDiagnosticTimeline(incrementDiagnostics(d, { ackSendFailed: 1 }), {
+                  stage: 'ack_send_failed',
+                  direction: 'out',
+                  roomRef: pkt.roomId,
+                  messageRef: pkt.message.id,
+                  peerRef: pkt.message.authorId,
+                  lane: 'ack',
+                  reason: 'ack_failed',
+                }),
+              );
             }
           }
           // Drain any verified-in-epoch pin/task events that arrived slightly ahead of this message.
@@ -2921,14 +3560,15 @@ export default function App() {
             // Wire format: use dedicated LanWireMessage type (no plaintext body)
             const wirePacket = buildDataPacket(me.authorId, room.roomId, msg);
             const sendRes = await sendControlEverywhere(mesh, wirePacket, [pkt.senderId]);
-            if (!sendRes.ok) {
+            const lanRes = sendRes.lan;
+            if (!lanRes.ok && !sendRes.p2pAnyDelivered) {
               setDiagnostics((d) =>
                 recordDrop(
                   d,
-                  sendRes.reason === 'oversized' ? 'oversized_body' : 'invalid_sequence',
+                  lanRes.reason === 'oversized' ? 'oversized_body' : 'invalid_sequence',
                 ),
               );
-              setComposerNotice(`Sync retransmission failed: ${sendRes.error}`);
+              setComposerNotice(`Sync retransmission failed: ${lanRes.error}`);
               break;
             }
             if (
@@ -2943,7 +3583,7 @@ export default function App() {
                   [pkt.roomId]: applySendOutcomeToRoom(
                     target,
                     msg.id,
-                    sendRes,
+                    lanRes,
                     me.authorId,
                     stateRef.current.allPeersOffline,
                     { allowAutoRetry: true },
@@ -2955,8 +3595,9 @@ export default function App() {
           for (const ev of collabEvents) {
             const collabPacket = buildCollabEventPacket(me.authorId, room.roomId, ev);
             const sendRes = await sendControlEverywhere(mesh, collabPacket, [pkt.senderId]);
-            if (!sendRes.ok) {
-              setComposerNotice(`Pin/task sync retransmission failed: ${sendRes.error}`);
+            const lanRes = sendRes.lan;
+            if (!lanRes.ok && !sendRes.p2pAnyDelivered) {
+              setComposerNotice(`Pin/task sync retransmission failed: ${lanRes.error}`);
               break;
             }
           }
@@ -4231,12 +4872,13 @@ export default function App() {
             let deliveredNow = false;
             if (hint?.endpointId) {
               const directAddrs = sanitizeDirectSocketAddrs(hint.directAddrs);
-              if (directAddrs.length > 0) {
+              if (directAddrs.length > 0 || hint.relayedAddr) {
                 try {
                   const sendRes = await mesh.sendP2p({
                     authorId: pkt.targetId,
                     endpointId: hint.endpointId,
                     relayUrl: hint.relayUrl ?? null,
+                    relayedAddr: hint.relayedAddr ?? null,
                     directAddrs,
                     lane: 'control',
                     packet: innerPkt,
@@ -4463,9 +5105,90 @@ export default function App() {
       onVerifiedMessage: (vm) => {
         const { identity: me, rooms: currentRooms, activeRoomId: currentActive, screen: currentScreen } =
           stateRef.current;
-        if (!me) return;
+        setDiagnostics((d) =>
+          appendDiagnosticTimeline(
+            updateDiagnosticFields(d, { lastVerifiedMessageAtMs: Date.now() }),
+            {
+              stage: 'rust_verified',
+              direction: 'in',
+              roomRef: vm.roomId,
+              messageRef: vm.messageId,
+              peerRef: vm.authorId,
+              count: 1,
+            },
+          ),
+        );
+        if (!me) {
+          // Identity not ready yet — defer to deferred spool for recovery when identity loads.
+          const merged = mergeAndDeduplicateDeferredSpool({
+            existing: deferredSpoolRef.current,
+            incoming: [
+              {
+                spoolId: vm.spoolId,
+                roomId: vm.roomId,
+                messageId: vm.messageId,
+                authorId: vm.authorId,
+                verifiedJson: JSON.stringify(vm),
+                receivedAtMs: Date.now(),
+              },
+            ],
+          });
+          deferredSpoolRef.current = merged.records;
+          if (merged.overflowed) deferredOverflowRef.current = true;
+          setDiagnostics((d) => {
+            let next = incrementDiagnostics(d, {
+              droppedOther: 1,
+              spoolDeferred: 1,
+              ...(merged.overflowed ? { spoolDeferredOverflow: 1 } : {}),
+            });
+            next = recordRejectedReason(next, 'deferred');
+            return appendDiagnosticTimeline(next, {
+              stage: merged.overflowed ? 'spool_deferred_overflow' : 'spool_deferred',
+              direction: 'in',
+              roomRef: vm.roomId,
+              messageRef: vm.messageId,
+              peerRef: vm.authorId,
+              reason: merged.overflowed ? 'spool_overflow' : 'deferred',
+            });
+          });
+          return;
+        }
         const room = currentRooms[vm.roomId];
-        if (!room) return;
+        if (!room) {
+          // Room not yet in React state — defer to deferred spool for recovery when room appears.
+          const merged = mergeAndDeduplicateDeferredSpool({
+            existing: deferredSpoolRef.current,
+            incoming: [
+              {
+                spoolId: vm.spoolId,
+                roomId: vm.roomId,
+                messageId: vm.messageId,
+                authorId: vm.authorId,
+                verifiedJson: JSON.stringify(vm),
+                receivedAtMs: Date.now(),
+              },
+            ],
+          });
+          deferredSpoolRef.current = merged.records;
+          if (merged.overflowed) deferredOverflowRef.current = true;
+          setDiagnostics((d) => {
+            let next = incrementDiagnostics(d, {
+              droppedOther: 1,
+              spoolDeferred: 1,
+              ...(merged.overflowed ? { spoolDeferredOverflow: 1 } : {}),
+            });
+            next = recordRejectedReason(next, 'deferred');
+            return appendDiagnosticTimeline(next, {
+              stage: merged.overflowed ? 'spool_deferred_overflow' : 'spool_deferred',
+              direction: 'in',
+              roomRef: vm.roomId,
+              messageRef: vm.messageId,
+              peerRef: vm.authorId,
+              reason: merged.overflowed ? 'spool_overflow' : 'deferred',
+            });
+          });
+          return;
+        }
         let parsedKind: Message['kind'];
         try {
           parsedKind = JSON.parse(vm.kindJson) as Message['kind'];
@@ -4541,6 +5264,22 @@ export default function App() {
             });
             deferredSpoolRef.current = merged.records;
             if (merged.overflowed) deferredOverflowRef.current = true;
+            queueMicrotask(() =>
+              setDiagnostics((d) => {
+                const next = incrementDiagnostics(d, {
+                  spoolDeferred: 1,
+                  ...(merged.overflowed ? { spoolDeferredOverflow: 1 } : {}),
+                });
+                return appendDiagnosticTimeline(next, {
+                  stage: merged.overflowed ? 'spool_deferred_overflow' : 'spool_deferred',
+                  direction: 'in',
+                  roomRef: vm.roomId,
+                  messageRef: vm.messageId,
+                  peerRef: vm.authorId,
+                  reason: merged.overflowed ? 'spool_overflow' : 'deferred',
+                });
+              }),
+            );
             return prev;
           }
           const res = ingestMessage(
@@ -4553,7 +5292,19 @@ export default function App() {
           if (!res.accepted) {
             if (res.dropReason) {
               const reason = res.dropReason;
-              queueMicrotask(() => setDiagnostics((d) => recordDrop(d, reason)));
+              queueMicrotask(() =>
+                setDiagnostics((d) => {
+                  const next = recordDrop(d, reason);
+                  return appendDiagnosticTimeline(next, {
+                    stage: 'ingest_dropped',
+                    direction: 'in',
+                    roomRef: vm.roomId,
+                    messageRef: vm.messageId,
+                    peerRef: vm.authorId,
+                    reason,
+                  });
+                }),
+              );
             }
             if (res.dropReason === 'stale_epoch' || res.dropReason === 'unknown_author') {
               const merged = mergeAndDeduplicateDeferredSpool({
@@ -4605,12 +5356,32 @@ export default function App() {
               indexBody,
             );
           }
+          queueMicrotask(() =>
+            setDiagnostics((d) =>
+              appendDiagnosticTimeline(d, {
+                stage: 'ingest_accepted',
+                direction: 'in',
+                roomRef: vm.roomId,
+                messageRef: vm.messageId,
+                peerRef: vm.authorId,
+              }),
+            ),
+          );
           return { ...prev, [vm.roomId]: res.room };
         });
         pulseSync(vm.roomId);
       },
       onUnknownSenderNeedsLogSync: (roomId, _senderId) => {
-        setDiagnostics((d) => recordDrop(d, 'unknown_author'));
+        setDiagnostics((d) => {
+          const next = recordDrop(d, 'unknown_author');
+          return appendDiagnosticTimeline(next, {
+            stage: 'unknown_sender_needs_log_sync',
+            direction: 'in',
+            roomRef: roomId,
+            peerRef: _senderId,
+            reason: 'unknown_author',
+          });
+        });
         const me = stateRef.current.identity;
         const room = stateRef.current.rooms[roomId];
         const currentMesh = meshRef.current;
@@ -4639,29 +5410,52 @@ export default function App() {
         }
       },
       onRustRejected: (reason) => {
-        if (reason === 'oversized_packet' || reason === 'invalid_payload_schema') {
-          setDiagnostics((d) => recordDrop(d, 'oversized_body'));
-        } else if (reason === 'duplicate_message') {
-          setDiagnostics((d) => recordDrop(d, 'duplicate'));
-        } else if (reason === 'removed_author' || reason === 'missing_room_key') {
-          setDiagnostics((d) => recordDrop(d, 'removed_author'));
-        } else if (reason === 'unknown_author') {
-          setDiagnostics((d) => recordDrop(d, 'unknown_author'));
-        } else if (reason === 'invalid_signature' || reason === 'decryption_failed') {
-          setDiagnostics((d) => recordDrop(d, 'invalid_signature'));
-        } else {
-          setDiagnostics((d) => recordDrop(d, 'invalid_sequence'));
-        }
+        const held = reason === 'room_snapshot_pending';
+        setDiagnostics((d) => {
+          let next = d;
+          if (reason === 'oversized_packet' || reason === 'invalid_payload_schema') {
+            next = recordDrop(next, 'oversized_body');
+          } else if (reason === 'duplicate_message') {
+            next = recordDrop(next, 'duplicate');
+          } else if (reason === 'removed_author' || reason === 'missing_room_key') {
+            next = recordDrop(next, 'removed_author');
+          } else if (reason === 'unknown_author') {
+            next = recordDrop(next, 'unknown_author');
+          } else if (reason === 'invalid_signature' || reason === 'decryption_failed') {
+            next = recordDrop(next, 'invalid_signature');
+          } else if (held) {
+            // Packet held pending room snapshot sync — not a terminal rejection.
+            // The native verifier will re-verify when sync_rooms completes.
+            next = incrementDiagnostics(next, { droppedOther: 1 });
+          } else {
+            next = recordDrop(next, 'invalid_sequence');
+          }
+          if (!held) next = recordRejectedReason(next, reason);
+          return appendDiagnosticTimeline(next, {
+            stage: held ? 'rust_held' : 'rust_rejected',
+            direction: 'in',
+            reason,
+          });
+        });
       },
       guard,
       onRejected: (reason) => {
-        if (reason === 'oversized') {
-          setDiagnostics((d) => recordDrop(d, 'oversized_body'));
-        } else if (reason === 'replay') {
-          setDiagnostics((d) => recordDrop(d, 'duplicate'));
-        } else {
-          setDiagnostics((d) => recordDrop(d, 'invalid_sequence'));
-        }
+        setDiagnostics((d) => {
+          let next = d;
+          if (reason === 'oversized') {
+            next = recordDrop(next, 'oversized_body');
+          } else if (reason === 'replay') {
+            next = recordDrop(next, 'duplicate');
+          } else {
+            next = recordDrop(next, 'invalid_sequence');
+          }
+          next = recordRejectedReason(next, reason);
+          return appendDiagnosticTimeline(next, {
+            stage: 'ingest_dropped',
+            direction: 'in',
+            reason,
+          });
+        });
       },
     });
 
@@ -4762,6 +5556,10 @@ export default function App() {
           void attemptSendStoredMessage(room.roomId, pendingMsg.id, { allowAutoRetry: true });
         }
       }
+      // Re-arm persistent outbox on connectivity recovery
+      if (outboxRef.current.length > 0) {
+        persistOutbox(rearmOutboxOnConnectivity(outboxRef.current, now));
+      }
     };
 
     const onBrowserOnline = () => {
@@ -4858,13 +5656,14 @@ export default function App() {
             let ok = false;
             if (hint?.endpointId) {
               const directAddrs = sanitizeDirectSocketAddrs(hint.directAddrs);
-              if (directAddrs.length > 0) {
+              if (directAddrs.length > 0 || hint.relayedAddr) {
                 try {
                   const innerPkt = JSON.parse(entry.innerPacketJson) as LanWirePacket;
                   const sendRes = await currentMesh.sendP2p({
                     authorId: entry.targetId,
                     endpointId: hint.endpointId,
                     relayUrl: hint.relayUrl ?? null,
+                    relayedAddr: hint.relayedAddr ?? null,
                     directAddrs,
                     lane: 'control',
                     packet: innerPkt,
@@ -4942,6 +5741,7 @@ export default function App() {
                 authorId: pendingEntry.expectedHostId ?? 'join-host',
                 endpointId: pendingEntry.p2pHint.endpointId,
                 relayUrl: pendingEntry.p2pHint.relayUrl ?? null,
+                relayedAddr: null,
                 directAddrs: [],
                 lane: 'control',
                 packet: req,
@@ -4964,6 +5764,7 @@ export default function App() {
                     authorId: ann.authorId,
                     endpointId: ann.endpointId,
                     relayUrl: ann.relayUrl ?? null,
+                    relayedAddr: ann.relayedAddr ?? null,
                     directAddrs: cleanAddrs,
                     lane: 'control',
                     packet: req,
@@ -5082,6 +5883,161 @@ export default function App() {
             rotationRetryCountRef.current.set(retryKey, count + 1);
             void sendControlEverywhere(currentMesh, rot, roomTargets);
           }
+        }
+      }
+
+      // Durable ACK intent retry: resend ACKs for messages whose spool entry still exists
+      // (meaning the sender hasn't received our ACK yet). Clean up intents for messages
+      // that have been acknowledged (spool entry removed) or exceeded max attempts/TTL.
+      if (isTauriRuntime() && durableAckIntentsRef.current.length > 0) {
+        const currentMesh = meshRef.current;
+        const activeId = stateRef.current.identity;
+        if (currentMesh && activeId) {
+          void (async () => {
+            const updatedIntents: DurableAckIntent[] = [];
+            for (const intent of durableAckIntentsRef.current) {
+              // Check TTL
+              if (now - intent.createdAtMs >= DURABLE_ACK_TTL_MS) {
+                setDiagnostics((d) => ({ ...d, ackIntentsFailed: (d.ackIntentsFailed ?? 0) + 1 }));
+                continue;
+              }
+              // Check if spool entry still exists (our ACK hasn't been processed yet)
+              let spoolExists = false;
+              if (intent.spoolId) {
+                try {
+                  const page = await loadNativeSpooledMessagesPage({ limit: 1 });
+                  if (page.ok && page.page.records.some((r) => r.spoolId === intent.spoolId)) {
+                    spoolExists = true;
+                  }
+                } catch {
+                  // Assume spool exists if we can't check
+                  spoolExists = true;
+                }
+              } else {
+                // No spoolId - assume we need to retry
+                spoolExists = true;
+              }
+              if (!spoolExists) {
+                // Spool entry gone - ACK was processed, clean up intent
+                continue;
+              }
+              // Retry if due
+              if (now >= intent.nextRetryAtMs && intent.attempts < intent.maxAttempts) {
+                const sent = await sendDurableAck(intent, currentMesh, activeId);
+                if (sent) {
+                  updatedIntents.push({
+                    ...intent,
+                    attempts: intent.attempts + 1,
+                    nextRetryAtMs: now + Math.min(DURABLE_ACK_MAX_RETRY_MS, DURABLE_ACK_BASE_RETRY_MS * 2 ** intent.attempts),
+                  });
+                } else {
+                  updatedIntents.push({
+                    ...intent,
+                    nextRetryAtMs: now + DURABLE_ACK_BASE_RETRY_MS,
+                  });
+                }
+              } else if (intent.attempts >= intent.maxAttempts) {
+                setDiagnostics((d) => ({ ...d, ackIntentsFailed: (d.ackIntentsFailed ?? 0) + 1 }));
+              } else {
+                updatedIntents.push(intent);
+              }
+            }
+            if (updatedIntents.length !== durableAckIntentsRef.current.length) {
+              durableAckIntentsRef.current = updatedIntents;
+              setDurableAckIntents(updatedIntents);
+              persistDurableAckIntents(updatedIntents);
+              setDiagnostics((d) => ({ ...d, ackIntentsPending: updatedIntents.length }));
+            }
+          })();
+        }
+      }
+
+      // Persistent outbox retry: process messages due for retry with connectivity-aware logic.
+      if (outboxRef.current.length > 0) {
+        const currentMesh = meshRef.current;
+        const activeId = stateRef.current.identity;
+        if (currentMesh && activeId) {
+          void (async () => {
+            const dueOutbox = getOutboxDueForRetry(outboxRef.current, now);
+            if (dueOutbox.length > 0) {
+              setDiagnostics((d) =>
+                appendDiagnosticTimeline(d, {
+                  stage: 'outbox_retry',
+                  direction: 'out',
+                  count: dueOutbox.length,
+                }),
+              );
+            }
+            for (const entry of dueOutbox) {
+              // Check if targets have hints
+              const hasHint = entry.targetIds.some((tid) => {
+                const hint = peerP2pEndpointsRef.current[tid];
+                return hint?.endpointId && ((hint.directAddrs?.length ?? 0) > 0 || Boolean(hint.relayedAddr));
+              });
+              // Re-arm if we now have a hint but didn't before
+              if (hasHint && !entry.hasHint) {
+                const reArmed = rearmOutboxOnConnectivity([entry], now)[0];
+                if (reArmed.nextRetryAtMs <= now) {
+                  entry.hasHint = true;
+                  entry.nextRetryAtMs = now;
+                }
+              }
+              if (!hasHint) {
+                // No hint - skip this cycle, will retry when hint arrives
+                continue;
+              }
+              // Send the message
+              const packet = JSON.parse(entry.packetJson) as LanWirePacket;
+              const room = stateRef.current.rooms[entry.roomId];
+              if (!room) continue;
+              const outboxAttemptAtMs = Date.now();
+              noteMessageSent(entry.messageId, outboxAttemptAtMs);
+              setDiagnostics((d) =>
+                appendDiagnosticTimeline(incrementDiagnostics(d, { sendAttempts: 1 }), {
+                  stage: 'send_attempt',
+                  direction: 'out',
+                  roomRef: entry.roomId,
+                  messageRef: entry.messageId,
+                }),
+              );
+              const sendRes = await sendControlAndDataAcrossTransports(currentMesh, room, activeId.authorId, packet);
+              const lanRes = sendRes.lan;
+              const success = lanRes.ok || sendRes.p2pAnyDelivered;
+              const transportResult = lanRes.ok ? 'lan_ok' : (sendRes.p2pAnyDelivered ? 'p2p_ok' : 'transport_error');
+              const error = lanRes.ok ? undefined : lanRes.error;
+              const outboxFinishedAtMs = Date.now();
+              setDiagnostics((d) => {
+                let next = success ? d : incrementDiagnostics(d, { sendTransportErrors: 1 });
+                if (!success && error) next = updateDiagnosticFields(next, { lastTransportErrorCode: error });
+                return appendDiagnosticTimeline(next, {
+                  stage: 'send_result',
+                  direction: 'out',
+                  roomRef: entry.roomId,
+                  messageRef: entry.messageId,
+                  pathKind: transportResult,
+                  durationMs: outboxFinishedAtMs - outboxAttemptAtMs,
+                  reason: error ?? 'ready',
+                });
+              });
+              persistOutbox(updateOutboxAfterSend(outboxRef.current, entry.key, success, transportResult, error, now));
+              if (success) {
+                // Also update room message state
+                setRooms((prev) => {
+                  const target = prev[entry.roomId];
+                  if (!target) return prev;
+                  return {
+                    ...prev,
+                    [entry.roomId]: applySendOutcomeToRoom(target, entry.messageId, lanRes, activeId.authorId, stateRef.current.allPeersOffline, { nowMs: now, allowAutoRetry: true }),
+                  };
+                });
+              }
+            }
+            // Prune expired
+            const pruned = pruneOutbox(outboxRef.current, now);
+            if (pruned.length !== outboxRef.current.length) {
+              persistOutbox(pruned);
+            }
+          })();
         }
       }
 
@@ -6215,6 +7171,7 @@ export default function App() {
                 const discoveredAddrs = usable ? sanitizeDirectSocketAddrs(usable.directAddrs) : [];
                 const directAddrs = Array.from(new Set([...lanFallbackAddrs, ...discoveredAddrs]));
                 const relayUrl = usable?.relayUrl ?? initialRelayUrl;
+                const relayedAddr = usable?.relayedAddr ?? null;
                 const resolvedAuthor = usable?.authorId ?? cleanExpectedHostId ?? 'join-host';
                 if (usable && cleanExpectedHostId) {
                   tryPunchWithHost(usable.authorId, targetEndpointId, relayUrl, directAddrs);
@@ -6223,6 +7180,7 @@ export default function App() {
                   authorId: resolvedAuthor,
                   endpointId: targetEndpointId,
                   relayUrl,
+                  relayedAddr,
                   directAddrs,
                   lane: 'control',
                   packet: request,
@@ -6233,6 +7191,7 @@ export default function App() {
                   authorId: cleanExpectedHostId ?? 'join-host',
                   endpointId: targetEndpointId,
                   relayUrl: initialRelayUrl,
+                  relayedAddr: null,
                   directAddrs: lanFallbackAddrs,
                   lane: 'control',
                   packet: request,
@@ -6243,6 +7202,7 @@ export default function App() {
               authorId: cleanExpectedHostId ?? 'join-host',
               endpointId: targetEndpointId,
               relayUrl: initialRelayUrl,
+              relayedAddr: null,
               directAddrs: lanFallbackAddrs,
               lane: 'control',
               packet: request,
@@ -6292,6 +7252,7 @@ export default function App() {
               peerP2pEndpointsRef.current[host.authorId] = {
                 endpointId: host.endpointId,
                 ...(host.relayUrl ? { relayUrl: host.relayUrl } : {}),
+                ...(host.relayedAddr ? { relayedAddr: host.relayedAddr } : {}),
                 ...(cleanAddrs.length > 0 ? { directAddrs: cleanAddrs } : {}),
               };
               tryPunchWithHost(host.authorId, host.endpointId, host.relayUrl ?? null, cleanAddrs);
@@ -6299,6 +7260,7 @@ export default function App() {
                 authorId: host.authorId,
                 endpointId: host.endpointId,
                 relayUrl: host.relayUrl ?? null,
+                relayedAddr: host.relayedAddr ?? null,
                 directAddrs: cleanAddrs,
                 lane: 'control',
                 packet: request,
@@ -6543,6 +7505,28 @@ export default function App() {
       return { acceptedLocal: false, transmitted: false };
     }
 
+    // Create outbox entry for persistent retry
+    const targetIds = Object.values(room.members)
+      .filter((m) => m.id !== identity.authorId && m.status === 'active')
+      .map((m) => m.id);
+    const hasHint = targetIds.some((tid) => {
+      const hint = peerP2pEndpointsRef.current[tid];
+      return hint?.endpointId && ((hint.directAddrs?.length ?? 0) > 0 || Boolean(hint.relayedAddr));
+    });
+    const outboxEntry = createOutboxMessage(
+      roomId,
+      msg.id,
+      identity.authorId,
+      room.currentEpoch,
+      seq,
+      JSON.stringify(prep.packet),
+      prep.serializedBytes,
+      targetIds,
+      hasHint,
+      Date.now(),
+    );
+    persistOutbox([...outboxRef.current, outboxEntry]);
+
     setRooms((prev) => {
       const target = prev[roomId];
       if (!target) return prev;
@@ -6571,12 +7555,41 @@ export default function App() {
 
     // Deliver over local LAN mesh AND encrypted cross-network P2P links for verified remote endpoints.
     const nowMs = Date.now();
+    noteMessageSent(msg.id, nowMs);
+    setDiagnostics((d) =>
+      appendDiagnosticTimeline(incrementDiagnostics(d, { sendAttempts: 1 }), {
+        stage: 'send_attempt',
+        direction: 'out',
+        roomRef: roomId,
+        messageRef: msg.id,
+      }),
+    );
     const sendRes = await sendControlAndDataAcrossTransports(
       meshRef.current,
       room,
       identity.authorId,
       prep.packet,
     );
+    const lanRes = sendRes.lan;
+    const success = lanRes.ok || sendRes.p2pAnyDelivered;
+    const transportResult = lanRes.ok ? 'lan_ok' : (sendRes.p2pAnyDelivered ? 'p2p_ok' : 'transport_error');
+    const error = lanRes.ok ? undefined : lanRes.error;
+    const sendFinishedAtMs = Date.now();
+    setDiagnostics((d) => {
+      let next = success ? d : incrementDiagnostics(d, { sendTransportErrors: 1 });
+      if (!success && error) next = updateDiagnosticFields(next, { lastTransportErrorCode: error });
+      return appendDiagnosticTimeline(next, {
+        stage: 'send_result',
+        direction: 'out',
+        roomRef: roomId,
+        messageRef: msg.id,
+        pathKind: transportResult,
+        durationMs: sendFinishedAtMs - nowMs,
+        reason: error ?? 'ready',
+      });
+    });
+    persistOutbox(updateOutboxAfterSend(outboxRef.current, outboxEntry.key, success, transportResult, error, nowMs));
+    
     setRooms((prev) => {
       const target = prev[roomId];
       if (!target) return prev;
@@ -6585,7 +7598,7 @@ export default function App() {
         [roomId]: applySendOutcomeToRoom(
           target,
           msg.id,
-          sendRes,
+          lanRes,
           identity.authorId,
           stateRef.current.allPeersOffline,
           { nowMs, allowAutoRetry: true },
@@ -6593,12 +7606,12 @@ export default function App() {
       };
     });
 
-    if (!sendRes.ok) {
+    if (!lanRes.ok && !sendRes.p2pAnyDelivered) {
       setDiagnostics((d) =>
-        recordDrop(d, sendRes.reason === 'oversized' ? 'oversized_body' : 'invalid_sequence'),
+        recordDrop(d, lanRes.reason === 'oversized' ? 'oversized_body' : 'invalid_sequence'),
       );
       setComposerNotice(
-        `Failed to send message over LAN (${sendRes.error}); queued for automatic retry.`,
+        `Failed to send message over LAN (${lanRes.error}); queued for automatic retry.`,
       );
       return { acceptedLocal: true, transmitted: false };
     }
@@ -6660,13 +7673,45 @@ export default function App() {
         };
       });
 
+      noteMessageSent(msgId, nowMs);
+      setDiagnostics((d) =>
+        appendDiagnosticTimeline(incrementDiagnostics(d, { sendAttempts: 1 }), {
+          stage: 'send_attempt',
+          direction: 'out',
+          roomRef: roomId,
+          messageRef: msgId,
+        }),
+      );
       const sendRes = await sendControlAndDataAcrossTransports(
         mesh,
         room,
         me.authorId,
         prep.packet,
       );
+      const lanRes = sendRes.lan;
       const completedAtMs = Date.now();
+      const retrySuccess = lanRes.ok || sendRes.p2pAnyDelivered;
+      const retryTransportResult = lanRes.ok
+        ? 'lan_ok'
+        : sendRes.p2pAnyDelivered
+          ? 'p2p_ok'
+          : 'transport_error';
+      const retryError = lanRes.ok ? undefined : lanRes.error;
+      setDiagnostics((d) => {
+        let next = retrySuccess ? d : incrementDiagnostics(d, { sendTransportErrors: 1 });
+        if (!retrySuccess && retryError) {
+          next = updateDiagnosticFields(next, { lastTransportErrorCode: retryError });
+        }
+        return appendDiagnosticTimeline(next, {
+          stage: 'send_result',
+          direction: 'out',
+          roomRef: roomId,
+          messageRef: msgId,
+          pathKind: retryTransportResult,
+          durationMs: completedAtMs - nowMs,
+          reason: retryError ?? 'ready',
+        });
+      });
       setRooms((prev) => {
         const target = prev[roomId];
         if (!target) return prev;
@@ -6675,7 +7720,7 @@ export default function App() {
           [roomId]: applySendOutcomeToRoom(
             target,
             msgId,
-            sendRes,
+            lanRes,
             me.authorId,
             stateRef.current.allPeersOffline,
             {
@@ -6687,11 +7732,11 @@ export default function App() {
         };
       });
 
-      if (!sendRes.ok) {
+      if (!lanRes.ok && !sendRes.p2pAnyDelivered) {
         setDiagnostics((d) =>
-          recordDrop(d, sendRes.reason === 'oversized' ? 'oversized_body' : 'invalid_sequence'),
+          recordDrop(d, lanRes.reason === 'oversized' ? 'oversized_body' : 'invalid_sequence'),
         );
-        setComposerNotice(`Retry failed: ${sendRes.error}`);
+        setComposerNotice(`Retry failed: ${lanRes.error}`);
         return false;
       }
 
@@ -6806,8 +7851,9 @@ export default function App() {
     setRooms((prev) => {
       const latest = prev[roomId];
       if (!latest) return prev;
-      const res = ingestMessage(latest, stateRef.current.diagnostics, msg, true, isViewing);
-      setDiagnostics(res.diagnostics);
+      const ingestBefore = stateRef.current.diagnostics;
+      const res = ingestMessage(latest, ingestBefore, msg, true, isViewing);
+      setDiagnostics((current) => applyDiagnosticDelta(current, ingestBefore, res.diagnostics));
       if (!res.accepted) return prev;
       return { ...prev, [roomId]: res.room };
     });
@@ -7175,7 +8221,11 @@ export default function App() {
       delete peerBulkTcpAddrsRef.current[targetPeerId];
     }
     let p2pTarget = isTauriRuntime() ? getP2pHintForPeer(targetPeerId) : undefined;
-    if (p2pTarget && sanitizeDirectSocketAddrs(p2pTarget.directAddrs).length === 0) {
+    if (
+      p2pTarget &&
+      sanitizeDirectSocketAddrs(p2pTarget.directAddrs).length === 0 &&
+      !p2pTarget.relayedAddr
+    ) {
       p2pTarget = (await refreshPeerP2pHint(targetPeerId)) ?? p2pTarget;
     }
     if (p2pTarget) {
@@ -7183,6 +8233,7 @@ export default function App() {
         authorId: targetPeerId,
         endpointId: p2pTarget.endpointId,
         relayUrl: p2pTarget.relayUrl ?? null,
+        relayedAddr: p2pTarget.relayedAddr ?? null,
         directAddrs: sanitizeDirectSocketAddrs(p2pTarget.directAddrs),
         lane: 'bulk',
         packet,
@@ -7771,13 +8822,14 @@ export default function App() {
       setRooms((prev) => {
         let updated = prev[activeRoom.roomId];
         if (!updated) return prev;
-        let diag = stateRef.current.diagnostics;
+        const ingestBefore = stateRef.current.diagnostics;
+        let diag = ingestBefore;
         for (const msg of toDeliver) {
           const res = ingestMessage(updated, diag, msg, true, true);
           updated = res.room;
           diag = res.diagnostics;
         }
-        setDiagnostics(diag);
+        setDiagnostics((latest) => applyDiagnosticDelta(latest, ingestBefore, diag));
         return { ...prev, [activeRoom.roomId]: updated };
       });
       heldGapMessagesRef.current[activeRoom.roomId] = [];
@@ -7806,7 +8858,7 @@ export default function App() {
         deliveredTo: 0,
       };
       const res = ingestMessage(activeRoom, diagnostics, fakeMsg, false, true);
-      setDiagnostics(res.diagnostics);
+      setDiagnostics((latest) => applyDiagnosticDelta(latest, diagnostics, res.diagnostics));
       return;
     }
 
@@ -7814,7 +8866,7 @@ export default function App() {
       const existing = Object.values(activeRoom.messages)[0];
       if (existing) {
         const res = ingestMessage(activeRoom, diagnostics, existing, true, true);
-        setDiagnostics(res.diagnostics);
+        setDiagnostics((latest) => applyDiagnosticDelta(latest, diagnostics, res.diagnostics));
       } else {
         setDiagnostics((d) => recordDrop(d, 'duplicate'));
       }
@@ -7838,7 +8890,7 @@ export default function App() {
         deliveredTo: 0,
       };
       const res = ingestMessage(activeRoom, diagnostics, bigMsg, true, true);
-      setDiagnostics(res.diagnostics);
+      setDiagnostics((latest) => applyDiagnosticDelta(latest, diagnostics, res.diagnostics));
       return;
     }
 
@@ -7861,7 +8913,7 @@ export default function App() {
           deliveredTo: 0,
         };
         const res = ingestMessage(activeRoom, diagnostics, bannedMsg, true, true);
-        setDiagnostics(res.diagnostics);
+        setDiagnostics((latest) => applyDiagnosticDelta(latest, diagnostics, res.diagnostics));
       } else {
         setDiagnostics((d) => recordDrop(d, 'removed_author'));
       }
@@ -7896,6 +8948,12 @@ export default function App() {
     localStorage.removeItem('devchat-pinned-tasks-v1');
     localStorage.removeItem('devchat-pinned-rooms-v1');
     localStorage.removeItem('devchat:consumed_qr_invites');
+    clearPerAccountOutboxStorage(localStorage);
+    outboxRef.current = [];
+    setOutbox([]);
+    messageSentAtRef.current.clear();
+    durableAckIntentsRef.current = [];
+    setDurableAckIntents([]);
     setPinnedRoomIds([]);
     setConsumedInviteTokens(new Set());
     consumedInviteTokensRef.current = new Set();
@@ -8764,6 +9822,25 @@ export default function App() {
               onConfigureRelay={async (cfg: RelayConfig) => {
                 setRelayConfigState(cfg);
                 const eid = await configureNativeP2pRelay(cfg);
+                setDiagnostics((d) => {
+                  let next = updateDiagnosticFields(d, {
+                    lastTransportErrorCode: eid ? null : 'config_invalid',
+                    turnStatus:
+                      cfg.mode === 'disabled'
+                        ? ('disabled' as const)
+                        : eid
+                          ? ('configured' as const)
+                          : ('failed' as const),
+                  });
+                  if (!eid) next = incrementDiagnostics(next, { relayConfigErrors: 1 });
+                  return appendDiagnosticTimeline(next, {
+                    stage: 'relay_config',
+                    direction: 'local',
+                    reason: eid ? 'configured' : 'relay_config_invalid',
+                    relayUrlConfigured:
+                      cfg.mode === 'default_public' || cfg.customRelayUrls.length > 0,
+                  });
+                });
                 await refreshLanAndPeerSnapshots();
                 void runRendezvousAnnounce(true);
                 return eid;

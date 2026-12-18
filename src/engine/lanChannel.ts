@@ -42,6 +42,7 @@ import {
   type VerifiedRustMessage,
 } from './tauriBridge';
 import { validateSafeEndpointId, validateSafeRelayUrl } from './qrInvite';
+import { validateRelayedSocketAddr } from './rendezvous';
 
 export const MAX_LAN_PACKET_BYTES = MAX_UDP_PACKET_BYTES;
 export const MAX_BULK_TCP_PACKET_BYTES = 512 * 1024;
@@ -323,6 +324,7 @@ export type LanWirePacket =
       bulkTcpPort?: number;
       endpointId?: string;
       relayUrl?: string;
+      relayedAddr?: string;
       directAddrs?: string[];
     }
   | {
@@ -349,6 +351,7 @@ export type LanWirePacket =
        */
       endpointId?: string;
       relayUrl?: string;
+      relayedAddr?: string;
       directAddrs?: string[];
     }
   | {
@@ -728,6 +731,15 @@ export interface LanTransportOutcome {
   nativeP2p?: TransportPathKind;
 }
 
+/** Per-target P2P send result for fanout operations. */
+export interface P2pTargetResult {
+  targetId: string;
+  ok: boolean;
+  pathKind?: TransportPathKind;
+  error?: string;
+  queued: boolean;
+}
+
 export type LanSendResult =
   | { ok: true; serializedBytes: number; transports: LanTransportOutcome }
   | {
@@ -737,6 +749,20 @@ export type LanSendResult =
       serializedBytes?: number;
       transports?: LanTransportOutcome;
     };
+
+/** Combined send result for multi-transport operations (LAN + P2P fanout). */
+export interface CombinedSendResult {
+  /** LAN local send result. */
+  lan: LanSendResult;
+  /** Per-target P2P results. */
+  p2pTargets: P2pTargetResult[];
+  /** True if any P2P target was delivered (not just queued). */
+  p2pAnyDelivered: boolean;
+  /** True if any P2P target is pending/queued. */
+  p2pAnyPending: boolean;
+  /** Aggregated path kind if any P2P delivered. */
+  p2pPathKind?: TransportPathKind;
+}
 
 export function getPacketSerializedByteLength(pkt: unknown): number | null {
   try {
@@ -797,6 +823,11 @@ export class BrowserLanMesh {
         }
         if (evt.kind === 'unknown_sender_needs_log_sync') {
           options?.onUnknownSenderNeedsLogSync?.(evt.roomId, evt.senderId);
+          return;
+        }
+        if (evt.kind === 'room_snapshot_pending') {
+          // Packet held pending room snapshot sync — verifier will re-verify and re-emit.
+          // No frontend action needed; this is an internal transient state.
           return;
         }
         if (evt.kind === 'rejected') {
@@ -1067,6 +1098,7 @@ export class BrowserLanMesh {
     authorId: string;
     endpointId: string;
     directAddrs?: string[];
+    relayedAddr?: string | null;
     relayUrl?: string | null;
     lane: TrafficLane;
     packet: LanWirePacket;
@@ -1104,7 +1136,19 @@ export class BrowserLanMesh {
         error: 'Outgoing P2P packet failed validation.',
       });
     }
-    return sendNativeP2pPacket(params).then((res) =>
+    let relayedAddr: string | null = null;
+    if (params.relayedAddr != null) {
+      relayedAddr = validateRelayedSocketAddr(params.relayedAddr);
+      if (!relayedAddr) {
+        return Promise.resolve({
+          ok: false,
+          reason: 'malformed',
+          serializedBytes,
+          error: 'Outgoing P2P relayed address is invalid.',
+        });
+      }
+    }
+    return sendNativeP2pPacket({ ...params, relayedAddr }).then((res) =>
       res.ok
         ? {
             ok: true,
@@ -1125,6 +1169,7 @@ export class BrowserLanMesh {
 function hasValidEndpointHintFields(pkt: {
   endpointId?: unknown;
   relayUrl?: unknown;
+  relayedAddr?: unknown;
   directAddrs?: unknown;
 }): boolean {
   const endpointOk =
@@ -1134,6 +1179,10 @@ function hasValidEndpointHintFields(pkt: {
   const relayOk =
     pkt.relayUrl === undefined ||
     (typeof pkt.relayUrl === 'string' && validateSafeRelayUrl(pkt.relayUrl) !== undefined);
+  const relayedOk =
+    pkt.relayedAddr === undefined ||
+    (typeof pkt.relayedAddr === 'string' &&
+      validateRelayedSocketAddr(pkt.relayedAddr) !== null);
   const addrsOk =
     pkt.directAddrs === undefined ||
     (Array.isArray(pkt.directAddrs) &&
@@ -1145,7 +1194,7 @@ function hasValidEndpointHintFields(pkt: {
           a.length <= 128 &&
           !/[\x00-\x1f\x7f]/.test(a),
       ));
-  return endpointOk && relayOk && addrsOk;
+  return endpointOk && relayOk && relayedOk && addrsOk;
 }
 
 /**

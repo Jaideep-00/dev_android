@@ -8,9 +8,27 @@ import {
   type LanSendResult,
   type LanWirePacket,
 } from './lanChannel';
-import type { AuthorId, Epoch, LocalIdentity, Message, RoomData, RoomId, Sequence } from './types';
+import type { 
+  AuthorId, 
+  Epoch, 
+  LocalIdentity, 
+  Message, 
+  RoomData, 
+  RoomId, 
+  Sequence, 
+  OutboxMessage,
+} from './types';
+import { 
+  OUTBOX_STORAGE_KEY,
+  OUTBOX_MAX_ATTEMPTS,
+  OUTBOX_BASE_RETRY_MS,
+  OUTBOX_MAX_RETRY_MS,
+  OUTBOX_DEFAULT_TTL_MS,
+} from './types';
 
 export const MAX_AUTO_RETRY_ATTEMPTS = 5;
+export const DURABLE_ACK_INTENT_STORAGE_KEY = 'devchat:durable_ack_intents';
+
 export const BASE_RETRY_DELAY_MS = 1_500;
 export const MAX_RETRY_DELAY_MS = 30_000;
 export const MAX_RETRY_BATCH = 16;
@@ -21,6 +39,13 @@ export const MAX_RETRY_BATCH = 16;
  * delivery.
  */
 export const ACK_TIMEOUT_MS = 20_000;
+export { 
+  OUTBOX_STORAGE_KEY,
+  OUTBOX_MAX_ATTEMPTS,
+  OUTBOX_BASE_RETRY_MS,
+  OUTBOX_MAX_RETRY_MS,
+  OUTBOX_DEFAULT_TTL_MS,
+};
 
 export type MessageAckPacket = Extract<LanWirePacket, { type: 'message_ack' }>;
 
@@ -416,4 +441,159 @@ export function requeueUnackedMessagesOnReconnect(
     room: { ...room, messages: nextMessages },
     requeuedIds,
   };
+}
+
+/** Creates a persistent outbox entry for a message being sent. */
+export function createOutboxMessage(
+  roomId: RoomId,
+  messageId: string,
+  authorId: AuthorId,
+  epoch: Epoch,
+  sequence: Sequence,
+  packetJson: string,
+  serializedBytes: number,
+  targetIds: AuthorId[],
+  hasHint: boolean,
+  nowMs: number = Date.now(),
+): OutboxMessage {
+  const key = `${roomId}:${messageId}`;
+  return {
+    key,
+    roomId,
+    messageId,
+    authorId,
+    epoch,
+    sequence,
+    packetJson,
+    serializedBytes,
+    createdAtMs: nowMs,
+    attempts: 0,
+    maxAttempts: OUTBOX_MAX_ATTEMPTS,
+    nextRetryAtMs: nowMs,
+    hasHint,
+    targetIds,
+    ttlMs: OUTBOX_DEFAULT_TTL_MS,
+  };
+}
+
+/** Computes the next retry delay with exponential backoff and jitter. */
+export function computeOutboxRetryDelayMs(attempt: number): number {
+  const safeAttempt = Number.isSafeInteger(attempt) && attempt > 0 ? attempt : 1;
+  const base = Math.min(OUTBOX_MAX_RETRY_MS, OUTBOX_BASE_RETRY_MS * 2 ** (safeAttempt - 1));
+  // Add jitter: ±25%
+  const jitter = base * 0.25 * (Math.random() * 2 - 1);
+  return Math.max(OUTBOX_BASE_RETRY_MS, Math.floor(base + jitter));
+}
+
+/** Gets outbox messages due for retry, considering connectivity hints. */
+export function getOutboxDueForRetry(
+  outbox: OutboxMessage[],
+  nowMs: number,
+  maxBatch: number = 16,
+): OutboxMessage[] {
+  return outbox
+    .filter((msg) => {
+      if (msg.attempts >= msg.maxAttempts) return false;
+      if (nowMs - msg.createdAtMs >= msg.ttlMs) return false;
+      return msg.nextRetryAtMs <= nowMs;
+    })
+    .sort((a, b) => a.nextRetryAtMs - b.nextRetryAtMs)
+    .slice(0, maxBatch);
+}
+
+/** Updates an outbox message after a send attempt. */
+export function updateOutboxAfterSend(
+  outbox: OutboxMessage[],
+  key: string,
+  success: boolean,
+  transportResult: 'lan_ok' | 'p2p_ok' | 'p2p_queued' | 'p2p_failed' | 'transport_error',
+  error?: string,
+  nowMs: number = Date.now(),
+): OutboxMessage[] {
+  return outbox.map((msg) => {
+    if (msg.key !== key) return msg;
+    if (success) {
+      // Message delivered - remove from outbox (ACK will confirm)
+      return { ...msg, attempts: msg.attempts + 1, lastTransportResult: transportResult };
+    }
+    const nextAttempt = msg.attempts + 1;
+    const delay = computeOutboxRetryDelayMs(nextAttempt);
+    return {
+      ...msg,
+      attempts: nextAttempt,
+      nextRetryAtMs: nowMs + delay,
+      lastError: error,
+      lastTransportResult: transportResult,
+    };
+  });
+}
+
+/** Removes acknowledged messages from outbox. */
+export function removeAckedFromOutbox(outbox: OutboxMessage[], messageId: string): OutboxMessage[] {
+  return outbox.filter((msg) => msg.messageId !== messageId);
+}
+
+/** Re-arms outbox messages on connectivity events (network change, peer reconnect, hint received). */
+export function rearmOutboxOnConnectivity(
+  outbox: OutboxMessage[],
+  nowMs: number = Date.now(),
+): OutboxMessage[] {
+  return outbox.map((msg) => {
+    // Only re-arm messages that have been waiting and now have a hint
+    if (msg.attempts > 0 && msg.hasHint && msg.nextRetryAtMs > nowMs) {
+      return { ...msg, nextRetryAtMs: nowMs };
+    }
+    return msg;
+  });
+}
+
+/** Loads outbox from localStorage. */
+export function loadOutbox(): OutboxMessage[] {
+  try {
+    const raw = typeof localStorage !== 'undefined' ? localStorage.getItem(OUTBOX_STORAGE_KEY) : null;
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        return parsed.filter((v): v is OutboxMessage =>
+          v && typeof v.key === 'string' && typeof v.roomId === 'string' && typeof v.messageId === 'string'
+        );
+      }
+    }
+  } catch {
+    // ignore storage failures
+  }
+  return [];
+}
+
+/** Saves outbox to localStorage. */
+export function saveOutbox(outbox: OutboxMessage[]): void {
+  try {
+    localStorage.setItem(OUTBOX_STORAGE_KEY, JSON.stringify(outbox));
+  } catch {
+    // ignore storage failures
+  }
+}
+
+/** Clears persisted outbox and durable ACK intent storage for a per-account reset. */
+export function clearPerAccountOutboxStorage(
+  storage: Pick<Storage, 'removeItem'> | undefined = typeof localStorage !== 'undefined'
+    ? localStorage
+    : undefined,
+): void {
+  if (!storage) return;
+  try {
+    storage.removeItem(OUTBOX_STORAGE_KEY);
+  } catch {
+    // ignore storage failures during reset
+  }
+  try {
+    storage.removeItem(DURABLE_ACK_INTENT_STORAGE_KEY);
+  } catch {
+    // ignore storage failures during reset
+  }
+}
+
+/** Prunes expired outbox messages. */
+export function pruneOutbox(outbox: OutboxMessage[], nowMs: number = Date.now()): OutboxMessage[] {
+  return outbox.filter((msg) => nowMs - msg.createdAtMs < msg.ttlMs);
 }

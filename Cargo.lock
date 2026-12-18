@@ -1479,6 +1479,7 @@ dependencies = [
  "tauri-build",
  "tauri-plugin-opener",
  "tokio",
+ "tracing",
  "zeroize",
 ]
 
@@ -1501,11 +1502,13 @@ dependencies = [
  "base64 0.22.1",
  "devchat-core",
  "devchat-crypto",
+ "devchat-quinn",
  "hex",
  "if-addrs",
  "p256",
  "rcgen",
  "rustls",
+ "rustls-native-certs",
  "rustls-pki-types",
  "serde",
  "serde_json",

@@ -4,23 +4,29 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["quinn"]
+quinn = ["devchat-quinn"]
+
 [dependencies]
 aes-gcm.workspace = true
 base64.workspace = true
-devchat-core = { path = "../devchat-core" }
+devchat-core = { path = "../devchat-core", features = [] }
 devchat-crypto = { path = "../devchat-crypto" }
+devchat-quinn = { path = "../devchat-quinn", optional = true }
 hex.workspace = true
 if-addrs.workspace = true
 p256.workspace = true
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-rustls-pki-types = "1"
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
+rustls-native-certs = "0.8"
+rustls-pki-types = "1"
 webpki-roots = "1"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "logging", "tls12"] }
 
 [dev-dependencies]
-rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
+rcgen = "0.14"

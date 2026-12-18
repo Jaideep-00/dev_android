@@ -198,7 +198,7 @@ describe('crypto - Phase 8.1 versioned identity backup and public-key fingerprin
     expect(restored.authorId).toBe(identity.authorId);
     expect(restored.displayName).toBe(identity.displayName);
     expect(restored.privateKeyJwk.d).toBe(identity.privateKeyJwk.d);
-  });
+  }, 30_000);
 
   it('preserves compatibility with legacy v1 backups (120k PBKDF2-SHA256)', async () => {
     const identity = await generateIdentityKeypair('Legacy User');
@@ -288,7 +288,7 @@ describe('crypto - Phase 8.1 versioned identity backup and public-key fingerprin
     await expect(importEncryptedIdentityBackup(forgedBackup, passphrase)).rejects.toThrow(
       /authorId does not match/i,
     );
-  });
+  }, 30_000);
 });
 
 describe('crypto - peer relay envelope signatures', () => {

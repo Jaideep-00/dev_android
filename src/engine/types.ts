@@ -202,6 +202,63 @@ export type DropReason =
   | 'removed_author'
   | 'stale_epoch';
 
+export type MessageTimelineStage =
+  | 'send_attempt'
+  | 'send_result'
+  | 'p2p_dial'
+  | 'p2p_queued'
+  | 'control_queue_full'
+  | 'rust_verified'
+  | 'rust_rejected'
+  | 'rust_held'
+  | 'unknown_sender_needs_log_sync'
+  | 'spool_deferred'
+  | 'spool_deferred_overflow'
+  | 'spool_page_unreadable'
+  | 'spool_ack_sent'
+  | 'ingest_accepted'
+  | 'ingest_dropped'
+  | 'ack_sent'
+  | 'ack_send_failed'
+  | 'ack_validated'
+  | 'ack_rejected'
+  | 'outbox_retry'
+  | 'network_change'
+  | 'rendezvous_announce'
+  | 'rendezvous_lookup'
+  | 'relay_config'
+  | 'error';
+
+/**
+ * Privacy-safe pipeline event. Uses only local timestamps, stage names,
+ * short non-reversible references, path kinds, normalized reason codes and
+ * counts/durations. Never contains message plaintext, keys, passwords or
+ * raw credentials.
+ */
+export interface MessageTimelineEvent {
+  atMs: number;
+  stage: MessageTimelineStage;
+  direction?: 'in' | 'out' | 'local';
+  messageRef?: string;
+  roomRef?: string;
+  peerRef?: string;
+  pathKind?: string;
+  lane?: string;
+  reason?: string;
+  durationMs?: number;
+  count?: number;
+  directAddrCount?: number;
+  relayedCandidate?: boolean;
+  relayUrlConfigured?: boolean;
+}
+
+export type TransportHealthStatus =
+  | 'unknown'
+  | 'disabled'
+  | 'configured'
+  | 'ready'
+  | 'failed';
+
 export interface DiagnosticsCounters {
   droppedDuplicate: number;
   droppedInvalidSignature: number;
@@ -215,6 +272,90 @@ export interface DiagnosticsCounters {
   relayReceiptsQueued?: number;
   /** Relay exhausted retries or TTL for the frame. */
   relayReceiptsFailed?: number;
+  /** Durable ACK intents pending retry. */
+  ackIntentsPending?: number;
+  /** Durable ACK intents that exceeded max retries. */
+  ackIntentsFailed?: number;
+  /** Native/rust verifier rejections grouped by normalized reason code. */
+  rejectedByReason?: Record<string, number>;
+  /** P2P dial attempts/results observed through the LAN mesh bridge. */
+  p2pDials?: number;
+  p2pDelivered?: number;
+  p2pFailed?: number;
+  p2pTimeouts?: number;
+  /** Control packets accepted into the bounded pending queue / queue full. */
+  p2pQueued?: number;
+  p2pQueueFull?: number;
+  /** Outbound data-message send attempts and hard transport failures. */
+  sendAttempts?: number;
+  sendTransportErrors?: number;
+  /** ACK lifecycle counters and latency (sender-side measurement). */
+  ackSent?: number;
+  ackSendFailed?: number;
+  ackReceived?: number;
+  ackValidated?: number;
+  ackRejected?: number;
+  ackLatencyTotalMs?: number;
+  ackLatencySamples?: number;
+  ackLastLatencyMs?: number;
+  /** Durable spool / deferred UI spool counters. */
+  spoolDeferred?: number;
+  spoolDeferredOverflow?: number;
+  spoolPageUnreadable?: number;
+  spoolRecovered?: number;
+  spoolAcked?: number;
+  /** Persistent outbox size / exhausted entries. */
+  outboxPending?: number;
+  outboxFailed?: number;
+  /** Network transition and rendezvous configuration health. */
+  networkChangeEvents?: number;
+  networkPollDetectedChanges?: number;
+  rendezvousAnnounceAttempts?: number;
+  rendezvousAnnounceSuccesses?: number;
+  rendezvousAnnounceFailures?: number;
+  rendezvousLookupAttempts?: number;
+  rendezvousLookupHits?: number;
+  rendezvousLookupFailures?: number;
+  relayConfigErrors?: number;
+  /** Fixed transport-health status codes (never raw error text). */
+  turnStatus?: TransportHealthStatus;
+  stunStatus?: TransportHealthStatus;
+  /** Normalized (allowlisted) code for the most recent transport error. */
+  lastTransportErrorCode?: string;
+  /** Local timestamps for recent pipeline/network events (ms since epoch). */
+  lastNetworkTransitionAtMs?: number;
+  lastVerifiedMessageAtMs?: number;
+  lastAckSentAtMs?: number;
+  /** Bounded, privacy-safe recent pipeline timeline (oldest first). */
+  messageTimeline?: MessageTimelineEvent[];
+  /** Number of oldest timeline events evicted once the bound was reached. */
+  timelineDropped?: number;
+}
+
+/** Durable outbound ACK intent for a received message that needs acknowledgement. */
+export interface DurableAckIntent {
+  /** Unique key for this ACK intent (roomId:messageId). */
+  key: string;
+  /** Room ID the message belongs to. */
+  roomId: RoomId;
+  /** Message ID being acknowledged. */
+  messageId: string;
+  /** Target peer (original sender) to receive the ACK. */
+  targetId: AuthorId;
+  /** Epoch of the message. */
+  epoch: Epoch;
+  /** Sequence number of the message. */
+  sequence: Sequence;
+  /** Native spool ID for this message (to check if still pending). */
+  spoolId?: string;
+  /** When this intent was created. */
+  createdAtMs: number;
+  /** Number of send attempts made. */
+  attempts: number;
+  /** Next scheduled retry time (ms since epoch). */
+  nextRetryAtMs: number;
+  /** Maximum retry attempts before giving up. */
+  maxAttempts: number;
 }
 
 export interface EpochKeyRecord {
@@ -365,6 +506,50 @@ export interface SimNetSettings {
   partitioned: boolean;
   autoReplyEnabled: boolean;
 }
+
+/** Persistent outbox message for connectivity-aware retry. */
+export interface OutboxMessage {
+  /** Unique key: roomId:messageId */
+  key: string;
+  roomId: RoomId;
+  messageId: string;
+  authorId: AuthorId;
+  epoch: Epoch;
+  sequence: Sequence;
+  /** Serialized encrypted packet ready to send. */
+  packetJson: string;
+  /** Serialized byte length. */
+  serializedBytes: number;
+  /** When this message was first queued. */
+  createdAtMs: number;
+  /** Number of send attempts made. */
+  attempts: number;
+  /** Maximum retry attempts (time-based, not hard cap). */
+  maxAttempts: number;
+  /** Next scheduled retry time (ms since epoch). */
+  nextRetryAtMs: number;
+  /** Last failure reason for diagnostics. */
+  lastError?: string;
+  /** Last transport result summary. */
+  lastTransportResult?: 'lan_ok' | 'p2p_ok' | 'p2p_queued' | 'p2p_failed' | 'transport_error';
+  /** Whether we have a valid peer hint for the target(s). */
+  hasHint: boolean;
+  /** Target peer IDs (for multi-target messages like collab events). */
+  targetIds: AuthorId[];
+  /** Time-to-live: messages expire after this many ms. */
+  ttlMs: number;
+}
+
+/** Outbox persistence key. */
+export const OUTBOX_STORAGE_KEY = 'devchat:outbox:v1';
+/** Default max retry attempts (effectively unbounded by count, bounded by TTL). */
+export const OUTBOX_MAX_ATTEMPTS = 1000;
+/** Base retry delay for outbox (5 seconds). */
+export const OUTBOX_BASE_RETRY_MS = 5_000;
+/** Maximum retry delay for outbox (5 minutes). */
+export const OUTBOX_MAX_RETRY_MS = 5 * 60 * 1000;
+/** Default TTL for outbox messages (7 days). */
+export const OUTBOX_DEFAULT_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
 export interface AppScreenState {
   screen:

@@ -24,51 +24,45 @@ pub const MAX_HELD_UNKNOWN_BYTES: usize = 256 * 1024;
 pub const NORMAL_FRESHNESS_WINDOW_MS: u64 = 5 * 60 * 1000;
 pub const PEER_RATE_WINDOW_MS: u64 = 10_000;
 pub const MAX_PEER_PACKETS_PER_WINDOW: usize = 240;
+/// Maximum number of rate-limit keys to track (prevents unbounded growth from spoofed IPs).
+pub const MAX_RATE_LIMIT_KEYS: usize = 10_000;
 pub const MAX_SEQUENCE_GAP: u64 = 10_000;
 const MESSAGE_SIGNATURE_DOMAIN: &str = "devchat:message:v1:";
 
-/// Normalizes source IP for rate-limiting keys.
-/// Handles IPv4, IPv6, and IPv4-mapped IPv6 addresses.
-fn normalize_source_ip(source_addr: String) -> String {
-    if source_addr.is_empty() {
+/// Normalizes a source IP address for rate-limiting keys.
+/// Handles IPv4, IPv6, IPv4-mapped IPv6 (::ffff:192.168.1.1), and bracketed IPv6 with ports.
+fn normalize_source_ip(addr: &str) -> String {
+    let addr = addr.trim();
+    if addr.is_empty() {
         return "unknown".to_string();
     }
-    // Parse as socket addr to extract IP
-    if let Ok(socket_addr) = source_addr.parse::<std::net::SocketAddr>() {
-        return normalize_ip(socket_addr.ip()).to_string();
-    }
-    // Fallback: try to extract IP from formats like "192.168.1.1:41739" or "[::1]:41739"
-    if let Some(last_colon) = source_addr.rfind(':') {
-        let potential_ip = &source_addr[..last_colon];
-        // Handle bracketed IPv6
-        if potential_ip.starts_with('[') && potential_ip.ends_with(']') {
-            if let Ok(ip) = potential_ip[1..potential_ip.len()-1].parse::<std::net::IpAddr>() {
-                return normalize_ip(ip).to_string();
-            }
-        }
-        if let Ok(ip) = potential_ip.parse::<std::net::IpAddr>() {
-            return normalize_ip(ip).to_string();
-        }
-    }
-    // If all parsing fails, use the raw address but sanitize
-    source_addr.replace([':', '[', ']'], "_")
-}
 
-fn normalize_ip(ip: std::net::IpAddr) -> std::net::IpAddr {
-    match ip {
-        std::net::IpAddr::V4(v4) => {
-            // Map IPv4-mapped IPv6 to IPv4
-            std::net::IpAddr::V4(v4)
+    // Remove brackets if present (IPv6 with port: [::1]:41739)
+    let addr = if addr.starts_with('[') && addr.contains("]:") {
+        addr[1..addr.len() - 1].split("]:").next().unwrap_or(addr)
+    } else {
+        addr
+    };
+
+    // Check for IPv4-mapped IPv6 (::ffff:192.168.1.1)
+    if addr.starts_with("::ffff:") {
+        if let Some(ipv4) = addr.strip_prefix("::ffff:") {
+            return ipv4.to_string();
         }
-        std::net::IpAddr::V6(v6) => {
-            // Convert IPv4-mapped IPv6 to IPv4
-            if let Some(v4) = v6.to_ipv4_mapped() {
-                std::net::IpAddr::V4(v4)
-            } else {
-                std::net::IpAddr::V6(v6)
+    }
+
+    // If it contains both colons and dots, it might be IPv4-mapped or IPv6 with embedded IPv4
+    if addr.contains(':') && addr.contains('.') {
+        let parts: Vec<&str> = addr.split(':').collect();
+        if let Some(last) = parts.last() {
+            if last.contains('.') && last.split('.').count() == 4 {
+                return last.to_string();
             }
         }
     }
+
+    // Return as-is for IPv4 or IPv6
+    addr.to_string()
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -206,6 +200,13 @@ pub enum VerifiedEvent {
     Message(VerifiedMessage),
     Control(VerifiedControlEvent),
     UnknownSenderNeedsLogSync {
+        room_id: String,
+        sender_id: String,
+    },
+    /// Data arrived before the frontend synced this room snapshot into the
+    /// native verifier. The packet is held in a bounded queue and re-verified
+    /// automatically when `sync_rooms` runs; this is not a terminal rejection.
+    RoomSnapshotPending {
         room_id: String,
         sender_id: String,
     },
@@ -364,6 +365,10 @@ struct HeldUnknownPacket {
     lane: TrafficLane,
     path_kind: TransportPathKind,
     sender_endpoint_id: Option<String>,
+    /// True when the packet was held because its room snapshot had not synced
+    /// yet; it is re-verified as soon as the room exists, even if the sender
+    /// still needs a member-log sync.
+    awaiting_room_sync: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -487,6 +492,270 @@ fn verify_p256_ecdsa_message(
     vk.verify(canonical_payload.as_bytes(), &sig).is_ok()
 }
 
+/// Verifies a P-256 ECDSA signature for control packets.
+fn verify_p256_ecdsa(jwk: &VerifierPublicJwk, canonical_payload: &str, signature_hex: &str) -> bool {
+    verify_p256_ecdsa_message(jwk, canonical_payload, signature_hex)
+}
+
+/// Computes the canonical payload for a control packet type and returns it for signature verification.
+/// Returns None if the packet type is not recognized or required fields are missing.
+fn canonical_control_payload(pkt_type: &str, obj: &serde_json::Map<String, serde_json::Value>) -> Option<String> {
+    match pkt_type {
+        "hello" => {
+            let sender_id = obj.get("senderId")?.as_str()?;
+            let public_key_jwk = obj.get("publicKeyJwk")?;
+            let endpoint_id = obj.get("endpointId")?.as_str()?;
+            let relay_url = obj.get("relayUrl").and_then(|v| v.as_str()).unwrap_or("");
+            let direct_addrs = obj.get("directAddrs").and_then(|v| v.as_array())
+                .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(","))
+                .unwrap_or_default();
+            let room_ids = obj.get("roomIds").and_then(|v| v.as_array())
+                .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(","))
+                .unwrap_or_default();
+            Some(format!("devchat:hello:v1:{}:{}:{}:{}:{}:{}", sender_id, public_key_jwk, endpoint_id, relay_url, direct_addrs, room_ids))
+        }
+        "join_request" => {
+            let sender_id = obj.get("senderId")?.as_str()?;
+            let target_id = obj.get("targetId")?.as_str()?;
+            let request_id = obj.get("requestId")?.as_str()?;
+            let room_id = obj.get("roomId")?.as_str()?;
+            let epoch = obj.get("epoch")?.as_u64()?;
+            let host_nonce_hex = obj.get("hostNonceHex")?.as_str()?;
+            let pake_share_b_hex = obj.get("pakeShareBHex")?.as_str()?;
+            let timestamp_ms = obj.get("timestampMs")?.as_u64()?;
+            let owner_id = obj.get("ownerId").and_then(|v| v.as_str()).unwrap_or("");
+            let owner_public_key_jwk = obj.get("ownerPublicKeyJwk").cloned().unwrap_or(serde_json::Value::Null);
+            let admin_delegation = obj.get("adminDelegation").cloned().unwrap_or(serde_json::Value::Null);
+            Some(format!("devchat:join_request:v1:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}", 
+                sender_id, target_id, request_id, room_id, epoch, host_nonce_hex, pake_share_b_hex, timestamp_ms, owner_id, owner_public_key_jwk, admin_delegation))
+        }
+        "join_challenge" => {
+            let sender_id = obj.get("senderId")?.as_str()?;
+            let target_id = obj.get("targetId")?.as_str()?;
+            let request_id = obj.get("requestId")?.as_str()?;
+            let room_id = obj.get("roomId")?.as_str()?;
+            let epoch = obj.get("epoch")?.as_u64()?;
+            let pake_share_a_hex = obj.get("pakeShareAHex")?.as_str()?;
+            let key_confirm_a_hex = obj.get("keyConfirmAHex")?.as_str()?;
+            let timestamp_ms = obj.get("timestampMs")?.as_u64()?;
+            Some(format!("devchat:join_challenge:v1:{}:{}:{}:{}:{}:{}:{}:{}", 
+                sender_id, target_id, request_id, room_id, epoch, pake_share_a_hex, key_confirm_a_hex, timestamp_ms))
+        }
+        "join_auth" => {
+            let sender_id = obj.get("senderId")?.as_str()?;
+            let target_id = obj.get("targetId")?.as_str()?;
+            let request_id = obj.get("requestId")?.as_str()?;
+            let room_id = obj.get("roomId")?.as_str()?;
+            let epoch = obj.get("epoch")?.as_u64()?;
+            let pake_share_a_hex = obj.get("pakeShareAHex")?.as_str()?;
+            let key_confirm_a_hex = obj.get("keyConfirmAHex")?.as_str()?;
+            let timestamp_ms = obj.get("timestampMs")?.as_u64()?;
+            Some(format!("devchat:join_auth:v1:{}:{}:{}:{}:{}:{}:{}:{}", 
+                sender_id, target_id, request_id, room_id, epoch, pake_share_a_hex, key_confirm_a_hex, timestamp_ms))
+        }
+        "join_accept" => {
+            let sender_id = obj.get("senderId")?.as_str()?;
+            let target_id = obj.get("targetId")?.as_str()?;
+            let request_id = obj.get("requestId")?.as_str()?;
+            let room_id = obj.get("roomId")?.as_str()?;
+            let room_meta = obj.get("roomMeta")?;
+            let key_epoch = obj.get("keyEpoch")?.as_u64()?;
+            let wrapped_key = obj.get("wrappedKey")?;
+            let code_proof_hex = obj.get("codeProofHex")?.as_str()?;
+            let key_confirm_b_hex = obj.get("keyConfirmBHex").and_then(|v| v.as_str()).unwrap_or("");
+            Some(format!("devchat:join_accept:v1:{}:{}:{}:{}:{}:{}:{}:{}:{}", 
+                sender_id, target_id, request_id, room_id, room_meta, key_epoch, wrapped_key, code_proof_hex, key_confirm_b_hex))
+        }
+        "join_reject" => {
+            let sender_id = obj.get("senderId")?.as_str()?;
+            let target_id = obj.get("targetId")?.as_str()?;
+            let request_id = obj.get("requestId")?.as_str()?;
+            let reason = obj.get("reason")?.as_str()?;
+            let attempts_remaining = obj.get("attemptsRemaining")?.as_u64()?;
+            let code_proof_hex = obj.get("codeProofHex")?.as_str()?;
+            Some(format!("devchat:join_reject:v1:{}:{}:{}:{}:{}:{}", 
+                sender_id, target_id, request_id, reason, attempts_remaining, code_proof_hex))
+        }
+        "message_ack" => {
+            let sender_id = obj.get("senderId")?.as_str()?;
+            let target_id = obj.get("targetId")?.as_str()?;
+            let room_id = obj.get("roomId")?.as_str()?;
+            let message_id = obj.get("messageId")?.as_str()?;
+            let epoch = obj.get("epoch")?.as_u64()?;
+            let sequence = obj.get("sequence")?.as_u64()?;
+            Some(format!("devchat-message-ack-v1:{}:{}:{}:{}:{}:{}", room_id, target_id, sender_id, message_id, epoch, sequence))
+        }
+        "key_rotate" => {
+            let sender_id = obj.get("senderId")?.as_str()?;
+            let room_id = obj.get("roomId")?.as_str()?;
+            let removed_member_id = obj.get("removedMemberId")?.as_str()?;
+            let new_epoch = obj.get("newEpoch")?.as_u64()?;
+            let wrapped_keys = obj.get("wrappedKeys")?;
+            let rotation_kind = obj.get("rotationKind").and_then(|v| v.as_str()).unwrap_or("member_removal");
+            Some(format!("devchat:key_rotate:v1:{}:{}:{}:{}:{}:{}", 
+                sender_id, room_id, removed_member_id, new_epoch, wrapped_keys, rotation_kind))
+        }
+        "key_rotate_ack" => {
+            let sender_id = obj.get("senderId")?.as_str()?;
+            let target_id = obj.get("targetId")?.as_str()?;
+            let room_id = obj.get("roomId")?.as_str()?;
+            let epoch = obj.get("epoch")?.as_u64()?;
+            Some(format!("devchat:key_rotate_ack:v1:{}:{}:{}:{}", sender_id, target_id, room_id, epoch))
+        }
+        "member_joined" => {
+            let sender_id = obj.get("senderId")?.as_str()?;
+            let room_id = obj.get("roomId")?.as_str()?;
+            let member = obj.get("member")?;
+            Some(format!("devchat:member_joined:v1:{}:{}:{}", sender_id, room_id, member))
+        }
+        "sync_request" => {
+            let sender_id = obj.get("senderId")?.as_str()?;
+            let target_id = obj.get("targetId")?.as_str()?;
+            let room_id = obj.get("roomId")?.as_str()?;
+            let current_epoch = obj.get("currentEpoch").and_then(|v| v.as_u64()).unwrap_or(0);
+            let member_log_version = obj.get("memberLogVersion").and_then(|v| v.as_u64()).unwrap_or(0);
+            Some(format!("devchat:sync_request:v1:{}:{}:{}:{}:{}", sender_id, target_id, room_id, current_epoch, member_log_version))
+        }
+        "member_log_sync" => {
+            let sender_id = obj.get("senderId")?.as_str()?;
+            let room_id = obj.get("roomId")?.as_str()?;
+            let from_version = obj.get("fromVersion")?.as_u64()?;
+            Some(format!("devchat:member_log_sync:v1:{}:{}:{}", sender_id, room_id, from_version))
+        }
+        "roster_sync" => {
+            let sender_id = obj.get("senderId")?.as_str()?;
+            let room_id = obj.get("roomId")?.as_str()?;
+            let epoch = obj.get("epoch")?.as_u64()?;
+            let entries = obj.get("entries")?;
+            Some(format!("devchat:roster_sync:v1:{}:{}:{}:{}", sender_id, room_id, epoch, entries))
+        }
+        "history_share" => {
+            let sender_id = obj.get("senderId")?.as_str()?;
+            let target_id = obj.get("targetId")?.as_str()?;
+            let room_id = obj.get("roomId")?.as_str()?;
+            let shared_count = obj.get("sharedCount")?.as_u64()?;
+            let wrapped_key = obj.get("wrappedKey")?;
+            let ciphertext_hex = obj.get("ciphertextHex")?.as_str()?;
+            Some(format!("devchat:history_share:v1:{}:{}:{}:{}:{}:{}", sender_id, target_id, room_id, shared_count, wrapped_key, ciphertext_hex))
+        }
+        "file_accept" => {
+            let sender_id = obj.get("senderId")?.as_str()?;
+            let target_id = obj.get("targetId")?.as_str()?;
+            let room_id = obj.get("roomId")?.as_str()?;
+            let file_id = obj.get("fileId")?.as_str()?;
+            let epoch = obj.get("epoch")?.as_u64()?;
+            Some(format!("devchat:file_accept:v1:{}:{}:{}:{}:{}", sender_id, target_id, room_id, file_id, epoch))
+        }
+        "file_chunk_req" => {
+            let sender_id = obj.get("senderId")?.as_str()?;
+            let target_id = obj.get("targetId")?.as_str()?;
+            let room_id = obj.get("roomId")?.as_str()?;
+            let file_id = obj.get("fileId")?.as_str()?;
+            let epoch = obj.get("epoch")?.as_u64()?;
+            let chunk_indices = obj.get("chunkIndices")?;
+            Some(format!("devchat:file_chunk_req:v1:{}:{}:{}:{}:{}:{}", sender_id, target_id, room_id, file_id, epoch, chunk_indices))
+        }
+        "file_chunk" => {
+            let sender_id = obj.get("senderId")?.as_str()?;
+            let target_id = obj.get("targetId")?.as_str()?;
+            let room_id = obj.get("roomId")?.as_str()?;
+            let file_id = obj.get("fileId")?.as_str()?;
+            let epoch = obj.get("epoch")?.as_u64()?;
+            let chunk_index = obj.get("chunkIndex")?.as_u64()?;
+            let chunk_hash_hex = obj.get("chunkHashHex")?.as_str()?;
+            Some(format!("devchat:file_chunk:v1:{}:{}:{}:{}:{}:{}:{}", sender_id, target_id, room_id, file_id, epoch, chunk_index, chunk_hash_hex))
+        }
+        "file_cancel" => {
+            let sender_id = obj.get("senderId")?.as_str()?;
+            let target_id = obj.get("targetId")?.as_str()?;
+            let room_id = obj.get("roomId")?.as_str()?;
+            let file_id = obj.get("fileId")?.as_str()?;
+            let epoch = obj.get("epoch")?.as_u64()?;
+            let reason = obj.get("reason").and_then(|v| v.as_str()).unwrap_or("");
+            Some(format!("devchat:file_cancel:v1:{}:{}:{}:{}:{}:{}", sender_id, target_id, room_id, file_id, epoch, reason))
+        }
+        "collab_event" => {
+            let sender_id = obj.get("senderId")?.as_str()?;
+            let room_id = obj.get("roomId")?.as_str()?;
+            let event = obj.get("event")?;
+            Some(format!("devchat:collab_event:v1:{}:{}:{}", sender_id, room_id, event))
+        }
+        "peer_relay" => {
+            let version = obj.get("version")?.as_u64().unwrap_or(1);
+            let room_id = obj.get("roomId")?.as_str()?;
+            let sender_id = obj.get("senderId")?.as_str()?;
+            let target_id = obj.get("targetId")?.as_str()?;
+            let relay_peer_id = obj.get("relayPeerId")?.as_str()?;
+            let hop_count = obj.get("hopCount")?.as_u64().unwrap_or(1);
+            let frame_id = obj.get("frameId")?.as_str()?;
+            let opaque_payload_json = obj.get("opaquePayloadJson")?.as_str()?;
+            let epoch = obj.get("epoch")?.as_u64().unwrap_or(1);
+            Some(format!("devchat:peer_relay:v1:{}:{}:{}:{}:{}:{}:{}:{}:{}", version, room_id, sender_id, target_id, relay_peer_id, hop_count, frame_id, opaque_payload_json, epoch))
+        }
+        "relay_receipt" => {
+            let relay_id = obj.get("relayId")?.as_str()?;
+            let room_id = obj.get("roomId")?.as_str()?;
+            let frame_id = obj.get("frameId")?.as_str()?;
+            let original_sender_id = obj.get("originalSenderId")?.as_str()?;
+            let frame_target_id = obj.get("frameTargetId")?.as_str()?;
+            let disposition = obj.get("disposition")?.as_str()?;
+            let reason = obj.get("reason").and_then(|v| v.as_str()).unwrap_or("");
+            let timestamp_ms = obj.get("timestampMs")?.as_u64()?;
+            Some(format!("devchat:relay_receipt:v1:{}:{}:{}:{}:{}:{}:{}:{}", relay_id, room_id, frame_id, original_sender_id, frame_target_id, disposition, reason, timestamp_ms))
+        }
+        "localhost_share_request" => {
+            let sender_id = obj.get("senderId")?.as_str()?;
+            let target_id = obj.get("targetId")?.as_str()?;
+            let room_id = obj.get("roomId")?.as_str()?;
+            let share_id = obj.get("shareId")?.as_str()?;
+            let port = obj.get("port")?.as_u64()?;
+            let duration_minutes = obj.get("durationMinutes")?.as_u64()?;
+            let scope = obj.get("scope").and_then(|v| v.as_str()).unwrap_or("");
+            let label = obj.get("label")?.as_str()?;
+            let epoch = obj.get("epoch")?.as_u64()?;
+            Some(format!("devchat:localhost_share_request:v1:{}:{}:{}:{}:{}:{}:{}:{}:{}", sender_id, target_id, room_id, share_id, port, duration_minutes, scope, label, epoch))
+        }
+        "localhost_share_response" => {
+            let sender_id = obj.get("senderId")?.as_str()?;
+            let target_id = obj.get("targetId")?.as_str()?;
+            let room_id = obj.get("roomId")?.as_str()?;
+            let share_id = obj.get("shareId")?.as_str()?;
+            let approved = obj.get("approved")?.as_bool().unwrap_or(false);
+            let reason = obj.get("reason").and_then(|v| v.as_str()).unwrap_or("");
+            let epoch = obj.get("epoch")?.as_u64()?;
+            Some(format!("devchat:localhost_share_response:v1:{}:{}:{}:{}:{}:{}:{}", sender_id, target_id, room_id, share_id, approved, reason, epoch))
+        }
+        "localhost_share_revoke" => {
+            let sender_id = obj.get("senderId")?.as_str()?;
+            let target_id = obj.get("targetId")?.as_str()?;
+            let room_id = obj.get("roomId")?.as_str()?;
+            let share_id = obj.get("shareId")?.as_str()?;
+            let reason = obj.get("reason").and_then(|v| v.as_str()).unwrap_or("");
+            let epoch = obj.get("epoch")?.as_u64()?;
+            Some(format!("devchat:localhost_share_revoke:v1:{}:{}:{}:{}:{}:{}", sender_id, target_id, room_id, share_id, reason, epoch))
+        }
+        "punch_coord" => {
+            let sender_id = obj.get("senderId")?.as_str()?;
+            let target_id = obj.get("targetId")?.as_str()?;
+            let session_id = obj.get("sessionId")?.as_str()?;
+            let delay_ms = obj.get("delayMs")?.as_u64().unwrap_or(0);
+            let duration_ms = obj.get("durationMs")?.as_u64().unwrap_or(0);
+            Some(format!("devchat:punch_coord:v1:{}:{}:{}:{}:{}", sender_id, target_id, session_id, delay_ms, duration_ms))
+        }
+        "lab_control" => {
+            let sender_id = obj.get("senderId")?.as_str()?;
+            let target_id = obj.get("targetId")?.as_str()?;
+            let room_id = obj.get("roomId")?.as_str()?;
+            let assignment_id = obj.get("assignmentId")?.as_str()?;
+            let action = obj.get("action").and_then(|v| v.as_str()).unwrap_or("");
+            let status = obj.get("status").and_then(|v| v.as_str()).unwrap_or("");
+            let attachment_file_id = obj.get("attachmentFileId").and_then(|v| v.as_str()).unwrap_or("");
+            Some(format!("devchat:lab_control:v1:{}:{}:{}:{}:{}:{}:{}", sender_id, target_id, room_id, assignment_id, action, status, attachment_file_id))
+        }
+        _ => None,
+    }
+}
+
 fn decrypt_aes256_gcm_hex(key_b64: &str, aad: &[u8], ciphertext_hex: &str) -> Result<String, VerifierRejectReason> {
     let key_bytes = B64_STD
         .decode(key_b64.trim())
@@ -533,6 +802,10 @@ pub struct IncomingVerifier {
     dropped_diagnostic_notices: u64,
     emit_retry_scheduled: Arc<AtomicBool>,
     pub queue: BoundedVerifiedQueue,
+    /// Track if the verifier has been poisoned and needs recovery
+    poisoned: bool,
+    /// Track if we're currently in a shutdown sequence
+    shutting_down: bool,
 }
 
 impl IncomingVerifier {
@@ -549,6 +822,8 @@ impl IncomingVerifier {
             dropped_diagnostic_notices: 0,
             emit_retry_scheduled: Arc::new(AtomicBool::new(false)),
             queue: BoundedVerifiedQueue::new(limits),
+            poisoned: false,
+            shutting_down: false,
         }
     }
 
@@ -565,6 +840,46 @@ impl IncomingVerifier {
         self.dropped_diagnostic_notices = 0;
         self.emit_retry_scheduled.store(false, Ordering::SeqCst);
         while self.queue.pop_one().is_some() {}
+        self.poisoned = false;
+        self.shutting_down = false;
+    }
+
+    /// Check if the verifier has been poisoned and needs recovery.
+    pub fn is_poisoned(&self) -> bool {
+        self.poisoned
+    }
+
+    /// Mark the verifier as poisoned, triggering recovery on next access.
+    pub fn mark_poisoned(&mut self) {
+        self.poisoned = true;
+    }
+
+    /// Recover from a poisoned state by clearing the poisoned flag and attempting
+    /// to recover internal state. Returns true if recovery was successful.
+    pub fn recover_from_poisoned(&mut self) -> bool {
+        if !self.poisoned {
+            return true;
+        }
+        // Attempt to recover internal state
+        // Note: We cannot fully recover all state, but we can clear the poisoned flag
+        // and allow the verifier to continue operating. Some in-memory state may be lost.
+        self.poisoned = false;
+        true
+    }
+
+    /// Begin shutdown sequence. During shutdown, the verifier will:
+    /// 1. Stop accepting new packets
+    /// 2. Flush pending events to durable storage
+    /// 3. Drain the queue
+    /// 4. Clear in-memory state
+    pub fn begin_shutdown(&mut self) {
+        self.shutting_down = true;
+        // Don't accept new packets during shutdown
+    }
+
+    /// Check if verifier is in shutdown mode
+    pub fn is_shutting_down(&self) -> bool {
+        self.shutting_down
     }
 
     fn contains_required_sync_notice(&self, room_id: &str, sender_id: &str) -> bool {
@@ -704,7 +1019,27 @@ impl IncomingVerifier {
         self.held_unknown.len()
     }
 
+    pub fn held_room_sync_len(&self) -> usize {
+        self.held_unknown
+            .iter()
+            .filter(|held| held.awaiting_room_sync)
+            .count()
+    }
+
     fn check_peer_rate_limit(&mut self, peer_key: &str, now_ms: u64) -> bool {
+        // Bound the rate_windows map to prevent unbounded growth from spoofed IPs
+        if self.rate_windows.len() >= MAX_RATE_LIMIT_KEYS && !self.rate_windows.contains_key(peer_key) {
+            // Evict the oldest entry (by first timestamp) to make room
+            let oldest_key = self
+                .rate_windows
+                .iter()
+                .filter_map(|(k, v)| v.front().map(|&ts| (k.clone(), ts)))
+                .min_by_key(|(_, ts)| *ts)
+                .map(|(k, _)| k);
+            if let Some(k) = oldest_key {
+                self.rate_windows.remove(&k);
+            }
+        }
         let win = self.rate_windows.entry(peer_key.to_string()).or_default();
         let cutoff = now_ms.saturating_sub(PEER_RATE_WINDOW_MS);
         while let Some(&front) = win.front() {
@@ -752,12 +1087,18 @@ impl IncomingVerifier {
 
         while let Some(held) = self.held_unknown.pop_front() {
             let matches_room = room_id.map(|r| r == held.room_id).unwrap_or(true);
-            let known_now = self
+            let room_synced = self.rooms.contains_key(&held.room_id);
+            let sender_known = self
                 .rooms
                 .get(&held.room_id)
                 .and_then(|r| r.members.get(&held.sender_id))
                 .is_some();
-            if matches_room && known_now {
+            let ready = if held.awaiting_room_sync {
+                room_synced
+            } else {
+                room_synced && sender_known
+            };
+            if matches_room && ready {
                 let outcome = self.verify_and_enqueue_bytes(
                     held.raw_json.as_bytes(),
                     &IngressContext {
@@ -770,7 +1111,12 @@ impl IncomingVerifier {
                     },
                     backend,
                 );
-                results.push(outcome);
+                // A held-because-room-missing packet can still turn out to be
+                // from an unknown sender; verify_and_enqueue_bytes has already
+                // re-held it in that case. Only surface actionable outcomes.
+                if !matches!(outcome, VerifiedEvent::RoomSnapshotPending { .. }) {
+                    results.push(outcome);
+                }
             } else {
                 next_bytes += held.raw_json.len();
                 remaining.push_back(held);
@@ -788,6 +1134,20 @@ impl IncomingVerifier {
         ctx: &IngressContext,
         backend: &dyn ReplayAndSpoolBackend,
     ) -> VerifiedEvent {
+        // Check if verifier is shutting down
+        if self.shutting_down {
+            return VerifiedEvent::Rejected {
+                reason: VerifierRejectReason::PersistenceFailed,
+                room_id: None,
+                sender_id: None,
+            };
+        }
+
+        // Check if verifier was poisoned and attempt recovery
+        if self.poisoned {
+            let _ = self.recover_from_poisoned();
+        }
+
         // 1. Packet size check before any allocation/JSON parsing
         let max_bytes = match ctx.lane {
             TrafficLane::Bulk => MAX_BULK_VERIFIER_PACKET_BYTES,
@@ -909,12 +1269,10 @@ impl IncomingVerifier {
                         .and_then(|v| v.as_str())
                         .map(|s| s.to_string())
                 });
-            // For unauthenticated control packets, rate-limit by normalized source IP.
-            // Only after signature verification (for data packets) do we rate-limit by authenticated author ID.
             let rate_key = if pkt_type == "join_request" || pkt_type == "punch_coord" {
-                format!("ip:{}", normalize_source_ip(ctx.source_addr.clone()))
+                format!("ip:{}", normalize_source_ip(&ctx.source_addr))
             } else {
-                format!("ip:{}", normalize_source_ip(ctx.source_addr.clone()))
+                envelope_sender_id.to_string()
             };
             if !self.check_peer_rate_limit(&rate_key, ctx.now_ms) {
                 return VerifiedEvent::Rejected {
@@ -935,6 +1293,75 @@ impl IncomingVerifier {
                     }
                 }
             }
+
+            // Verify signature for control packets that require it.
+            // Packets without signatures (have, want, admin_delegation, admin_action)
+            // are explicitly marked as unverified and will be verified at the application layer.
+            let requires_signature = matches!(
+                pkt_type,
+                "hello"
+                    | "join_request"
+                    | "join_challenge"
+                    | "join_auth"
+                    | "join_accept"
+                    | "join_reject"
+                    | "message_ack"
+                    | "key_rotate"
+                    | "key_rotate_ack"
+                    | "member_joined"
+                    | "sync_request"
+                    | "member_log_sync"
+                    | "roster_sync"
+                    | "history_share"
+                    | "file_accept"
+                    | "file_chunk_req"
+                    | "file_chunk"
+                    | "file_cancel"
+                    | "collab_event"
+                    | "peer_relay"
+                    | "relay_receipt"
+                    | "localhost_share_request"
+                    | "localhost_share_response"
+                    | "localhost_share_revoke"
+                    | "punch_coord"
+                    | "lab_control"
+            );
+
+            let signature_verified = if requires_signature {
+                // Get sender's public key from room snapshot
+                let sender_jwk = room_id_opt.as_ref()
+                    .and_then(|rid| self.rooms.get(rid))
+                    .and_then(|room| room.members.get(envelope_sender_id))
+                    .and_then(|m| m.public_key_jwk.clone());
+
+                if let Some(jwk) = sender_jwk {
+                    // Extract signature from packet
+                    let signature_hex = obj.get("signatureHex").and_then(|v| v.as_str());
+                    if let Some(sig_hex) = signature_hex {
+                        // Compute canonical payload for this packet type
+                        if let Some(canonical) = canonical_control_payload(pkt_type, obj) {
+                            verify_p256_ecdsa(&jwk, &canonical, sig_hex)
+                        } else {
+                            false // Unknown canonical format
+                        }
+                    } else {
+                        false // Missing signature
+                    }
+                } else {
+                    false // Sender not in room snapshot
+                }
+            } else {
+                true // Packets without signatures are admitted but marked unverified
+            };
+
+            if requires_signature && !signature_verified {
+                return VerifiedEvent::Rejected {
+                    reason: VerifierRejectReason::InvalidSignature,
+                    room_id: room_id_opt,
+                    sender_id: Some(envelope_sender_id.to_string()),
+                };
+            }
+
             let evt = VerifiedEvent::Control(VerifiedControlEvent {
                 packet_type: pkt_type.to_string(),
                 room_id: room_id_opt.clone(),
@@ -1031,12 +1458,33 @@ impl IncomingVerifier {
 
         // 5. Sender membership using synced verified member-log state (check unknown or removed BEFORE crypto!)
         let Some(room) = self.rooms.get(room_id).cloned() else {
+            // Room snapshot has not reached the native verifier yet (startup,
+            // account switch, resume). Hold bounded copies and re-verify after
+            // `sync_rooms` instead of terminally rejecting valid data.
+            self.hold_unknown_packet(HeldUnknownPacket {
+                room_id: room_id.to_string(),
+                sender_id: author_id.to_string(),
+                raw_json: trimmed.to_string(),
+                source_addr: ctx.source_addr.clone(),
+                lane: ctx.lane,
+                path_kind: ctx.path_kind,
+                sender_endpoint_id: ctx.sender_endpoint_id.clone(),
+                awaiting_room_sync: true,
+            });
+            return VerifiedEvent::RoomSnapshotPending {
+                room_id: room_id.to_string(),
+                sender_id: author_id.to_string(),
+            };
+        };
+
+        // 6. Per-peer rate limit before crypto
+        if !self.check_peer_rate_limit(author_id, ctx.now_ms) {
             return VerifiedEvent::Rejected {
-                reason: VerifierRejectReason::InvalidRoom,
+                reason: VerifierRejectReason::RateLimited,
                 room_id: Some(room_id.to_string()),
                 sender_id: Some(author_id.to_string()),
             };
-        };
+        }
 
         let Some(author_member) = room.members.get(author_id).cloned() else {
             // Bounded Unknown-Sender Holding Area: hold and request missing member log!
@@ -1048,6 +1496,7 @@ impl IncomingVerifier {
                 lane: ctx.lane,
                 path_kind: ctx.path_kind,
                 sender_endpoint_id: ctx.sender_endpoint_id.clone(),
+                awaiting_room_sync: false,
             });
             return VerifiedEvent::UnknownSenderNeedsLogSync {
                 room_id: room_id.to_string(),
@@ -1188,16 +1637,6 @@ impl IncomingVerifier {
         if !verify_p256_ecdsa_message(pub_jwk, &sign_payload, signature_hex) {
             return VerifiedEvent::Rejected {
                 reason: VerifierRejectReason::InvalidSignature,
-                room_id: Some(room_id.to_string()),
-                sender_id: Some(author_id.to_string()),
-            };
-        }
-
-        // 6. Per-peer rate limit AFTER signature verification (authenticated author ID)
-        // This prevents forged messages from exhausting legitimate members' rate limit budgets
-        if !self.check_peer_rate_limit(author_id, ctx.now_ms) {
-            return VerifiedEvent::Rejected {
-                reason: VerifierRejectReason::RateLimited,
                 room_id: Some(room_id.to_string()),
                 sender_id: Some(author_id.to_string()),
             };
@@ -1513,6 +1952,77 @@ mod tests {
     }
 
     #[test]
+    fn holds_data_until_room_snapshot_syncs_then_verifies() {
+        let sk = SigningKey::random(&mut OsRng);
+        let jwk = jwk_from_signing_key(&sk);
+        let room_key = [11u8; 32];
+        let mut keys = HashMap::new();
+        keys.insert(1u64, B64_STD.encode(room_key));
+        let mut members = HashMap::new();
+        members.insert(
+            "alice-1".to_string(),
+            VerifierMemberSnapshot {
+                id: "alice-1".to_string(),
+                display_name: "Alice".to_string(),
+                status: "active".to_string(),
+                joined_epoch: 1,
+                removed_epoch: None,
+                public_key_jwk: Some(jwk),
+                highest_seq: Some(0),
+            },
+        );
+        let snapshot = VerifierRoomSnapshot {
+            room_id: "room-late".to_string(),
+            current_epoch: 1,
+            keys,
+            members,
+        };
+
+        let mut verifier = IncomingVerifier::new(QueueLimits::android());
+        let backend = MemoryReplayBackend::default();
+        let now_ms = 1_700_000_000_000u64;
+        let ctx = IngressContext {
+            source_addr: "192.168.1.5:41739".to_string(),
+            lane: TrafficLane::Control,
+            path_kind: TransportPathKind::LanDirect,
+            sender_endpoint_id: None,
+            now_ms,
+            is_sync_replay: false,
+        };
+        let pkt = make_signed_test_packet(
+            &sk,
+            "alice-1",
+            "room-late",
+            1,
+            1,
+            now_ms,
+            &room_key,
+            "arrived before room sync",
+        );
+
+        let held = verifier.verify_and_enqueue_bytes(pkt.as_bytes(), &ctx, &backend);
+        assert!(matches!(
+            held,
+            VerifiedEvent::RoomSnapshotPending { ref room_id, ref sender_id }
+            if room_id == "room-late" && sender_id == "alice-1"
+        ));
+        assert_eq!(verifier.held_room_sync_len(), 1);
+        assert_eq!(backend.spooled_len(), 0);
+        assert!(verifier.queue.is_empty());
+
+        verifier.sync_rooms(vec![snapshot]);
+        let drained = verifier.drain_reverified_unknown(None, now_ms + 1000, &backend);
+        assert_eq!(drained.len(), 1);
+        assert!(matches!(
+            drained[0],
+            VerifiedEvent::Message(ref msg) if msg.plaintext_body == "arrived before room sync"
+        ));
+        assert_eq!(verifier.held_room_sync_len(), 0);
+        assert_eq!(backend.spooled_len(), 1);
+        assert_eq!(verifier.queue.pop_batch(10).len(), 1);
+    }
+
+    #[test]
     fn enforces_queue_backpressure_and_unknown_sender_holding_then_reverify() {
         let sk = SigningKey::random(&mut OsRng);
         let jwk = jwk_from_signing_key(&sk);
@@ -1644,7 +2154,6 @@ mod tests {
         queue.push("p1", evt.clone(), 100).unwrap();
         queue.push("p1", evt.clone(), 100).unwrap();
         let (peer, bytes, popped) = queue.pop_one().unwrap();
-        // Another peer fills the freed slot concurrently
         queue.push("p2", evt.clone(), 100).unwrap();
         assert_eq!(
             queue.requeue_front(&peer, bytes, popped),
