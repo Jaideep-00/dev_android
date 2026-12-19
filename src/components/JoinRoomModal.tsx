@@ -1,5 +1,5 @@
 import { useRef, useState } from 'react';
-import { ArrowLeft, Camera, Loader2, QrCode, ShieldCheck } from 'lucide-react';
+import { ArrowLeft, QrCode, ShieldCheck } from 'lucide-react';
 import {
   formatPublicKeyFingerprint,
   parseHostDevChatId,
@@ -8,7 +8,6 @@ import {
 import { parseJoinCode } from '../engine/joinCode';
 import { verifyAndParseRoomInviteInput } from '../engine/qrInvite';
 import { DISCOVERABLE_LAN_ROOMS } from '../engine/seed';
-import { canScanQrWithCamera, scanNativeQrCode } from '../engine/tauriBridge';
 
 interface BarcodeDetectorLike {
   detect(source: ImageBitmapSource): Promise<Array<{ rawValue?: string }>>;
@@ -64,26 +63,18 @@ export function JoinRoomModal({
   const [code, setCode] = useState('');
   const [hostIdInput, setHostIdInput] = useState('');
   const [expectedFingerprint, setExpectedFingerprint] = useState('');
-  const [showAdvancedDev, setShowAdvancedDev] = useState(false);
   const [showDifferentNetwork, setShowDifferentNetwork] = useState(false);
-  const [manualAddr, setManualAddr] = useState('');
   const [searching, setSearching] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [warnDetail, setWarnDetail] = useState<string | null>(null);
   const [qrInput, setQrInput] = useState('');
   const [qrStatus, setQrStatus] = useState<string | null>(null);
-  const [cameraScanning, setCameraScanning] = useState(false);
   const [p2pHint, setP2pHint] = useState<JoinRoomP2pHint | null>(null);
   const qrFileRef = useRef<HTMLInputElement>(null);
-  const scanInFlightRef = useRef(false);
 
   const hasPlatformBarcodeScanner =
     typeof window !== 'undefined' &&
     'BarcodeDetector' in window;
-
-  // Android WebView has no BarcodeDetector, so it uses the native Tauri
-  // camera activity (identical QR/invite protocol, just a native decoder).
-  const hasNativeCameraScanner = canScanQrWithCamera();
 
   async function applyInviteInput(rawText: string) {
     setError(null);
@@ -132,9 +123,7 @@ export function JoinRoomModal({
     }
     const roleTag = parsed.invite.inviterRole === 'admin' ? 'Admin-signed' : 'signed';
     setQrStatus(
-      `Loaded ${parsed.invite.fromQrUri ? (parsed.invite.signatureValid ? `verified v2 (${roleTag}) QR invite` : 'QR invite') : 'join code'}${
-        parsed.invite.roomName ? ` for "${parsed.invite.roomName}"` : ''
-      }${derivedHostId ? ' (host DevChat ID pinned)' : ''}.`,
+      `Loaded ${parsed.invite.fromQrUri ? (parsed.invite.signatureValid ? `verified v2 (${roleTag}) QR invite` : 'QR invite') : 'join code'}${parsed.invite.roomName ? ` for "${parsed.invite.roomName}"` : ''}${derivedHostId ? ' (host DevChat ID pinned)' : ''}.`,
     );
   }
 
@@ -165,34 +154,6 @@ export function JoinRoomModal({
       void applyInviteInput(rawValue);
     } catch {
       setError('Could not scan QR image on this platform.');
-    }
-  }
-
-  async function handleCameraScan() {
-    if (scanInFlightRef.current) return;
-    scanInFlightRef.current = true;
-    setError(null);
-    setQrStatus(null);
-    setCameraScanning(true);
-    try {
-      const rawValue = await scanNativeQrCode();
-      if (!rawValue || !rawValue.trim()) {
-        setQrStatus('Camera scan cancelled.');
-        return;
-      }
-      setQrInput(rawValue);
-      await applyInviteInput(rawValue);
-    } catch (err) {
-      setError(
-        err instanceof Error
-          ? err.message
-          : typeof err === 'string'
-            ? err
-            : 'Could not open the camera QR scanner.',
-      );
-    } finally {
-      scanInFlightRef.current = false;
-      setCameraScanning(false);
     }
   }
 
@@ -239,14 +200,8 @@ export function JoinRoomModal({
       }
     }
 
-    const devSocketOverride =
-      showAdvancedDev && manualAddr.trim() ? manualAddr.trim() : null;
-    if (devSocketOverride && !devSocketOverride.includes(':')) {
-      setError('Developer socket override must be host:port, e.g. 192.168.1.58:41739.');
-      return;
-    }
-
-    const effectiveSocketHint = devSocketOverride ?? p2pHint?.hostAddr ?? null;
+    // No manualAddr - cross-network joins use Host DevChat ID + rendezvous lookup
+    const effectiveSocketHint = p2pHint?.hostAddr ?? null;
 
     setSearching(true);
     const res = await onJoin(
@@ -268,9 +223,9 @@ export function JoinRoomModal({
   }
 
   return (
-    <div className="max-w-[540px] mx-auto my-4 md:my-8 px-3 md:px-4">
+    <div className="max-w-[540px] mx-auto my-8 px-4">
       <div
-        className="p-4 md:p-6 rounded-[12px] border"
+        className="p-6 rounded-[12px] border"
         style={{ backgroundColor: 'var(--surface)', borderColor: 'var(--border)' }}
       >
         <form onSubmit={handleSubmit} className="space-y-4">
@@ -300,48 +255,30 @@ export function JoinRoomModal({
             className="p-3.5 rounded-[10px] border space-y-2.5 text-xs"
             style={{ backgroundColor: 'var(--bg)', borderColor: 'var(--border)' }}
           >
-            <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center justify-between gap-2">
               <span className="inline-flex items-center gap-1.5 font-semibold">
                 <QrCode className="w-3.5 h-3.5" style={{ color: 'var(--accent-text)' }} />
                 <span>Import or scan invite QR</span>
               </span>
-              <div className="flex flex-wrap items-center gap-1.5">
-                {hasNativeCameraScanner && (
+              {hasPlatformBarcodeScanner && (
+                <>
+                  <input
+                    ref={qrFileRef}
+                    type="file"
+                    accept="image/*"
+                    className="hidden"
+                    onChange={(e) => void handleQrImageSelected(e)}
+                  />
                   <button
                     type="button"
-                    onClick={() => void handleCameraScan()}
-                    disabled={cameraScanning || searching}
-                    className="px-2.5 py-1 rounded-[6px] border text-xs font-semibold cursor-pointer inline-flex items-center gap-1.5 disabled:opacity-60 hover:bg-[var(--hover)]"
+                    onClick={() => qrFileRef.current?.click()}
+                    className="px-2.5 py-1 rounded-[6px] border text-xs font-semibold cursor-pointer hover:bg-[var(--hover)]"
                     style={{ borderColor: 'var(--border)', color: 'var(--accent-text)' }}
                   >
-                    {cameraScanning ? (
-                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                    ) : (
-                      <Camera className="w-3.5 h-3.5" />
-                    )}
-                    <span>{cameraScanning ? 'Scanning...' : 'Scan with camera'}</span>
+                    Scan QR image
                   </button>
-                )}
-                {hasPlatformBarcodeScanner && (
-                  <>
-                    <input
-                      ref={qrFileRef}
-                      type="file"
-                      accept="image/*"
-                      className="hidden"
-                      onChange={(e) => void handleQrImageSelected(e)}
-                    />
-                    <button
-                      type="button"
-                      onClick={() => qrFileRef.current?.click()}
-                      className="px-2.5 py-1 rounded-[6px] border text-xs font-semibold cursor-pointer hover:bg-[var(--hover)]"
-                      style={{ borderColor: 'var(--border)', color: 'var(--accent-text)' }}
-                    >
-                      Scan QR image
-                    </button>
-                  </>
-                )}
-              </div>
+                </>
+              )}
             </div>
             <div className="flex items-center gap-2">
               <input
@@ -449,27 +386,6 @@ export function JoinRoomModal({
             </div>
           )}
 
-          <label className="block space-y-1.5">
-            <span className="block text-xs font-semibold">
-              Expected host public-key fingerprint (optional SHA-256)
-            </span>
-            <input
-              type="text"
-              value={expectedFingerprint}
-              onChange={(e) => setExpectedFingerprint(e.target.value)}
-              placeholder="Paste 64-hex host fingerprint to pin before joining"
-              className="w-full h-9 px-3 rounded-[8px] border font-mono text-xs"
-              style={{
-                backgroundColor: 'var(--bg)',
-                borderColor: 'var(--border)',
-                color: 'var(--text)',
-              }}
-            />
-            <span className="block text-[11px]" style={{ color: 'var(--muted)' }}>
-              Leave blank to inspect and verify the host fingerprint interactively after host approval.
-            </span>
-          </label>
-
           {pendingHostVerification && (
             <div
               role="region"
@@ -557,10 +473,7 @@ export function JoinRoomModal({
               </div>
               <div className="space-y-1.5">
                 {availableHints.map((room) => (
-                  <div
-                    key={room.roomId}
-                    className="flex items-center justify-between gap-2 text-xs"
-                  >
+                  <div key={room.roomId} className="flex items-center justify-between gap-2 text-xs">
                     <div className="min-w-0 truncate">
                       <span className="font-semibold">{room.name}</span>
                       <span style={{ color: 'var(--muted)' }}>
@@ -580,39 +493,6 @@ export function JoinRoomModal({
                 ))}
               </div>
             </div>
-          )}
-
-          <div className="pt-1 border-t" style={{ borderColor: 'var(--border)' }}>
-            <button
-              type="button"
-              onClick={() => setShowAdvancedDev((v) => !v)}
-              className="text-[11px] underline cursor-pointer bg-transparent border-0 p-0"
-              style={{ color: 'var(--muted)' }}
-            >
-              {showAdvancedDev
-                ? 'Hide advanced developer diagnostics'
-                : 'Advanced developer diagnostics (optional socket override)'}
-            </button>
-          </div>
-
-          {showAdvancedDev && (
-            <label className="block space-y-1.5">
-              <span className="block text-xs font-semibold">
-                Developer direct socket override (ip:port, optional)
-              </span>
-              <input
-                type="text"
-                value={manualAddr}
-                onChange={(e) => setManualAddr(e.target.value)}
-                placeholder="Optional diagnostics override (not required for normal joins)"
-                className="w-full h-9 px-3 rounded-[8px] border font-mono text-xs"
-                style={{
-                  backgroundColor: 'var(--bg)',
-                  borderColor: 'var(--border)',
-                  color: 'var(--text)',
-                }}
-              />
-            </label>
           )}
 
           <div className="flex items-center justify-end gap-2 pt-2">

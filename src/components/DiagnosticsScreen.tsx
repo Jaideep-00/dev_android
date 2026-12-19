@@ -820,8 +820,8 @@ export function DiagnosticsScreen({
                         style={{ backgroundColor: 'var(--bg)', borderColor: 'var(--border)', color: 'var(--text)' }}
                       >
                         <option value="disabled">LAN + Direct Only</option>
-                        <option value="custom">Custom Relay (TURN / HTTPS)</option>
-                        <option value="default_public">Public Relays</option>
+                        <option value="custom">Custom Relay (TURN)</option>
+                        <option value="default_public">Public Relays (if available)</option>
                       </select>
                       {relayModeInput === 'custom' && (
                         <input
@@ -885,6 +885,16 @@ export function DiagnosticsScreen({
                   {nativeInfo?.directAddrs && nativeInfo.directAddrs.length > 0 && (
                     <div className="text-[11px] font-mono break-all" style={{ color: 'var(--muted)' }}>
                       Direct endpoints: {nativeInfo.directAddrs.join(', ')}
+                    </div>
+                  )}
+                  {nativeInfo?.relayUrls && nativeInfo.relayUrls.length > 0 && (
+                    <div className="text-[11px] font-mono break-all" style={{ color: 'var(--accent-text)' }}>
+                      Relay URLs: {nativeInfo.relayUrls.join(', ')}
+                    </div>
+                  )}
+                  {nativeInfo?.relayMode !== undefined && (
+                    <div className="text-[11px]" style={{ color: 'var(--muted)' }}>
+                      Relay mode: {nativeInfo.relayMode === 'disabled' ? 'Disabled' : nativeInfo.relayMode === 'custom' ? 'Custom TURN' : nativeInfo.relayMode === 'default_public' ? 'Public TURN' : 'Unknown'}
                     </div>
                   )}
                   {onConfigureRendezvous && (

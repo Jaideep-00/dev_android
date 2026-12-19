@@ -73,7 +73,7 @@ function makeOwnedRoom(host: LocalIdentity): RoomData {
 }
 
 describe('Host DevChat ID Join & Identity Verification', () => {
-  it('renders Host DevChat ID field in JoinRoomModal and hides manual socket override behind advanced diagnostics', () => {
+  it('renders Host DevChat ID field in JoinRoomModal without manual socket override', () => {
     const html = renderToStaticMarkup(
       React.createElement(JoinRoomModal, {
         existingRoomIds: [],
@@ -86,7 +86,7 @@ describe('Host DevChat ID Join & Identity Verification', () => {
     expect(html).toContain('Host DevChat ID');
     expect(html).toContain("Enter the host&#x27;s permanent DevChat ID");
     expect(html).toContain('Expected host public-key fingerprint');
-    expect(html).toContain('Advanced developer diagnostics');
+    expect(html).not.toContain('Advanced developer diagnostics');
     expect(html).not.toContain('placeholder="192.168.1.58:41739"');
   });
 
