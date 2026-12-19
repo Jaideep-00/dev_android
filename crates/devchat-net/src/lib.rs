@@ -394,10 +394,18 @@ impl LanMeshHandle {
     where
         F: Fn(String, SocketAddr) + Send + Sync + 'static,
     {
-        let socket = match UdpSocket::bind(("0.0.0.0", DEVCHAT_LAN_UDP_PORT)).await {
-            Ok(sock) => sock,
-            Err(_) => UdpSocket::bind(("0.0.0.0", 0)).await?,
-        };
+        // LAN discovery peers always send to the well-known UDP port. Never
+        // silently fall back to an ephemeral port: doing so makes this device
+        // invisible because peers still broadcast to DEVCHAT_LAN_UDP_PORT.
+        let socket = UdpSocket::bind(("0.0.0.0", DEVCHAT_LAN_UDP_PORT)).await
+            .map_err(|err| {
+                NetError::Io(std::io::Error::new(
+                    err.kind(),
+                    format!(
+                        "Unable to bind DevChat LAN discovery UDP port {DEVCHAT_LAN_UDP_PORT}: {err}"
+                    ),
+                ))
+            })?;
         socket.set_broadcast(true)?;
         let local_addr = socket.local_addr()?;
         let socket = Arc::new(socket);
@@ -562,6 +570,11 @@ mod tests {
         let handle = LanMeshHandle::start(|_, _| {})
             .await
             .expect("UDP handle should bind in test");
+        assert_eq!(
+            handle.local_addr.port(),
+            DEVCHAT_LAN_UDP_PORT,
+            "LAN discovery must listen on the same fixed port peers broadcast to"
+        );
         let oversized = format!(
             r#"{{"type":"hello","pad":"{}"}}"#,
             "x".repeat(MAX_UDP_PACKET_BYTES)
