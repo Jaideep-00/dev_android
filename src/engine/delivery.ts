@@ -14,6 +14,9 @@ export const MAX_AUTO_RETRY_ATTEMPTS = 5;
 export const BASE_RETRY_DELAY_MS = 1_500;
 export const MAX_RETRY_DELAY_MS = 30_000;
 export const MAX_RETRY_BATCH = 16;
+export const MAX_ACK_RETRY_ATTEMPTS = 16;
+export const BASE_ACK_RETRY_DELAY_MS = 2_000;
+export const MAX_ACK_RETRY_DELAY_MS = 5 * 60_000;
 /**
  * A message is only `sent` (not delivered) until a signed recipient ACK
  * arrives. If no ACK shows up within this window the durable retry loop picks
@@ -416,4 +419,163 @@ export function requeueUnackedMessagesOnReconnect(
     room: { ...room, messages: nextMessages },
     requeuedIds,
   };
+}
+
+export interface DurableAckIntentRecord {
+  intentKey: string;
+  roomId: RoomId;
+  authorId: AuthorId;
+  messageId: string;
+  commitmentHex: string;
+  accountId: string;
+  accountGeneration: number;
+  attempts: number;
+  nextRetryAtMs: number;
+  createdAtMs: number;
+  expiresAtMs: number;
+  lastError?: string | null;
+}
+
+export interface AckSendAttemptOutcome {
+  ok: boolean;
+  allPeersOffline?: boolean;
+  error?: string;
+}
+
+export interface AckWorkerBatchSummary {
+  processed: number;
+  delivered: number;
+  rescheduled: number;
+  expired: number;
+  skippedOffline: number;
+  abortedAccountSwitch: boolean;
+}
+
+/** Bounded exponential backoff with +/-20% jitter for durable ACK retries. */
+export function computeAckRetryDelayMs(
+  attempt: number,
+  randomUnit: number = Math.random(),
+): number {
+  const safeAttempt = Number.isSafeInteger(attempt) && attempt > 0 ? attempt : 1;
+  const base = Math.min(MAX_ACK_RETRY_DELAY_MS, BASE_ACK_RETRY_DELAY_MS * 2 ** (safeAttempt - 1));
+  const clampedUnit = Math.max(0, Math.min(1, Number.isFinite(randomUnit) ? randomUnit : 0.5));
+  const jitterFactor = 0.8 + clampedUnit * 0.4;
+  return Math.max(500, Math.min(MAX_ACK_RETRY_DELAY_MS, Math.round(base * jitterFactor)));
+}
+
+/**
+ * Processes due persisted ACK intents in bounded batches without advancing retry counts
+ * while peers are offline, and aborts safely if the active account changes mid-flight.
+ */
+export async function processDueAckIntentsBatch(params: {
+  accountId: string;
+  accountGeneration: number;
+  nowMs?: number;
+  batchLimit?: number;
+  maxAttempts?: number;
+  isActiveAccount: () => boolean;
+  hasOnlinePeers: (roomId: RoomId) => boolean;
+  loadDue: (accountId: string, nowMs: number, limit: number) => Promise<DurableAckIntentRecord[]>;
+  sendAck: (intent: DurableAckIntentRecord) => Promise<AckSendAttemptOutcome>;
+  updateIntent: (update: {
+    intentKey: string;
+    accountId: string;
+    delivered: boolean;
+    expired: boolean;
+    nextRetryAtMs: number;
+    lastError?: string | null;
+  }) => Promise<boolean>;
+  randomUnit?: () => number;
+}): Promise<AckWorkerBatchSummary> {
+  const summary: AckWorkerBatchSummary = {
+    processed: 0,
+    delivered: 0,
+    rescheduled: 0,
+    expired: 0,
+    skippedOffline: 0,
+    abortedAccountSwitch: false,
+  };
+  if (!params.isActiveAccount()) {
+    summary.abortedAccountSwitch = true;
+    return summary;
+  }
+
+  const nowMs = params.nowMs ?? Date.now();
+  const maxAttempts = params.maxAttempts ?? MAX_ACK_RETRY_ATTEMPTS;
+  const due = await params.loadDue(params.accountId, nowMs, params.batchLimit ?? 32);
+
+  for (const intent of due) {
+    if (!params.isActiveAccount()) {
+      summary.abortedAccountSwitch = true;
+      break;
+    }
+    if (intent.accountId !== params.accountId || intent.accountGeneration > params.accountGeneration) {
+      continue;
+    }
+
+    if (intent.expiresAtMs <= nowMs || intent.attempts >= maxAttempts) {
+      await params.updateIntent({
+        intentKey: intent.intentKey,
+        accountId: params.accountId,
+        delivered: false,
+        expired: true,
+        nextRetryAtMs: nowMs,
+        lastError: intent.attempts >= maxAttempts ? 'ack_retry_budget_exhausted' : 'ack_intent_expired',
+      });
+      summary.expired += 1;
+      summary.processed += 1;
+      continue;
+    }
+
+    if (!params.hasOnlinePeers(intent.roomId)) {
+      summary.skippedOffline += 1;
+      continue;
+    }
+
+    let sendRes: AckSendAttemptOutcome;
+    try {
+      sendRes = await params.sendAck(intent);
+    } catch (err) {
+      sendRes = {
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+
+    if (!params.isActiveAccount()) {
+      summary.abortedAccountSwitch = true;
+      break;
+    }
+
+    if (sendRes.allPeersOffline) {
+      summary.skippedOffline += 1;
+      continue;
+    }
+
+    summary.processed += 1;
+    if (sendRes.ok) {
+      await params.updateIntent({
+        intentKey: intent.intentKey,
+        accountId: params.accountId,
+        delivered: true,
+        expired: false,
+        nextRetryAtMs: nowMs,
+        lastError: null,
+      });
+      summary.delivered += 1;
+    } else {
+      const delay = computeAckRetryDelayMs(intent.attempts + 1, params.randomUnit?.() ?? Math.random());
+      await params.updateIntent({
+        intentKey: intent.intentKey,
+        accountId: params.accountId,
+        delivered: false,
+        expired: false,
+        nextRetryAtMs: nowMs + delay,
+        lastError: sendRes.error ?? 'ack_send_failed',
+      });
+      summary.rescheduled += 1;
+    }
+  }
+
+  return summary;
 }

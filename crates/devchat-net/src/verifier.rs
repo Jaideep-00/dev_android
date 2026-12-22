@@ -9,7 +9,7 @@ use p256::ecdsa::{signature::Verifier, Signature as P256Signature, VerifyingKey 
 use p256::EncodedPoint;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -161,9 +161,27 @@ pub struct VerifiedMessage {
     pub plaintext_body: String,
     pub ciphertext_hex: String,
     pub signature_hex: String,
+    #[serde(default)]
+    pub commitment_hex: String,
     pub source_addr: String,
     pub path_kind: TransportPathKind,
     pub sender_endpoint_id: Option<String>,
+}
+
+/// Computes a deterministic SHA-256 commitment matching `devchat-store::compute_message_commitment_hex`
+/// and TypeScript `computeMessageCommitmentHex`.
+pub fn compute_message_commitment_hex(
+    room_id: &str,
+    message_id: &str,
+    epoch: u64,
+    sequence: u64,
+    ciphertext_hex: &str,
+    signature_hex: &str,
+) -> String {
+    let canonical = format!(
+        "devchat:msg-commit:v1:{room_id}:{message_id}:{epoch}:{sequence}:{ciphertext_hex}:{signature_hex}"
+    );
+    hex::encode(Sha256::digest(canonical.as_bytes()))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -195,6 +213,7 @@ pub enum VerifierRejectReason {
     ExpiredTimestamp,
     InvalidSequence,
     DuplicateMessage,
+    ConflictingDuplicate,
     InvalidPayloadSchema,
     QueueBackpressure,
     PersistenceFailed,
@@ -204,11 +223,15 @@ pub enum VerifierRejectReason {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum VerifiedEvent {
     Message(VerifiedMessage),
+    DuplicateCommitted(VerifiedMessage),
+    DuplicateSpooled(VerifiedMessage),
     Control(VerifiedControlEvent),
+    #[serde(rename_all = "camelCase")]
     UnknownSenderNeedsLogSync {
         room_id: String,
         sender_id: String,
     },
+    #[serde(rename_all = "camelCase")]
     Rejected {
         reason: VerifierRejectReason,
         room_id: Option<String>,
@@ -376,14 +399,37 @@ pub struct IngressContext {
     pub is_sync_replay: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplayCheckOutcome {
+    NotSeen,
+    ExactCommitted,
+    ExactSpooled,
+    LegacySeen,
+    Conflicting,
+}
+
 pub trait ReplayAndSpoolBackend: Send + Sync {
     fn has_seen(&self, room_id: &str, sender_id: &str, message_id: &str) -> Result<bool, String>;
+    fn check_message_state(
+        &self,
+        room_id: &str,
+        sender_id: &str,
+        message_id: &str,
+        _commitment_hex: &str,
+    ) -> Result<ReplayCheckOutcome, String> {
+        if self.has_seen(room_id, sender_id, message_id)? {
+            Ok(ReplayCheckOutcome::LegacySeen)
+        } else {
+            Ok(ReplayCheckOutcome::NotSeen)
+        }
+    }
     fn record_seen_and_spool(&self, msg: &VerifiedMessage, now_ms: u64) -> Result<(), String>;
 }
 
 #[derive(Default)]
 pub struct MemoryReplayBackend {
-    seen: std::sync::Mutex<HashSet<String>>,
+    seen: std::sync::Mutex<HashMap<String, String>>,
+    committed: std::sync::Mutex<HashMap<String, String>>,
     spooled: std::sync::Mutex<Vec<VerifiedMessage>>,
 }
 
@@ -391,12 +437,76 @@ impl MemoryReplayBackend {
     pub fn spooled_len(&self) -> usize {
         self.spooled.lock().map(|g| g.len()).unwrap_or(0)
     }
+
+    pub fn mark_committed_for_test(
+        &self,
+        room_id: &str,
+        sender_id: &str,
+        message_id: &str,
+        commitment_hex: &str,
+    ) {
+        if let Ok(mut guard) = self.committed.lock() {
+            guard.insert(
+                format!("{room_id}:{sender_id}:{message_id}"),
+                commitment_hex.to_string(),
+            );
+        }
+        if let Ok(mut spooled) = self.spooled.lock() {
+            spooled.retain(|m| !(m.room_id == room_id && m.author_id == sender_id && m.message_id == message_id));
+        }
+    }
 }
 
 impl ReplayAndSpoolBackend for MemoryReplayBackend {
     fn has_seen(&self, room_id: &str, sender_id: &str, message_id: &str) -> Result<bool, String> {
         let guard = self.seen.lock().map_err(|_| "seen lock poisoned".to_string())?;
-        Ok(guard.contains(&format!("{room_id}:{sender_id}:{message_id}")))
+        Ok(guard.contains_key(&format!("{room_id}:{sender_id}:{message_id}")))
+    }
+
+    fn check_message_state(
+        &self,
+        room_id: &str,
+        sender_id: &str,
+        message_id: &str,
+        commitment_hex: &str,
+    ) -> Result<ReplayCheckOutcome, String> {
+        let key = format!("{room_id}:{sender_id}:{message_id}");
+        if let Some(stored) = self
+            .committed
+            .lock()
+            .map_err(|_| "committed lock poisoned".to_string())?
+            .get(&key)
+            .cloned()
+        {
+            if !commitment_hex.is_empty() && !stored.is_empty() && stored != commitment_hex {
+                return Ok(ReplayCheckOutcome::Conflicting);
+            }
+            return Ok(ReplayCheckOutcome::ExactCommitted);
+        }
+        if let Some(spooled_msg) = self
+            .spooled
+            .lock()
+            .map_err(|_| "spooled lock poisoned".to_string())?
+            .iter()
+            .find(|m| m.room_id == room_id && m.author_id == sender_id && m.message_id == message_id)
+            .cloned()
+        {
+            if !commitment_hex.is_empty()
+                && !spooled_msg.commitment_hex.is_empty()
+                && spooled_msg.commitment_hex != commitment_hex
+            {
+                return Ok(ReplayCheckOutcome::Conflicting);
+            }
+            return Ok(ReplayCheckOutcome::ExactSpooled);
+        }
+        let guard = self.seen.lock().map_err(|_| "seen lock poisoned".to_string())?;
+        if let Some(stored) = guard.get(&key) {
+            if !commitment_hex.is_empty() && !stored.is_empty() && stored != commitment_hex {
+                return Ok(ReplayCheckOutcome::Conflicting);
+            }
+            return Ok(ReplayCheckOutcome::LegacySeen);
+        }
+        Ok(ReplayCheckOutcome::NotSeen)
     }
 
     fn record_seen_and_spool(&self, msg: &VerifiedMessage, _now_ms: u64) -> Result<(), String> {
@@ -405,7 +515,10 @@ impl ReplayAndSpoolBackend for MemoryReplayBackend {
         if seen.len() >= 50_000 {
             seen.clear();
         }
-        seen.insert(format!("{}:{}:{}", msg.room_id, msg.author_id, msg.message_id));
+        seen.insert(
+            format!("{}:{}:{}", msg.room_id, msg.author_id, msg.message_id),
+            msg.commitment_hex.clone(),
+        );
         if spooled.len() < 1024 && !spooled.iter().any(|existing| existing.message_id == msg.message_id) {
             spooled.push(msg.clone());
         }
@@ -1223,18 +1336,8 @@ impl IncomingVerifier {
             }
         };
 
-        // 9. Timestamp freshness (+-5 minutes window for live messages; future skew <= 5m always enforced)
+        // 9a. Future-skew check always enforced
         if physical_ms > ctx.now_ms.saturating_add(NORMAL_FRESHNESS_WINDOW_MS) {
-            return VerifiedEvent::Rejected {
-                reason: VerifierRejectReason::ExpiredTimestamp,
-                room_id: Some(room_id.to_string()),
-                sender_id: Some(author_id.to_string()),
-            };
-        }
-        if !ctx.is_sync_replay
-            && !self.is_room_sync_active(room_id, ctx.now_ms)
-            && ctx.now_ms > physical_ms.saturating_add(NORMAL_FRESHNESS_WINDOW_MS)
-        {
             return VerifiedEvent::Rejected {
                 reason: VerifierRejectReason::ExpiredTimestamp,
                 room_id: Some(room_id.to_string()),
@@ -1256,26 +1359,7 @@ impl IncomingVerifier {
             };
         }
 
-        // 11. Duplicate and replay detection (persisted across restarts)
-        match backend.has_seen(room_id, author_id, msg_id) {
-            Ok(true) => {
-                return VerifiedEvent::Rejected {
-                    reason: VerifierRejectReason::DuplicateMessage,
-                    room_id: Some(room_id.to_string()),
-                    sender_id: Some(author_id.to_string()),
-                };
-            }
-            Ok(false) => {}
-            Err(_) => {
-                return VerifiedEvent::Rejected {
-                    reason: VerifierRejectReason::PersistenceFailed,
-                    room_id: Some(room_id.to_string()),
-                    sender_id: Some(author_id.to_string()),
-                };
-            }
-        }
-
-        // 12. Payload schema & size validation
+        // 11. Payload schema & commitment-based duplicate / equivocation classification
         if plaintext_body.len() > MAX_TEXT_MESSAGE_BYTES || author_name.trim().is_empty() || author_name.len() > 64 {
             return VerifiedEvent::Rejected {
                 reason: VerifierRejectReason::InvalidPayloadSchema,
@@ -1284,6 +1368,14 @@ impl IncomingVerifier {
             };
         }
 
+        let commitment_hex = compute_message_commitment_hex(
+            room_id,
+            msg_id,
+            epoch,
+            seq,
+            ciphertext_hex,
+            signature_hex,
+        );
         let spool_hash = Sha256::digest(format!("{room_id}:{msg_id}:{signature_hex}").as_bytes());
         let verified_msg = VerifiedMessage {
             spool_id: hex::encode(&spool_hash[..16]),
@@ -1299,10 +1391,54 @@ impl IncomingVerifier {
             plaintext_body,
             ciphertext_hex: ciphertext_hex.to_string(),
             signature_hex: signature_hex.to_string(),
+            commitment_hex: commitment_hex.clone(),
             source_addr: ctx.source_addr.clone(),
             path_kind: ctx.path_kind,
             sender_endpoint_id: ctx.sender_endpoint_id.clone(),
         };
+
+        match backend.check_message_state(room_id, author_id, msg_id, &commitment_hex) {
+            Ok(ReplayCheckOutcome::ExactCommitted) => {
+                return VerifiedEvent::DuplicateCommitted(verified_msg);
+            }
+            Ok(ReplayCheckOutcome::ExactSpooled) => {
+                return VerifiedEvent::DuplicateSpooled(verified_msg);
+            }
+            Ok(ReplayCheckOutcome::Conflicting) => {
+                return VerifiedEvent::Rejected {
+                    reason: VerifierRejectReason::ConflictingDuplicate,
+                    room_id: Some(room_id.to_string()),
+                    sender_id: Some(author_id.to_string()),
+                };
+            }
+            Ok(ReplayCheckOutcome::LegacySeen) => {
+                return VerifiedEvent::Rejected {
+                    reason: VerifierRejectReason::DuplicateMessage,
+                    room_id: Some(room_id.to_string()),
+                    sender_id: Some(author_id.to_string()),
+                };
+            }
+            Ok(ReplayCheckOutcome::NotSeen) => {}
+            Err(_) => {
+                return VerifiedEvent::Rejected {
+                    reason: VerifierRejectReason::PersistenceFailed,
+                    room_id: Some(room_id.to_string()),
+                    sender_id: Some(author_id.to_string()),
+                };
+            }
+        }
+
+        // 9b. Timestamp stale-past freshness for newly unseen live packets
+        if !ctx.is_sync_replay
+            && !self.is_room_sync_active(room_id, ctx.now_ms)
+            && ctx.now_ms > physical_ms.saturating_add(NORMAL_FRESHNESS_WINDOW_MS)
+        {
+            return VerifiedEvent::Rejected {
+                reason: VerifierRejectReason::ExpiredTimestamp,
+                room_id: Some(room_id.to_string()),
+                sender_id: Some(author_id.to_string()),
+            };
+        }
 
         // Check queue capacity BEFORE committing durable seen+spool state so backpressure
         // never poisons replay detection.
@@ -1470,12 +1606,29 @@ mod tests {
         assert_eq!(backend.spooled_len(), 1);
         assert_eq!(verifier.queue.pop_batch(10).len(), 1);
 
-        // Duplicate replay must be rejected
+        // Exact retransmission of spooled entry returns DuplicateSpooled so caller avoids duplicate UI emit
         let replay = verifier.verify_and_enqueue_bytes(pkt.as_bytes(), &ctx, &backend);
+        assert!(matches!(replay, VerifiedEvent::DuplicateSpooled(ref m) if m.message_id == "alice-1:1"));
+
+        // Exact retransmission after workspace commit returns DuplicateCommitted even past live window
+        backend.mark_committed_for_test("room-1", "alice-1", "alice-1:1", &match res {
+            VerifiedEvent::Message(ref m) => m.commitment_hex.clone(),
+            _ => unreachable!(),
+        });
+        let late_ctx = IngressContext {
+            now_ms: now_ms + 30 * 60_000,
+            ..ctx.clone()
+        };
+        let committed_replay = verifier.verify_and_enqueue_bytes(pkt.as_bytes(), &late_ctx, &backend);
+        assert!(matches!(committed_replay, VerifiedEvent::DuplicateCommitted(ref m) if m.message_id == "alice-1:1"));
+
+        // Different valid signed content reusing the same sequence/id is rejected as ConflictingDuplicate
+        let equivocation_pkt = make_signed_test_packet(&sk, "alice-1", "room-1", 1, 1, now_ms, &room_key, "equivocating body");
+        let conflict_res = verifier.verify_and_enqueue_bytes(equivocation_pkt.as_bytes(), &ctx, &backend);
         assert!(matches!(
-            replay,
+            conflict_res,
             VerifiedEvent::Rejected {
-                reason: VerifierRejectReason::DuplicateMessage,
+                reason: VerifierRejectReason::ConflictingDuplicate,
                 ..
             }
         ));
@@ -1865,5 +2018,29 @@ mod tests {
             verifier.pop_notice(),
             Some(VerifiedEvent::UnknownSenderNeedsLogSync { ref sender_id, .. }) if sender_id == "peer-0"
         ));
+    }
+
+    #[test]
+    fn serializes_unknown_sender_and_rejected_with_camel_case_fields() {
+        let unknown_json = serde_json::to_value(VerifiedEvent::UnknownSenderNeedsLogSync {
+            room_id: "room-xyz".to_string(),
+            sender_id: "sender-abc".to_string(),
+        })
+        .unwrap();
+        assert_eq!(unknown_json.get("kind").and_then(|v| v.as_str()), Some("unknown_sender_needs_log_sync"));
+        assert_eq!(unknown_json.get("roomId").and_then(|v| v.as_str()), Some("room-xyz"));
+        assert_eq!(unknown_json.get("senderId").and_then(|v| v.as_str()), Some("sender-abc"));
+        assert!(unknown_json.get("room_id").is_none());
+
+        let rejected_json = serde_json::to_value(VerifiedEvent::Rejected {
+            reason: VerifierRejectReason::ConflictingDuplicate,
+            room_id: Some("room-xyz".to_string()),
+            sender_id: Some("sender-abc".to_string()),
+        })
+        .unwrap();
+        assert_eq!(rejected_json.get("kind").and_then(|v| v.as_str()), Some("rejected"));
+        assert_eq!(rejected_json.get("reason").and_then(|v| v.as_str()), Some("conflicting_duplicate"));
+        assert_eq!(rejected_json.get("roomId").and_then(|v| v.as_str()), Some("room-xyz"));
+        assert_eq!(rejected_json.get("senderId").and_then(|v| v.as_str()), Some("sender-abc"));
     }
 }

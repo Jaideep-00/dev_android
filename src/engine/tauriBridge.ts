@@ -535,6 +535,7 @@ export interface VerifiedRustMessage {
   plaintextBody: string;
   ciphertextHex: string;
   signatureHex: string;
+  commitmentHex?: string;
   sourceAddr: string;
   pathKind: TransportPathKind;
   senderEndpointId?: string | null;
@@ -553,9 +554,24 @@ export interface VerifiedRustControlEvent {
 
 export type VerifiedRustEvent =
   | ({ kind: 'message' } & VerifiedRustMessage)
+  | ({ kind: 'duplicate_committed' } & VerifiedRustMessage)
+  | ({ kind: 'duplicate_spooled' } & VerifiedRustMessage)
   | ({ kind: 'control' } & VerifiedRustControlEvent)
-  | { kind: 'unknown_sender_needs_log_sync'; roomId: string; senderId: string }
-  | { kind: 'rejected'; reason: string; roomId?: string | null; senderId?: string | null };
+  | {
+      kind: 'unknown_sender_needs_log_sync';
+      roomId?: string;
+      senderId?: string;
+      room_id?: string;
+      sender_id?: string;
+    }
+  | {
+      kind: 'rejected';
+      reason: string;
+      roomId?: string | null;
+      senderId?: string | null;
+      room_id?: string | null;
+      sender_id?: string | null;
+    };
 
 export interface SpooledVerifiedRecord {
   spoolId: string;
@@ -653,6 +669,172 @@ export async function ackNativeSpooledMessage(spoolId: string): Promise<boolean>
     return await invoke<boolean>('ack_spooled_verified_message', { spoolId });
   } catch {
     return false;
+  }
+}
+
+export interface CommitMessageCandidate {
+  spoolId: string;
+  roomId: string;
+  messageId: string;
+  authorId: string;
+  sequence: number;
+  commitmentHex: string;
+}
+
+export interface CommitWorkspaceResult {
+  newRevision: number;
+  ackedSpoolIds: string[];
+  mismatchedSpoolIds: string[];
+  queuedAckIntentKeys: string[];
+}
+
+export type NativeCommitWorkspaceOutcome =
+  | { ok: true; result: CommitWorkspaceResult }
+  | { ok: false; error: string; isRevisionConflict: boolean };
+
+export interface PendingAckIntent {
+  intentKey: string;
+  roomId: string;
+  authorId: string;
+  messageId: string;
+  commitmentHex: string;
+  accountId: string;
+  accountGeneration: number;
+  attempts: number;
+  nextRetryAtMs: number;
+  createdAtMs: number;
+  expiresAtMs: number;
+  lastError?: string | null;
+}
+
+export async function getNativeWorkspaceRevision(): Promise<number | null> {
+  if (!isTauriRuntime()) return null;
+  try {
+    return await invoke<number>('get_workspace_revision');
+  } catch {
+    return null;
+  }
+}
+
+export async function commitNativeWorkspaceWithAcks(params: {
+  workspaceJson: string;
+  expectedRevision?: number | null;
+  accountId: string;
+  accountGeneration: number;
+  candidates: CommitMessageCandidate[];
+}): Promise<NativeCommitWorkspaceOutcome> {
+  if (!isTauriRuntime()) {
+    return {
+      ok: false,
+      error: 'Native SQLite store is unavailable outside Tauri.',
+      isRevisionConflict: false,
+    };
+  }
+  try {
+    const result = await invoke<CommitWorkspaceResult>('commit_workspace_with_acks', {
+      workspaceJson: params.workspaceJson,
+      expectedRevision: params.expectedRevision ?? null,
+      accountId: params.accountId,
+      accountGeneration: params.accountGeneration,
+      candidates: params.candidates,
+    });
+    return { ok: true, result };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return {
+      ok: false,
+      error: msg,
+      isRevisionConflict: /revision conflict/i.test(msg),
+    };
+  }
+}
+
+export async function loadDueNativeAckIntents(params: {
+  accountId: string;
+  nowMs?: number;
+  limit?: number;
+}): Promise<PendingAckIntent[]> {
+  if (!isTauriRuntime()) return [];
+  try {
+    return await invoke<PendingAckIntent[]>('load_due_ack_intents', {
+      accountId: params.accountId,
+      nowMs: params.nowMs ?? null,
+      limit: params.limit ?? 64,
+    });
+  } catch {
+    return [];
+  }
+}
+
+export async function updateNativeAckIntent(params: {
+  intentKey: string;
+  accountId: string;
+  delivered: boolean;
+  expired: boolean;
+  nextRetryAtMs: number;
+  lastError?: string | null;
+}): Promise<boolean> {
+  if (!isTauriRuntime()) return false;
+  try {
+    return await invoke<boolean>('update_ack_intent', {
+      intentKey: params.intentKey,
+      accountId: params.accountId,
+      delivered: params.delivered,
+      expired: params.expired,
+      nextRetryAtMs: params.nextRetryAtMs,
+      lastError: params.lastError ?? null,
+    });
+  } catch {
+    return false;
+  }
+}
+
+export async function enqueueNativeVerifiedReackIntent(params: {
+  roomId: string;
+  authorId: string;
+  messageId: string;
+  commitmentHex: string;
+  accountId: string;
+  accountGeneration: number;
+}): Promise<boolean> {
+  if (!isTauriRuntime()) return false;
+  try {
+    return await invoke<boolean>('enqueue_verified_reack_intent', {
+      roomId: params.roomId,
+      authorId: params.authorId,
+      messageId: params.messageId,
+      commitmentHex: params.commitmentHex,
+      accountId: params.accountId,
+      accountGeneration: params.accountGeneration,
+    });
+  } catch {
+    return false;
+  }
+}
+
+export async function deleteNativeRoomStateForAccount(
+  roomId: string,
+  accountId?: string | null,
+): Promise<void> {
+  if (!isTauriRuntime()) return;
+  try {
+    await invoke('delete_room_state_for_account', {
+      roomId,
+      accountId: accountId ?? null,
+    });
+  } catch {
+    // Fallback to deleting room FTS if running against older backend
+  }
+}
+
+export async function ackNativePendingSyncNotices(
+  pairs: Array<[string, string]>,
+): Promise<number> {
+  if (!isTauriRuntime() || pairs.length === 0) return 0;
+  try {
+    return await invoke<number>('ack_pending_sync_notices', { pairs });
+  } catch {
+    return 0;
   }
 }
 

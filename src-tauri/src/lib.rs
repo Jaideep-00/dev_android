@@ -22,8 +22,8 @@ use devchat_net::{
     build_endpoint_addr, collect_valid_direct_addrs, enumerate_lan_interfaces,
     selected_lan_interface, validate_bulk_tcp_frame_with_type, validate_inbound_udp_frame,
     verifier::{
-        IncomingVerifier, IngressContext, QueueLimits, ReplayAndSpoolBackend, VerifiedEvent,
-        VerifiedMessage, VerifierRoomSnapshot,
+        IncomingVerifier, IngressContext, QueueLimits, ReplayAndSpoolBackend, ReplayCheckOutcome,
+        VerifiedEvent, VerifiedMessage, VerifierRoomSnapshot,
     },
     BulkTcpHandle, ConnectionRegistry, LanMeshHandle, PeerRelayService, RelayConfig,
     RelayConfigMode, RendezvousClient, SignedPeerAnnouncement, MAX_BULK_TCP_PACKET_BYTES,
@@ -31,7 +31,8 @@ use devchat_net::{
 };
 use devchat_quinn::QuinnTransport;
 use devchat_store::{
-    FtsSearchHit, LocalStore, SpooledLoadPage, SpooledVerifiedRecord, MAX_FTS_SEARCH_LIMIT,
+    CommitMessageCandidate, CommitWorkspaceResult, DuplicateCheckState, FtsSearchHit, LocalStore,
+    PendingAckIntent, SpooledLoadPage, SpooledVerifiedRecord, MAX_FTS_SEARCH_LIMIT,
 };
 use rand::RngCore;
 use serde::Serialize;
@@ -108,16 +109,38 @@ impl<'a> ReplayAndSpoolBackend for StoreBackedReplaySpool<'a> {
             .map_err(|e| e.to_string())
     }
 
+    fn check_message_state(
+        &self,
+        room_id: &str,
+        sender_id: &str,
+        message_id: &str,
+        commitment_hex: &str,
+    ) -> Result<ReplayCheckOutcome, String> {
+        let guard = self.0.lock().map_err(|_| "Local store lock error.".to_string())?;
+        let store = guard.as_ref().map_err(|e| e.clone())?;
+        match store
+            .check_seen_or_committed_state(room_id, sender_id, message_id, commitment_hex)
+            .map_err(|e| e.to_string())?
+        {
+            DuplicateCheckState::NotSeen => Ok(ReplayCheckOutcome::NotSeen),
+            DuplicateCheckState::ExactCommitted => Ok(ReplayCheckOutcome::ExactCommitted),
+            DuplicateCheckState::ExactSpooled => Ok(ReplayCheckOutcome::ExactSpooled),
+            DuplicateCheckState::LegacySeen => Ok(ReplayCheckOutcome::LegacySeen),
+            DuplicateCheckState::Conflicting => Ok(ReplayCheckOutcome::Conflicting),
+        }
+    }
+
     fn record_seen_and_spool(&self, msg: &VerifiedMessage, now_ms: u64) -> Result<(), String> {
         let guard = self.0.lock().map_err(|_| "Local store lock error.".to_string())?;
         let store = guard.as_ref().map_err(|e| e.clone())?;
         let json = serde_json::to_string(msg).map_err(|e| e.to_string())?;
         store
-            .record_seen_and_spool_verified_message(
+            .record_seen_and_spool_verified_message_with_commitment(
                 &msg.spool_id,
                 &msg.room_id,
                 &msg.message_id,
                 &msg.author_id,
+                &msg.commitment_hex,
                 &json,
                 now_ms as i64,
             )
@@ -1419,21 +1442,41 @@ fn drain_verifier_events_with_store(
         .collect();
 
     if !durable.is_empty() {
-        let guard = store
-            .lock()
-            .map_err(|_| "Local store lock error.".to_string())?;
-        if let Ok(db) = guard.as_ref() {
-            for (room_id, sender_id) in durable {
-                if let Err(err) = db.ack_pending_sync_notice(&room_id, &sender_id) {
-                    return Err(format!("Failed to acknowledge pending sync notice: {err}"));
-                }
-                if seen_sync.insert((room_id.clone(), sender_id.clone())) {
-                    out.push(VerifiedEvent::UnknownSenderNeedsLogSync { room_id, sender_id });
-                }
+        for (room_id, sender_id) in durable {
+            if seen_sync.insert((room_id.clone(), sender_id.clone())) {
+                out.push(VerifiedEvent::UnknownSenderNeedsLogSync { room_id, sender_id });
             }
         }
     }
     Ok(out)
+}
+
+fn ack_pending_sync_notices_with_store(
+    store: &Arc<Mutex<Result<LocalStore, String>>>,
+    pairs: Vec<(String, String)>,
+) -> Result<usize, String> {
+    let guard = store
+        .lock()
+        .map_err(|_| "Local store lock error.".to_string())?;
+    let db = guard.as_ref().map_err(|e| e.clone())?;
+    let mut acked = 0usize;
+    for (room_id, sender_id) in pairs {
+        if db
+            .ack_pending_sync_notice(&room_id, &sender_id)
+            .map_err(|e| format!("Failed to acknowledge pending sync notice: {e}"))?
+        {
+            acked += 1;
+        }
+    }
+    Ok(acked)
+}
+
+#[tauri::command]
+fn ack_pending_sync_notices(
+    state: State<'_, AppState>,
+    pairs: Vec<(String, String)>,
+) -> Result<usize, String> {
+    ack_pending_sync_notices_with_store(&state.store, pairs)
 }
 
 #[tauri::command]
@@ -1542,6 +1585,118 @@ fn search_room_fts(
 fn delete_room_fts(state: State<'_, AppState>, room_id: String) -> Result<(), String> {
     validate_identifier(&room_id, "Room ID")?;
     with_store(&state, |store| store.delete_room_messages(&room_id))
+}
+
+#[tauri::command]
+fn get_workspace_revision(state: State<'_, AppState>) -> Result<i64, String> {
+    with_store(&state, |store| store.get_workspace_revision())
+}
+
+#[tauri::command]
+fn commit_workspace_with_acks(
+    state: State<'_, AppState>,
+    workspace_json: String,
+    expected_revision: Option<i64>,
+    account_id: String,
+    account_generation: i64,
+    candidates: Vec<CommitMessageCandidate>,
+) -> Result<CommitWorkspaceResult, String> {
+    validate_workspace_payload(&workspace_json)?;
+    validate_identifier(&account_id, "Account ID")?;
+    with_store(&state, |store| {
+        store.commit_workspace_and_ack_intents(
+            &workspace_json,
+            expected_revision,
+            &account_id,
+            account_generation,
+            &candidates,
+            unix_now_ms(),
+        )
+    })
+}
+
+#[tauri::command]
+fn load_due_ack_intents(
+    state: State<'_, AppState>,
+    account_id: String,
+    now_ms: Option<i64>,
+    limit: Option<usize>,
+) -> Result<Vec<PendingAckIntent>, String> {
+    validate_identifier(&account_id, "Account ID")?;
+    let effective_now = now_ms.unwrap_or_else(unix_now_ms);
+    with_store(&state, |store| {
+        store.load_due_ack_intents(&account_id, effective_now, limit.unwrap_or(64))
+    })
+}
+
+#[tauri::command]
+fn update_ack_intent(
+    state: State<'_, AppState>,
+    intent_key: String,
+    account_id: String,
+    delivered: bool,
+    expired: bool,
+    next_retry_at_ms: i64,
+    last_error: Option<String>,
+) -> Result<bool, String> {
+    validate_identifier(&account_id, "Account ID")?;
+    if intent_key.is_empty() || intent_key.len() > 512 {
+        return Err("ACK intent key out of bounds.".to_string());
+    }
+    with_store(&state, |store| {
+        store.mark_ack_intent_attempt(
+            &intent_key,
+            &account_id,
+            delivered,
+            expired,
+            next_retry_at_ms,
+            last_error.as_deref(),
+        )
+    })
+}
+
+#[tauri::command]
+fn enqueue_verified_reack_intent(
+    state: State<'_, AppState>,
+    room_id: String,
+    author_id: String,
+    message_id: String,
+    commitment_hex: String,
+    account_id: String,
+    account_generation: i64,
+) -> Result<bool, String> {
+    validate_identifier(&room_id, "Room ID")?;
+    validate_identifier(&author_id, "Author ID")?;
+    validate_identifier(&message_id, "Message ID")?;
+    validate_identifier(&account_id, "Account ID")?;
+    with_store(&state, |store| {
+        store.enqueue_reack_intent_if_committed(
+            &room_id,
+            &author_id,
+            &message_id,
+            &commitment_hex,
+            &account_id,
+            account_generation,
+            unix_now_ms(),
+        )
+    })
+}
+
+#[tauri::command]
+fn delete_room_state_for_account(
+    state: State<'_, AppState>,
+    room_id: String,
+    account_id: Option<String>,
+) -> Result<(), String> {
+    validate_identifier(&room_id, "Room ID")?;
+    if let Some(ref acct) = account_id {
+        if !acct.is_empty() {
+            validate_identifier(acct, "Account ID")?;
+        }
+    }
+    with_store(&state, |store| {
+        store.delete_room_state_for_account(&room_id, account_id.as_deref())
+    })
 }
 
 #[tauri::command]
@@ -2541,6 +2696,13 @@ pub fn run() {
             index_message_fts,
             search_room_fts,
             delete_room_fts,
+            ack_pending_sync_notices,
+            get_workspace_revision,
+            commit_workspace_with_acks,
+            load_due_ack_intents,
+            update_ack_intent,
+            enqueue_verified_reack_intent,
+            delete_room_state_for_account,
             broadcast_lan_packet,
             send_unicast_lan_packet,
             send_bulk_tcp_packet,
@@ -3112,6 +3274,21 @@ mod tests {
             VerifiedEvent::UnknownSenderNeedsLogSync { room_id, sender_id }
                 if room_id == "r-err" && sender_id == "p-err"
         ));
+        // Before explicit ACK, durable notice remains safely queued across repeated drains.
+        assert_eq!(
+            drain_verifier_events_with_store(&fresh_verifier, &reopened_store)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            ack_pending_sync_notices_with_store(
+                &reopened_store,
+                vec![("r-err".to_string(), "p-err".to_string())],
+            )
+            .unwrap(),
+            1
+        );
         assert!(drain_verifier_events_with_store(&fresh_verifier, &reopened_store)
             .unwrap()
             .is_empty());

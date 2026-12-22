@@ -37,6 +37,75 @@ pub enum StoreError {
     InvalidInput(&'static str),
     #[error("utf-8 decode error: {0}")]
     Utf8(#[from] std::string::FromUtf8Error),
+    #[error("workspace revision conflict (expected {expected}, actual {actual})")]
+    RevisionConflict { expected: i64, actual: i64 },
+    #[error("validation failed: {0}")]
+    ValidationFailed(&'static str),
+}
+
+pub const DEFAULT_ACK_INTENT_TTL_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DuplicateCheckState {
+    NotSeen,
+    ExactCommitted,
+    ExactSpooled,
+    LegacySeen,
+    Conflicting,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommitMessageCandidate {
+    pub spool_id: String,
+    pub room_id: String,
+    pub message_id: String,
+    pub author_id: String,
+    pub sequence: u64,
+    pub commitment_hex: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommitWorkspaceResult {
+    pub new_revision: i64,
+    pub acked_spool_ids: Vec<String>,
+    pub mismatched_spool_ids: Vec<String>,
+    pub queued_ack_intent_keys: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingAckIntent {
+    pub intent_key: String,
+    pub room_id: String,
+    pub author_id: String,
+    pub message_id: String,
+    pub commitment_hex: String,
+    pub account_id: String,
+    pub account_generation: i64,
+    pub attempts: i64,
+    pub next_retry_at_ms: i64,
+    pub created_at_ms: i64,
+    pub expires_at_ms: i64,
+    pub last_error: Option<String>,
+}
+
+/// Computes a deterministic SHA-256 commitment binding room, message ID, epoch,
+/// sequence, AEAD ciphertext, and author signature.
+pub fn compute_message_commitment_hex(
+    room_id: &str,
+    message_id: &str,
+    epoch: u32,
+    sequence: u64,
+    ciphertext_hex: &str,
+    signature_hex: &str,
+) -> String {
+    let canonical = format!(
+        "devchat:msg-commit:v1:{room_id}:{message_id}:{epoch}:{sequence}:{ciphertext_hex}:{signature_hex}"
+    );
+    devchat_crypto::sha256_hex(canonical.as_bytes())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -268,8 +337,63 @@ impl LocalStore {
                 sender_id TEXT NOT NULL,
                 created_at_ms INTEGER NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS committed_messages (
+                room_id TEXT NOT NULL,
+                message_id TEXT NOT NULL,
+                author_id TEXT NOT NULL,
+                sequence INTEGER NOT NULL DEFAULT 0,
+                commitment_hex TEXT NOT NULL,
+                account_id TEXT NOT NULL DEFAULT '',
+                committed_at_ms INTEGER NOT NULL,
+                PRIMARY KEY (room_id, author_id, message_id)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_committed_room
+                ON committed_messages(room_id);
+
+            CREATE TABLE IF NOT EXISTS pending_ack_intents (
+                intent_key TEXT PRIMARY KEY,
+                room_id TEXT NOT NULL,
+                author_id TEXT NOT NULL,
+                message_id TEXT NOT NULL,
+                commitment_hex TEXT NOT NULL,
+                account_id TEXT NOT NULL,
+                account_generation INTEGER NOT NULL DEFAULT 0,
+                attempts INTEGER NOT NULL DEFAULT 0,
+                next_retry_at_ms INTEGER NOT NULL,
+                created_at_ms INTEGER NOT NULL,
+                expires_at_ms INTEGER NOT NULL,
+                last_error TEXT
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_ack_intents_due
+                ON pending_ack_intents(next_retry_at_ms, created_at_ms);
+
+            INSERT OR IGNORE INTO store_meta (key, value)
+                VALUES ('workspace_revision', '0');
             "#,
         )?;
+
+        let mut has_spool_commitment = false;
+        {
+            let mut stmt = self
+                .conn
+                .prepare("PRAGMA table_info(verified_message_spool)")?;
+            let cols = stmt.query_map([], |row| row.get::<_, String>(1))?;
+            for col in cols {
+                if col? == "commitment_hex" {
+                    has_spool_commitment = true;
+                    break;
+                }
+            }
+        }
+        if !has_spool_commitment {
+            self.conn.execute(
+                "ALTER TABLE verified_message_spool ADD COLUMN commitment_hex TEXT NOT NULL DEFAULT ''",
+                [],
+            )?;
+        }
 
         self.fts_conn.execute_batch(
             r#"
@@ -397,6 +521,7 @@ impl LocalStore {
         }
         let protected = self.vault.protect(workspace_json.as_bytes())?;
         let tx = self.conn.unchecked_transaction()?;
+        let current_rev = Self::read_workspace_revision_in_tx(&tx)?;
         tx.execute(
             r#"
             INSERT INTO workspace_state (id, protected_blob, updated_at_ms)
@@ -407,8 +532,41 @@ impl LocalStore {
             "#,
             params![protected, now_ms],
         )?;
+        tx.execute(
+            "INSERT OR REPLACE INTO store_meta (key, value) VALUES ('workspace_revision', ?1)",
+            params![(current_rev + 1).to_string()],
+        )?;
         tx.commit()?;
         Ok(())
+    }
+
+    fn read_workspace_revision_in_tx(tx: &rusqlite::Transaction<'_>) -> Result<i64, StoreError> {
+        let rev_str: Option<String> = tx
+            .query_row(
+                "SELECT value FROM store_meta WHERE key = 'workspace_revision'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(rev_str
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0)
+            .max(0))
+    }
+
+    pub fn get_workspace_revision(&self) -> Result<i64, StoreError> {
+        let rev_str: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM store_meta WHERE key = 'workspace_revision'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(rev_str
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0)
+            .max(0))
     }
 
     /// Loads and DPAPI-unprotects the stored workspace JSON, if present.
@@ -524,25 +682,51 @@ impl LocalStore {
 
     /// Deletes indexed history for a specific room from both disk and memory.
     pub fn delete_room_messages(&self, room_id: &str) -> Result<(), StoreError> {
+        self.delete_room_state_for_account(room_id, None)
+    }
+
+    /// Deletes persisted room state (and optionally account-scoped ACK intents) atomically.
+    pub fn delete_room_state_for_account(
+        &self,
+        room_id: &str,
+        account_id: Option<&str>,
+    ) -> Result<(), StoreError> {
         if room_id.is_empty() || room_id.len() > MAX_INDEX_ID_BYTES {
             return Err(StoreError::InvalidInput("room id length out of bounds"));
         }
-        self.conn.execute(
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
             "DELETE FROM protected_message_index WHERE room_id = ?1",
             params![room_id],
         )?;
-        self.conn.execute(
+        tx.execute(
             "DELETE FROM verified_message_spool WHERE room_id = ?1",
             params![room_id],
         )?;
-        self.conn.execute(
+        tx.execute(
             "DELETE FROM seen_message_ids WHERE room_id = ?1",
             params![room_id],
         )?;
-        self.conn.execute(
+        tx.execute(
             "DELETE FROM pending_sync_notices WHERE room_id = ?1",
             params![room_id],
         )?;
+        tx.execute(
+            "DELETE FROM committed_messages WHERE room_id = ?1",
+            params![room_id],
+        )?;
+        if let Some(acct) = account_id.filter(|a| !a.is_empty()) {
+            tx.execute(
+                "DELETE FROM pending_ack_intents WHERE room_id = ?1 AND account_id = ?2",
+                params![room_id, acct],
+            )?;
+        } else {
+            tx.execute(
+                "DELETE FROM pending_ack_intents WHERE room_id = ?1",
+                params![room_id],
+            )?;
+        }
+        tx.commit()?;
         self.fts_conn.execute(
             "DELETE FROM messages_fts WHERE room_id = ?1",
             params![room_id],
@@ -559,6 +743,9 @@ impl LocalStore {
             DELETE FROM seen_message_ids;
             DELETE FROM quarantined_replay_markers;
             DELETE FROM pending_sync_notices;
+            DELETE FROM committed_messages;
+            DELETE FROM pending_ack_intents;
+            INSERT OR REPLACE INTO store_meta (key, value) VALUES ('workspace_revision', '0');
             PRAGMA wal_checkpoint(TRUNCATE);
             VACUUM;
             "#,
@@ -651,6 +838,17 @@ impl LocalStore {
                 Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
             })?;
             for row in idx_rows {
+                delivered_set.insert(row?);
+            }
+        }
+        {
+            let mut cm_stmt = self
+                .conn
+                .prepare("SELECT room_id, message_id FROM committed_messages")?;
+            let cm_rows = cm_stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            for row in cm_rows {
                 delivered_set.insert(row?);
             }
         }
@@ -818,6 +1016,78 @@ impl LocalStore {
         Ok(count.max(0) as usize)
     }
 
+    /// Checks whether `(room_id, author_id, message_id)` is unseen, an exact committed
+    /// or spooled retransmission, a legacy seen record, or a conflicting equivocation.
+    pub fn check_seen_or_committed_state(
+        &self,
+        room_id: &str,
+        author_id: &str,
+        message_id: &str,
+        commitment_hex: &str,
+    ) -> Result<DuplicateCheckState, StoreError> {
+        let committed: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT commitment_hex FROM committed_messages WHERE room_id = ?1 AND author_id = ?2 AND message_id = ?3",
+                params![room_id, author_id, message_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(stored) = committed {
+            if !commitment_hex.is_empty() && !stored.is_empty() && stored != commitment_hex {
+                return Ok(DuplicateCheckState::Conflicting);
+            }
+            return Ok(DuplicateCheckState::ExactCommitted);
+        }
+
+        let spooled: Option<(String, Vec<u8>)> = self
+            .conn
+            .query_row(
+                "SELECT commitment_hex, protected_payload FROM verified_message_spool WHERE room_id = ?1 AND author_id = ?2 AND message_id = ?3",
+                params![room_id, author_id, message_id],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?)),
+            )
+            .optional()?;
+        if let Some((stored_commitment, payload)) = spooled {
+            if !commitment_hex.is_empty() {
+                let effective_commitment = if !stored_commitment.is_empty() {
+                    Some(stored_commitment)
+                } else if let Ok(raw) = self.vault.unprotect(&payload) {
+                    if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&raw) {
+                        val.get("commitmentHex")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string)
+                            .or_else(|| {
+                                let rid = val.get("roomId").and_then(|v| v.as_str())?;
+                                let mid = val.get("messageId").and_then(|v| v.as_str())?;
+                                let epoch = val.get("epoch").and_then(|v| v.as_u64())? as u32;
+                                let seq = val.get("sequence").and_then(|v| v.as_u64())?;
+                                let ct = val.get("ciphertextHex").and_then(|v| v.as_str())?;
+                                let sig = val.get("signatureHex").and_then(|v| v.as_str())?;
+                                Some(compute_message_commitment_hex(rid, mid, epoch, seq, ct, sig))
+                            })
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(existing) = effective_commitment {
+                    if existing != commitment_hex {
+                        return Ok(DuplicateCheckState::Conflicting);
+                    }
+                }
+            }
+            return Ok(DuplicateCheckState::ExactSpooled);
+        }
+
+        if self.has_seen_message(room_id, author_id, message_id)? {
+            return Ok(DuplicateCheckState::LegacySeen);
+        }
+
+        Ok(DuplicateCheckState::NotSeen)
+    }
+
     /// Checks whether `(sender_id, message_id)` has already been verified/seen for `room_id`.
     pub fn has_seen_message(
         &self,
@@ -911,6 +1181,36 @@ impl LocalStore {
         verified_json: &str,
         now_ms: i64,
     ) -> Result<bool, StoreError> {
+        let inferred_commitment = serde_json::from_str::<serde_json::Value>(verified_json)
+            .ok()
+            .and_then(|v| {
+                v.get("commitmentHex")
+                    .and_then(|c| c.as_str())
+                    .map(str::to_string)
+            })
+            .unwrap_or_default();
+        self.record_seen_and_spool_verified_message_with_commitment(
+            spool_id,
+            room_id,
+            message_id,
+            author_id,
+            &inferred_commitment,
+            verified_json,
+            now_ms,
+        )
+    }
+
+    /// Commitment-aware atomic replay marker + encrypted spool writer.
+    pub fn record_seen_and_spool_verified_message_with_commitment(
+        &self,
+        spool_id: &str,
+        room_id: &str,
+        message_id: &str,
+        author_id: &str,
+        commitment_hex: &str,
+        verified_json: &str,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
         if spool_id.is_empty()
             || spool_id.len() > MAX_INDEX_ID_BYTES
             || room_id.is_empty()
@@ -919,6 +1219,7 @@ impl LocalStore {
             || message_id.len() > MAX_INDEX_ID_BYTES
             || author_id.is_empty()
             || author_id.len() > MAX_INDEX_AUTHOR_BYTES
+            || commitment_hex.len() > MAX_INDEX_ID_BYTES
             || verified_json.is_empty()
             || verified_json.len() > 256 * 1024
         {
@@ -935,13 +1236,345 @@ impl LocalStore {
         let spool_inserted = tx.execute(
             r#"
             INSERT OR IGNORE INTO verified_message_spool
-                (spool_id, room_id, message_id, author_id, protected_payload, received_at_ms)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                (spool_id, room_id, message_id, author_id, protected_payload, received_at_ms, commitment_hex)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
             "#,
-            params![spool_id, room_id, message_id, author_id, protected, now_ms],
+            params![
+                spool_id,
+                room_id,
+                message_id,
+                author_id,
+                protected,
+                now_ms,
+                commitment_hex
+            ],
         )?;
         tx.commit()?;
         Ok(seen_inserted > 0 || spool_inserted > 0)
+    }
+
+    /// Atomically commits protected workspace state (guarded by optional optimistic `expected_revision`),
+    /// verifies/retires matching spooled messages into `committed_messages`, preserves any mismatched spool
+    /// entries without retiring them, and persists durable `pending_ack_intents` for remote authors.
+    pub fn commit_workspace_and_ack_intents(
+        &self,
+        workspace_json: &str,
+        expected_revision: Option<i64>,
+        account_id: &str,
+        account_generation: i64,
+        candidates: &[CommitMessageCandidate],
+        now_ms: i64,
+    ) -> Result<CommitWorkspaceResult, StoreError> {
+        if workspace_json.is_empty() || workspace_json.len() > MAX_WORKSPACE_JSON_BYTES {
+            return Err(StoreError::InvalidInput(
+                "workspace JSON length out of bounds",
+            ));
+        }
+        if account_id.is_empty() || account_id.len() > MAX_INDEX_AUTHOR_BYTES {
+            return Err(StoreError::InvalidInput("account id out of bounds"));
+        }
+        for cand in candidates {
+            if cand.spool_id.is_empty()
+                || cand.spool_id.len() > MAX_INDEX_ID_BYTES
+                || cand.room_id.is_empty()
+                || cand.room_id.len() > MAX_INDEX_ID_BYTES
+                || cand.message_id.is_empty()
+                || cand.message_id.len() > MAX_INDEX_ID_BYTES
+                || cand.author_id.is_empty()
+                || cand.author_id.len() > MAX_INDEX_AUTHOR_BYTES
+                || cand.commitment_hex.len() != 64
+                || !cand.commitment_hex.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                return Err(StoreError::ValidationFailed(
+                    "invalid commit candidate or commitment hash",
+                ));
+            }
+        }
+
+        let protected = self.vault.protect(workspace_json.as_bytes())?;
+        let tx = self.conn.unchecked_transaction()?;
+        let current_rev = Self::read_workspace_revision_in_tx(&tx)?;
+        if let Some(expected) = expected_revision {
+            if expected != current_rev {
+                return Err(StoreError::RevisionConflict {
+                    expected,
+                    actual: current_rev,
+                });
+            }
+        }
+
+        tx.execute(
+            r#"
+            INSERT INTO workspace_state (id, protected_blob, updated_at_ms)
+            VALUES (1, ?1, ?2)
+            ON CONFLICT(id) DO UPDATE SET
+                protected_blob = excluded.protected_blob,
+                updated_at_ms = excluded.updated_at_ms
+            "#,
+            params![protected, now_ms],
+        )?;
+        let new_revision = current_rev + 1;
+        tx.execute(
+            "INSERT OR REPLACE INTO store_meta (key, value) VALUES ('workspace_revision', ?1)",
+            params![new_revision.to_string()],
+        )?;
+
+        let mut acked_spool_ids = Vec::new();
+        let mut mismatched_spool_ids = Vec::new();
+        let mut queued_ack_intent_keys = Vec::new();
+
+        for cand in candidates {
+            let spool_row: Option<(String, String, String, String)> = tx
+                .query_row(
+                    "SELECT room_id, message_id, author_id, commitment_hex FROM verified_message_spool WHERE spool_id = ?1",
+                    params![cand.spool_id],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                            row.get::<_, String>(3)?,
+                        ))
+                    },
+                )
+                .optional()?;
+
+            if let Some((sp_room, sp_msg, sp_author, sp_commit)) = spool_row {
+                let commitment_matches =
+                    sp_commit.is_empty() || sp_commit == cand.commitment_hex;
+                if sp_room != cand.room_id
+                    || sp_msg != cand.message_id
+                    || sp_author != cand.author_id
+                    || !commitment_matches
+                {
+                    mismatched_spool_ids.push(cand.spool_id.clone());
+                    continue;
+                }
+            }
+
+            let existing_committed: Option<String> = tx
+                .query_row(
+                    "SELECT commitment_hex FROM committed_messages WHERE room_id = ?1 AND author_id = ?2 AND message_id = ?3",
+                    params![cand.room_id, cand.author_id, cand.message_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(existing) = existing_committed {
+                if !existing.is_empty() && existing != cand.commitment_hex {
+                    mismatched_spool_ids.push(cand.spool_id.clone());
+                    continue;
+                }
+            } else {
+                tx.execute(
+                    r#"
+                    INSERT INTO committed_messages
+                        (room_id, message_id, author_id, sequence, commitment_hex, account_id, committed_at_ms)
+                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                    "#,
+                    params![
+                        cand.room_id,
+                        cand.message_id,
+                        cand.author_id,
+                        cand.sequence as i64,
+                        cand.commitment_hex,
+                        account_id,
+                        now_ms
+                    ],
+                )?;
+            }
+
+            let deleted = tx.execute(
+                "DELETE FROM verified_message_spool WHERE spool_id = ?1",
+                params![cand.spool_id],
+            )?;
+            if deleted > 0 {
+                acked_spool_ids.push(cand.spool_id.clone());
+            }
+
+            if cand.author_id != account_id {
+                let intent_key = format!(
+                    "{}:{}:{}:{}",
+                    account_id, cand.room_id, cand.author_id, cand.message_id
+                );
+                let inserted = tx.execute(
+                    r#"
+                    INSERT OR IGNORE INTO pending_ack_intents
+                        (intent_key, room_id, author_id, message_id, commitment_hex, account_id, account_generation, attempts, next_retry_at_ms, created_at_ms, expires_at_ms, last_error)
+                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, ?9, ?10, NULL)
+                    "#,
+                    params![
+                        intent_key,
+                        cand.room_id,
+                        cand.author_id,
+                        cand.message_id,
+                        cand.commitment_hex,
+                        account_id,
+                        account_generation,
+                        now_ms,
+                        now_ms,
+                        now_ms.saturating_add(DEFAULT_ACK_INTENT_TTL_MS),
+                    ],
+                )?;
+                if inserted > 0 {
+                    queued_ack_intent_keys.push(intent_key);
+                }
+            }
+        }
+
+        tx.commit()?;
+        Ok(CommitWorkspaceResult {
+            new_revision,
+            acked_spool_ids,
+            mismatched_spool_ids,
+            queued_ack_intent_keys,
+        })
+    }
+
+    /// Loads durable ACK intents owned by `account_id` whose retry timestamp is due.
+    pub fn load_due_ack_intents(
+        &self,
+        account_id: &str,
+        now_ms: i64,
+        limit: usize,
+    ) -> Result<Vec<PendingAckIntent>, StoreError> {
+        if account_id.is_empty() || account_id.len() > MAX_INDEX_AUTHOR_BYTES {
+            return Err(StoreError::InvalidInput("account id out of bounds"));
+        }
+        let capped = limit.clamp(1, 256) as i64;
+        let mut stmt = self.conn.prepare(
+            r#"
+            SELECT intent_key, room_id, author_id, message_id, commitment_hex,
+                   account_id, account_generation, attempts, next_retry_at_ms,
+                   created_at_ms, expires_at_ms, last_error
+            FROM pending_ack_intents
+            WHERE account_id = ?1 AND next_retry_at_ms <= ?2
+            ORDER BY next_retry_at_ms ASC, created_at_ms ASC
+            LIMIT ?3
+            "#,
+        )?;
+        let rows = stmt.query_map(params![account_id, now_ms, capped], |row| {
+            Ok(PendingAckIntent {
+                intent_key: row.get(0)?,
+                room_id: row.get(1)?,
+                author_id: row.get(2)?,
+                message_id: row.get(3)?,
+                commitment_hex: row.get(4)?,
+                account_id: row.get(5)?,
+                account_generation: row.get(6)?,
+                attempts: row.get(7)?,
+                next_retry_at_ms: row.get(8)?,
+                created_at_ms: row.get(9)?,
+                expires_at_ms: row.get(10)?,
+                last_error: row.get(11)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Updates or retires a durable ACK intent scoped strictly to `account_id`.
+    pub fn mark_ack_intent_attempt(
+        &self,
+        intent_key: &str,
+        account_id: &str,
+        delivered: bool,
+        expired: bool,
+        next_retry_at_ms: i64,
+        last_error: Option<&str>,
+    ) -> Result<bool, StoreError> {
+        if intent_key.is_empty()
+            || intent_key.len() > 512
+            || account_id.is_empty()
+            || account_id.len() > MAX_INDEX_AUTHOR_BYTES
+        {
+            return Err(StoreError::InvalidInput("ack intent id out of bounds"));
+        }
+        if delivered || expired {
+            let deleted = self.conn.execute(
+                "DELETE FROM pending_ack_intents WHERE intent_key = ?1 AND account_id = ?2",
+                params![intent_key, account_id],
+            )?;
+            return Ok(deleted > 0);
+        }
+        let clipped_err = last_error.map(|e| &e[..e.len().min(512)]);
+        let updated = self.conn.execute(
+            r#"
+            UPDATE pending_ack_intents
+            SET attempts = attempts + 1,
+                next_retry_at_ms = ?3,
+                last_error = ?4
+            WHERE intent_key = ?1 AND account_id = ?2
+            "#,
+            params![intent_key, account_id, next_retry_at_ms, clipped_err],
+        )?;
+        Ok(updated > 0)
+    }
+
+    /// Enqueues (or immediately wakes up) a re-ACK intent strictly if an exact committed message
+    /// exists in `committed_messages` with matching `commitment_hex` and remote author.
+    pub fn enqueue_reack_intent_if_committed(
+        &self,
+        room_id: &str,
+        author_id: &str,
+        message_id: &str,
+        commitment_hex: &str,
+        account_id: &str,
+        account_generation: i64,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        if room_id.is_empty()
+            || author_id.is_empty()
+            || message_id.is_empty()
+            || account_id.is_empty()
+            || commitment_hex.len() != 64
+            || !commitment_hex.bytes().all(|b| b.is_ascii_hexdigit())
+            || author_id == account_id
+        {
+            return Ok(false);
+        }
+        let stored_commitment: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT commitment_hex FROM committed_messages WHERE room_id = ?1 AND author_id = ?2 AND message_id = ?3",
+                params![room_id, author_id, message_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if stored_commitment.as_deref() != Some(commitment_hex) {
+            return Ok(false);
+        }
+
+        let intent_key = format!("{account_id}:{room_id}:{author_id}:{message_id}");
+        let affected = self.conn.execute(
+            r#"
+            INSERT INTO pending_ack_intents
+                (intent_key, room_id, author_id, message_id, commitment_hex, account_id, account_generation, attempts, next_retry_at_ms, created_at_ms, expires_at_ms, last_error)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, ?9, ?10, NULL)
+            ON CONFLICT(intent_key) DO UPDATE SET
+                next_retry_at_ms = CASE
+                    WHEN excluded.next_retry_at_ms < pending_ack_intents.next_retry_at_ms
+                    THEN excluded.next_retry_at_ms
+                    ELSE pending_ack_intents.next_retry_at_ms
+                END,
+                account_generation = excluded.account_generation
+            "#,
+            params![
+                intent_key,
+                room_id,
+                author_id,
+                message_id,
+                commitment_hex,
+                account_id,
+                account_generation,
+                now_ms,
+                now_ms,
+                now_ms.saturating_add(DEFAULT_ACK_INTENT_TTL_MS),
+            ],
+        )?;
+        Ok(affected > 0)
     }
 
     /// Removes expired spooled entries older than `now_ms - max_age_ms` so stale missing-room records
@@ -1958,5 +2591,178 @@ mod tests {
         assert!(store.ack_pending_sync_notice("room-1", "alice").unwrap());
         let remaining = store.load_pending_sync_notices(10).unwrap();
         assert_eq!(remaining, vec![("room-1".to_string(), "bob".to_string())]);
+    }
+
+    #[test]
+    fn atomic_commit_retires_matching_spool_enqueues_ack_intents_and_enforces_revisions() {
+        let vault = test_vault();
+        let store = LocalStore::open_in_memory_with_vault(vault).unwrap();
+
+        let c1 = compute_message_commitment_hex("room-1", "bob:1", 1, 1, "aaaa", "bbbb");
+        let c2 = compute_message_commitment_hex("room-1", "bob:2", 1, 2, "cccc", "dddd");
+        let verified1 = serde_json::json!({
+            "spoolId": "sp-1",
+            "messageId": "bob:1",
+            "roomId": "room-1",
+            "epoch": 1,
+            "authorId": "bob",
+            "authorName": "Bob",
+            "sequence": 1,
+            "hlc": { "physicalMs": 1000, "logical": 0 },
+            "kindJson": "{\"type\":\"text\"}",
+            "plaintextBody": "m1",
+            "ciphertextHex": "aaaa",
+            "signatureHex": "bbbb",
+            "commitmentHex": c1
+        })
+        .to_string();
+        let verified2 = serde_json::json!({
+            "spoolId": "sp-2",
+            "messageId": "bob:2",
+            "roomId": "room-1",
+            "epoch": 1,
+            "authorId": "bob",
+            "authorName": "Bob",
+            "sequence": 2,
+            "hlc": { "physicalMs": 1001, "logical": 0 },
+            "kindJson": "{\"type\":\"text\"}",
+            "plaintextBody": "m2",
+            "ciphertextHex": "cccc",
+            "signatureHex": "dddd",
+            "commitmentHex": c2
+        })
+        .to_string();
+
+        store
+            .record_seen_and_spool_verified_message_with_commitment(
+                "sp-1", "room-1", "bob:1", "bob", &c1, &verified1, 1000,
+            )
+            .unwrap();
+        store
+            .record_seen_and_spool_verified_message_with_commitment(
+                "sp-2", "room-1", "bob:2", "bob", &c2, &verified2, 1001,
+            )
+            .unwrap();
+
+        assert_eq!(
+            store
+                .check_seen_or_committed_state("room-1", "bob", "bob:1", &c1)
+                .unwrap(),
+            DuplicateCheckState::ExactSpooled
+        );
+        assert_eq!(
+            store
+                .check_seen_or_committed_state(
+                    "room-1",
+                    "bob",
+                    "bob:1",
+                    &"f".repeat(64)
+                )
+                .unwrap(),
+            DuplicateCheckState::Conflicting
+        );
+
+        let rev0 = store.get_workspace_revision().unwrap();
+        assert_eq!(rev0, 0);
+
+        // Save snapshot S1 containing ONLY M1, plus a mismatched wrong-commitment candidate for sp-2:
+        // sp-2 must remain untouched in spool!
+        let wrong_c2 = "0".repeat(64);
+        let commit_res = store
+            .commit_workspace_and_ack_intents(
+                r#"{"version":1,"rooms":{"room-1":{"messages":{"bob:1":{}}}}}"#,
+                Some(rev0),
+                "alice",
+                1,
+                &[
+                    CommitMessageCandidate {
+                        spool_id: "sp-1".to_string(),
+                        room_id: "room-1".to_string(),
+                        message_id: "bob:1".to_string(),
+                        author_id: "bob".to_string(),
+                        sequence: 1,
+                        commitment_hex: c1.clone(),
+                    },
+                    CommitMessageCandidate {
+                        spool_id: "sp-2".to_string(),
+                        room_id: "room-1".to_string(),
+                        message_id: "bob:2".to_string(),
+                        author_id: "bob".to_string(),
+                        sequence: 2,
+                        commitment_hex: wrong_c2,
+                    },
+                ],
+                2000,
+            )
+            .unwrap();
+        assert_eq!(commit_res.new_revision, 1);
+        assert_eq!(commit_res.acked_spool_ids, vec!["sp-1".to_string()]);
+        assert_eq!(commit_res.mismatched_spool_ids, vec!["sp-2".to_string()]);
+        assert_eq!(commit_res.queued_ack_intent_keys.len(), 1);
+
+        // sp-1 moved to ExactCommitted; sp-2 remains in verified_message_spool.
+        assert_eq!(
+            store
+                .check_seen_or_committed_state("room-1", "bob", "bob:1", &c1)
+                .unwrap(),
+            DuplicateCheckState::ExactCommitted
+        );
+        let remaining_spool = store.load_spooled_messages(10).unwrap();
+        assert_eq!(remaining_spool.len(), 1);
+        assert_eq!(remaining_spool[0].spool_id, "sp-2");
+
+        // Stale revision fails atomically without altering revision or spool.
+        let conflict = store.commit_workspace_and_ack_intents(
+            r#"{"stale":true}"#,
+            Some(0),
+            "alice",
+            1,
+            &[],
+            2500,
+        );
+        assert!(matches!(
+            conflict,
+            Err(StoreError::RevisionConflict { expected: 0, actual: 1 })
+        ));
+        assert_eq!(store.get_workspace_revision().unwrap(), 1);
+
+        // Durable ACK intent lifecycle & account isolation
+        let due_bob = store.load_due_ack_intents("charlie", 3000, 10).unwrap();
+        assert!(due_bob.is_empty());
+        let due_alice = store.load_due_ack_intents("alice", 3000, 10).unwrap();
+        assert_eq!(due_alice.len(), 1);
+        let ikey = due_alice[0].intent_key.clone();
+
+        // Account charlie cannot mark/delete alice's intent.
+        assert!(!store
+            .mark_ack_intent_attempt(&ikey, "charlie", true, false, 3000, None)
+            .unwrap());
+        assert_eq!(store.load_due_ack_intents("alice", 3000, 10).unwrap().len(), 1);
+
+        // Mark failure reschedules with attempt count increment, then delivered clears it.
+        assert!(store
+            .mark_ack_intent_attempt(&ikey, "alice", false, false, 8000, Some("offline"))
+            .unwrap());
+        assert!(store.load_due_ack_intents("alice", 5000, 10).unwrap().is_empty());
+        let rescheduled = store.load_due_ack_intents("alice", 9000, 10).unwrap();
+        assert_eq!(rescheduled[0].attempts, 1);
+
+        assert!(store
+            .mark_ack_intent_attempt(&ikey, "alice", true, false, 9000, None)
+            .unwrap());
+        assert!(store.load_due_ack_intents("alice", 9000, 10).unwrap().is_empty());
+
+        // Strict re-ACK ONLY allowed for committed_messages with exact matching commitment
+        assert!(!store
+            .enqueue_reack_intent_if_committed(
+                "room-1", "bob", "bob:2", &c2, "alice", 1, 10_000
+            )
+            .unwrap());
+        assert!(store
+            .enqueue_reack_intent_if_committed(
+                "room-1", "bob", "bob:1", &c1, "alice", 1, 10_000
+            )
+            .unwrap());
+        assert_eq!(store.load_due_ack_intents("alice", 10_000, 10).unwrap().len(), 1);
     }
 }

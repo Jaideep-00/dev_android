@@ -39,6 +39,7 @@ import {
   sendNativeP2pPacket,
   sendNativeUnicastLanPacket,
   subscribeNativeVerifiedEvents,
+  ackNativePendingSyncNotices,
   type VerifiedRustMessage,
 } from './tauriBridge';
 import { validateSafeEndpointId, validateSafeRelayUrl } from './qrInvite';
@@ -717,6 +718,8 @@ export interface BrowserLanMeshOptions {
   guard?: BrowserLanPacketGuard;
   onRejected?: (reason: string, meta?: IncomingPacketMeta) => void;
   onVerifiedMessage?: (msg: VerifiedRustMessage) => void;
+  onDuplicateCommitted?: (msg: VerifiedRustMessage) => void;
+  onDuplicateSpooled?: (msg: VerifiedRustMessage) => void;
   onUnknownSenderNeedsLogSync?: (roomId: string, senderId: string) => void;
   onRustRejected?: (reason: string, roomId?: string | null, senderId?: string | null) => void;
 }
@@ -751,6 +754,7 @@ export function getPacketSerializedByteLength(pkt: unknown): number | null {
 export class BrowserLanMesh {
   private channel: BroadcastChannel | null = null;
   private nativeUnlisten: (() => void) | null = null;
+  private nativeRetryTimer: ReturnType<typeof setTimeout> | null = null;
   private bulkTcpUnlisten: (() => void) | null = null;
   private p2pUnlisten: (() => void) | null = null;
   private closed = false;
@@ -789,55 +793,84 @@ export class BrowserLanMesh {
     }
 
     if (isTauriRuntime()) {
-      void subscribeNativeVerifiedEvents((evt) => {
-        if (this.closed) return;
-        if (evt.kind === 'message') {
-          options?.onVerifiedMessage?.(evt);
-          return;
-        }
-        if (evt.kind === 'unknown_sender_needs_log_sync') {
-          options?.onUnknownSenderNeedsLogSync?.(evt.roomId, evt.senderId);
-          return;
-        }
-        if (evt.kind === 'rejected') {
-          options?.onRustRejected?.(evt.reason, evt.roomId, evt.senderId);
-          return;
-        }
-        if (evt.kind === 'control') {
-          try {
-            const parsed = JSON.parse(evt.packetJson) as { type?: unknown };
-            // Never accept an unverified raw `data` packet over the control branch.
-            if (parsed && typeof parsed === 'object' && parsed.type === 'data') {
-              return;
+      const attachNativeVerifier = (attempt: number) => {
+        if (this.closed || this.nativeUnlisten) return;
+        void subscribeNativeVerifiedEvents((evt) => {
+          if (this.closed) return;
+          if (evt.kind === 'message') {
+            options?.onVerifiedMessage?.(evt);
+            return;
+          }
+          if (evt.kind === 'duplicate_committed') {
+            options?.onDuplicateCommitted?.(evt);
+            return;
+          }
+          if (evt.kind === 'duplicate_spooled') {
+            options?.onDuplicateSpooled?.(evt);
+            return;
+          }
+          if (evt.kind === 'unknown_sender_needs_log_sync') {
+            const roomId = evt.roomId ?? evt.room_id ?? '';
+            const senderId = evt.senderId ?? evt.sender_id ?? '';
+            if (roomId && senderId) {
+              options?.onUnknownSenderNeedsLogSync?.(roomId, senderId);
+              void ackNativePendingSyncNotices([[roomId, senderId]]);
             }
-            const meta: IncomingPacketMeta = {
-              sourceAddr: evt.sourceAddr,
-              transport: evt.senderEndpointId
-                ? evt.pathKind === 'external_relay' || evt.pathKind === 'peer_relay'
-                  ? 'p2p_relay'
-                  : 'p2p_direct'
-                : evt.lane === 'bulk'
-                  ? 'tcp'
-                  : 'udp',
-              ...(evt.senderEndpointId ? { endpointId: evt.senderEndpointId } : {}),
-              pathKind: evt.pathKind,
-            };
-            handleIncoming(parsed, meta);
-          } catch {
-            this.onRejected?.('malformed');
+            return;
           }
-        }
-      }).then((unlisten) => {
-        if (this.closed) {
-          try {
-            void Promise.resolve(unlisten?.()).catch(() => {});
-          } catch {
-            // ignore cleanup errors
+          if (evt.kind === 'rejected') {
+            const roomId = evt.roomId ?? evt.room_id ?? null;
+            const senderId = evt.senderId ?? evt.sender_id ?? null;
+            options?.onRustRejected?.(evt.reason, roomId, senderId);
+            return;
           }
-        } else {
-          this.nativeUnlisten = unlisten;
-        }
-      });
+          if (evt.kind === 'control') {
+            try {
+              const parsed = JSON.parse(evt.packetJson) as { type?: unknown };
+              // Never accept an unverified raw `data` packet over the control branch.
+              if (parsed && typeof parsed === 'object' && parsed.type === 'data') {
+                return;
+              }
+              const meta: IncomingPacketMeta = {
+                sourceAddr: evt.sourceAddr,
+                transport: evt.senderEndpointId
+                  ? evt.pathKind === 'external_relay' || evt.pathKind === 'peer_relay'
+                    ? 'p2p_relay'
+                    : 'p2p_direct'
+                  : evt.lane === 'bulk'
+                    ? 'tcp'
+                    : 'udp',
+                ...(evt.senderEndpointId ? { endpointId: evt.senderEndpointId } : {}),
+                pathKind: evt.pathKind,
+              };
+              handleIncoming(parsed, meta);
+            } catch {
+              this.onRejected?.('malformed');
+            }
+          }
+        }).then((unlisten) => {
+          if (this.closed) {
+            try {
+              void Promise.resolve(unlisten?.()).catch(() => {});
+            } catch {
+              // ignore cleanup errors
+            }
+            return;
+          }
+          if (unlisten) {
+            this.nativeUnlisten = unlisten;
+            return;
+          }
+          if (attempt < 12) {
+            const delayMs = Math.min(30_000, 1_000 * 2 ** attempt);
+            this.nativeRetryTimer = setTimeout(() => {
+              this.nativeRetryTimer = null;
+              attachNativeVerifier(attempt + 1);
+            }, delayMs);
+          }
+        });
+      };
+      attachNativeVerifier(0);
     }
   }
 
@@ -1052,6 +1085,10 @@ export class BrowserLanMesh {
 
   close(): void {
     this.closed = true;
+    if (this.nativeRetryTimer) {
+      clearTimeout(this.nativeRetryTimer);
+      this.nativeRetryTimer = null;
+    }
     this.channel?.close();
     this.channel = null;
     this.nativeUnlisten?.();

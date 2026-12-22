@@ -1,4 +1,7 @@
+import { sha256 } from '@noble/hashes/sha2.js';
+import { bytesToHex } from './crypto';
 import { ingestMessage, recordDrop } from './sync';
+import type { CommitMessageCandidate } from './tauriBridge';
 import type {
   AuthorId,
   DiagnosticsCounters,
@@ -9,6 +12,20 @@ import type {
   RoomId,
   Sequence,
 } from './types';
+
+const encoder = new TextEncoder();
+
+export function computeMessageCommitmentHex(params: {
+  roomId: RoomId;
+  messageId: string;
+  epoch: Epoch;
+  sequence: Sequence;
+  ciphertextHex: string;
+  signatureHex: string;
+}): string {
+  const canonical = `devchat:msg-commit:v1:${params.roomId}:${params.messageId}:${params.epoch}:${params.sequence}:${params.ciphertextHex}:${params.signatureHex}`;
+  return bytesToHex(sha256(encoder.encode(canonical)));
+}
 
 export interface SpooledRecordInput {
   spoolId: string;
@@ -26,6 +43,47 @@ export interface PendingPersistAckItem {
   messageId: string;
   epoch: Epoch;
   sequence: Sequence;
+  commitmentHex?: string;
+}
+
+export function selectEligibleCommitCandidates(
+  queued: Array<CommitMessageCandidate & { epoch?: Epoch }>,
+  snapshotRooms: Record<RoomId, RoomData>,
+): CommitMessageCandidate[] {
+  const out: CommitMessageCandidate[] = [];
+  const seenKeys = new Set<string>();
+  for (const cand of queued) {
+    if (!cand.spoolId || !cand.commitmentHex || seenKeys.has(cand.spoolId)) continue;
+    const room = snapshotRooms[cand.roomId];
+    const msg = room?.messages?.[cand.messageId];
+    if (!msg) continue;
+    if (
+      msg.authorId !== cand.authorId ||
+      msg.sequence !== cand.sequence ||
+      (cand.epoch !== undefined && msg.epoch !== cand.epoch)
+    ) {
+      continue;
+    }
+    const msgCommit = computeMessageCommitmentHex({
+      roomId: cand.roomId,
+      messageId: msg.id,
+      epoch: msg.epoch,
+      sequence: msg.sequence,
+      ciphertextHex: msg.ciphertextHex,
+      signatureHex: msg.signatureHex,
+    });
+    if (msgCommit !== cand.commitmentHex) continue;
+    seenKeys.add(cand.spoolId);
+    out.push({
+      spoolId: cand.spoolId,
+      roomId: cand.roomId,
+      messageId: cand.messageId,
+      authorId: cand.authorId,
+      sequence: cand.sequence,
+      commitmentHex: cand.commitmentHex,
+    });
+  }
+  return out;
 }
 
 export const SPOOL_DEFER_MAX_AGE_MS = 72 * 60 * 60 * 1000;
@@ -235,6 +293,7 @@ interface ParsedSpooledMessageShape {
   plaintextBody: string;
   ciphertextHex: string;
   signatureHex: string;
+  commitmentHex?: string;
 }
 
 function parseReplyRef(rawJson: string | null | undefined): ReplyReference | undefined {
@@ -353,6 +412,18 @@ export function recoverSpooledVerifiedRecords(params: {
     const res = ingestMessage(room, nextDiag, msg, true, false);
     nextDiag = res.diagnostics;
 
+    const commitmentHex =
+      typeof vm.commitmentHex === 'string' && vm.commitmentHex.length === 64
+        ? vm.commitmentHex
+        : computeMessageCommitmentHex({
+            roomId: vm.roomId,
+            messageId: vm.messageId,
+            epoch: vm.epoch,
+            sequence: vm.sequence,
+            ciphertextHex: vm.ciphertextHex,
+            signatureHex: vm.signatureHex,
+          });
+
     if (res.accepted) {
       nextRooms = { ...nextRooms, [vm.roomId]: res.room };
       recoveredCount += 1;
@@ -363,6 +434,7 @@ export function recoverSpooledVerifiedRecords(params: {
         messageId: vm.messageId,
         epoch: vm.epoch,
         sequence: vm.sequence,
+        commitmentHex,
       });
       continue;
     }
@@ -381,6 +453,7 @@ export function recoverSpooledVerifiedRecords(params: {
         messageId: vm.messageId,
         epoch: vm.epoch,
         sequence: vm.sequence,
+        commitmentHex,
       });
     }
   }
