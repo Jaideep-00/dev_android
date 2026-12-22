@@ -254,8 +254,10 @@ describe('Receiving repair invariants (Scenarios 1, 4, 8)', () => {
       nowMs: baseTime,
       isActiveAccount: () => true,
       hasOnlinePeers: (roomId) => roomId === 'room-1',
-      loadDue: async (_acct, now) =>
-        Array.from(intents.values()).filter((i) => i.nextRetryAtMs <= now),
+      loadDue: async (_acct, now) => ({
+        ok: true,
+        value: Array.from(intents.values()).filter((i) => i.nextRetryAtMs <= now),
+      }),
       sendAck: async (intent) => {
         if (intent.intentKey === 'k3') {
           return { ok: false, error: 'temporary timeout' };
@@ -277,7 +279,7 @@ describe('Receiving repair invariants (Scenarios 1, 4, 8)', () => {
             });
           }
         }
-        return true;
+        return { ok: true, value: true };
       },
       randomUnit: () => 0.5,
     });
@@ -289,6 +291,10 @@ describe('Receiving repair invariants (Scenarios 1, 4, 8)', () => {
       expired: 1,
       skippedOffline: 1,
       abortedAccountSwitch: false,
+      storageError: null,
+      fatalStorageError: false,
+      updateFailures: 0,
+      lastUpdateError: null,
     });
     expect(intents.has('k1')).toBe(false);
     expect(intents.has('k4-expired')).toBe(false);
@@ -336,18 +342,238 @@ describe('Receiving repair invariants (Scenarios 1, 4, 8)', () => {
       nowMs: 2000,
       isActiveAccount: () => activeGen === 1,
       hasOnlinePeers: () => true,
-      loadDue: async () => due,
+      loadDue: async () => ({ ok: true, value: due }),
       sendAck: async () => {
         activeGen = 2; // Simulate account switch while signing/sending k1!
         return { ok: true };
       },
       updateIntent: async (u) => {
         updatedKeys.push(u.intentKey);
-        return true;
+        return { ok: true, value: true };
       },
     });
 
     expect(summary.abortedAccountSwitch).toBe(true);
     expect(updatedKeys).toEqual([]);
+  });
+
+  it('rejects wrong epoch and duplicate message keys in commit candidate selection', () => {
+    const m1 = makeMessage(1, '11'.repeat(16), '22'.repeat(32));
+    const c1 = computeMessageCommitmentHex({
+      roomId: 'room-1',
+      messageId: m1.id,
+      epoch: m1.epoch,
+      sequence: m1.sequence,
+      ciphertextHex: m1.ciphertextHex,
+      signatureHex: m1.signatureHex,
+    });
+    const snapshot = { 'room-1': makeRoom('room-1', { [m1.id]: m1 }) };
+    const out = selectEligibleCommitCandidates(
+      [
+        {
+          spoolId: 'sp-wrong-epoch',
+          roomId: 'room-1',
+          messageId: m1.id,
+          authorId: m1.authorId,
+          epoch: 2,
+          sequence: m1.sequence,
+          commitmentHex: c1,
+        },
+        {
+          spoolId: 'sp-ok-1',
+          roomId: 'room-1',
+          messageId: m1.id,
+          authorId: m1.authorId,
+          epoch: 1,
+          sequence: m1.sequence,
+          commitmentHex: c1,
+        },
+        {
+          spoolId: 'sp-ok-dup-msg',
+          roomId: 'room-1',
+          messageId: m1.id,
+          authorId: m1.authorId,
+          epoch: 1,
+          sequence: m1.sequence,
+          commitmentHex: c1,
+        },
+      ],
+      snapshot,
+    );
+    expect(out).toHaveLength(1);
+    expect(out[0].spoolId).toBe('sp-ok-1');
+    expect(out[0].epoch).toBe(1);
+  });
+
+  it('surfaces loadDue and updateIntent storage errors explicitly without returning empty success', async () => {
+    const loadFail = await processDueAckIntentsBatch({
+      accountId: 'alice-1',
+      accountGeneration: 1,
+      nowMs: 2000,
+      isActiveAccount: () => true,
+      hasOnlinePeers: () => true,
+      loadDue: async () => ({ ok: false, kind: 'db_error', error: 'sqlite locked' }),
+      sendAck: async () => ({ ok: true }),
+      updateIntent: async () => ({ ok: true, value: true }),
+    });
+    expect(loadFail.storageError).toBe('sqlite locked');
+    expect(loadFail.fatalStorageError).toBe(true);
+    expect(loadFail.processed).toBe(0);
+
+    const updateFail = await processDueAckIntentsBatch({
+      accountId: 'alice-1',
+      accountGeneration: 1,
+      nowMs: 2000,
+      isActiveAccount: () => true,
+      hasOnlinePeers: () => true,
+      loadDue: async () => ({
+        ok: true,
+        value: [
+          {
+            intentKey: 'k1',
+            roomId: 'room-1',
+            authorId: 'bob-1',
+            messageId: 'bob-1:1',
+            commitmentHex: 'aa'.repeat(32),
+            accountId: 'alice-1',
+            accountGeneration: 5, // Higher generation from prior process before restart
+            attempts: 0,
+            nextRetryAtMs: 1000,
+            createdAtMs: 900,
+            expiresAtMs: 90_000,
+          },
+          {
+            intentKey: 'k2',
+            roomId: 'room-1',
+            authorId: 'charlie-1',
+            messageId: 'charlie-1:1',
+            commitmentHex: 'bb'.repeat(32),
+            accountId: 'alice-1',
+            accountGeneration: 5,
+            attempts: 0,
+            nextRetryAtMs: 1000,
+            createdAtMs: 901,
+            expiresAtMs: 90_000,
+          },
+        ],
+      }),
+      sendAck: async () => ({ ok: true }),
+      updateIntent: async (u) => {
+        if (u.intentKey === 'k1') {
+          return { ok: false, kind: 'account_mismatch', error: 'account changed' };
+        }
+        return { ok: true, value: true };
+      },
+    });
+    expect(updateFail.delivered).toBe(0);
+    expect(updateFail.updateFailures).toBe(1);
+    expect(updateFail.fatalStorageError).toBe(true);
+    expect(updateFail.lastUpdateError).toBe('account changed');
+  });
+
+  it('processes persisted intents from higher prior-session accountGeneration and checks target author reachability', async () => {
+    const sentTargets: string[] = [];
+    const summary = await processDueAckIntentsBatch({
+      accountId: 'alice-1',
+      accountGeneration: 1,
+      nowMs: 2000,
+      isActiveAccount: () => true,
+      hasOnlinePeers: (_roomId, authorId) => authorId === 'bob-1', // Only Bob is online, not Charlie
+      loadDue: async () => ({
+        ok: true,
+        value: [
+          {
+            intentKey: 'k-bob',
+            roomId: 'room-1',
+            authorId: 'bob-1',
+            messageId: 'bob-1:1',
+            commitmentHex: 'aa'.repeat(32),
+            accountId: 'alice-1',
+            accountGeneration: 9,
+            attempts: 0,
+            nextRetryAtMs: 1000,
+            createdAtMs: 900,
+            expiresAtMs: 90_000,
+          },
+          {
+            intentKey: 'k-charlie',
+            roomId: 'room-1',
+            authorId: 'charlie-1',
+            messageId: 'charlie-1:1',
+            commitmentHex: 'bb'.repeat(32),
+            accountId: 'alice-1',
+            accountGeneration: 9,
+            attempts: 0,
+            nextRetryAtMs: 1000,
+            createdAtMs: 901,
+            expiresAtMs: 90_000,
+          },
+          {
+            intentKey: 'k-other-acct',
+            roomId: 'room-1',
+            authorId: 'bob-1',
+            messageId: 'bob-1:2',
+            commitmentHex: 'cc'.repeat(32),
+            accountId: 'mallory-1',
+            accountGeneration: 1,
+            attempts: 0,
+            nextRetryAtMs: 1000,
+            createdAtMs: 902,
+            expiresAtMs: 90_000,
+          },
+        ],
+      }),
+      sendAck: async (intent) => {
+        sentTargets.push(intent.authorId);
+        return { ok: true };
+      },
+      updateIntent: async () => ({ ok: true, value: true }),
+    });
+    expect(sentTargets).toEqual(['bob-1']);
+    expect(summary.delivered).toBe(1);
+    expect(summary.skippedOffline).toBe(1);
+  });
+
+  it('isolates malformed spool records while recovering valid sibling rows', () => {
+    const m1 = makeMessage(1, 'aa'.repeat(16), 'bb'.repeat(32));
+    const rec = recoverSpooledVerifiedRecords({
+      records: [
+        {
+          spoolId: 'sp-corrupt',
+          roomId: 'room-1',
+          messageId: 'bob-1:9',
+          authorId: 'bob-1',
+          verifiedJson: '{not-valid-json',
+          receivedAtMs: m1.hlc.physicalMs,
+        },
+        {
+          spoolId: 'sp-valid',
+          roomId: 'room-1',
+          messageId: m1.id,
+          authorId: m1.authorId,
+          verifiedJson: JSON.stringify({
+            spoolId: 'sp-valid',
+            messageId: m1.id,
+            roomId: 'room-1',
+            epoch: 1,
+            authorId: m1.authorId,
+            authorName: 'Bob',
+            sequence: 1,
+            hlc: m1.hlc,
+            kindJson: JSON.stringify({ type: 'text' }),
+            plaintextBody: 'valid sibling',
+            ciphertextHex: m1.ciphertextHex,
+            signatureHex: m1.signatureHex,
+          }),
+          receivedAtMs: m1.hlc.physicalMs + 1,
+        },
+      ],
+      rooms: { 'room-1': makeRoom('room-1') },
+      diagnostics: INITIAL_DIAGNOSTICS,
+      nowMs: m1.hlc.physicalMs + 10,
+    });
+    expect(rec.corruptSpoolIds).toEqual(['sp-corrupt']);
+    expect(rec.recoveredCount).toBe(1);
+    expect(rec.ackableItems.map((i) => i.spoolId)).toEqual(['sp-valid']);
   });
 });

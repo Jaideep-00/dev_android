@@ -48,7 +48,8 @@ describe('crypto - AES-GCM encryption/decryption', () => {
 
   it('rejects tampered ciphertext', async () => {
     const ciphertextHex = await encryptRoomPayload(roomKey, aad, plaintext);
-    const tampered = ciphertextHex.slice(0, -2) + 'ff';
+    const flipped = (parseInt(ciphertextHex.slice(-2), 16) ^ 0xff).toString(16).padStart(2, '0');
+    const tampered = ciphertextHex.slice(0, -2) + flipped;
     await expect(decryptRoomPayload(roomKey, aad, tampered)).rejects.toThrow();
   });
 
@@ -148,7 +149,8 @@ describe('crypto - ECDSA signing/verification', () => {
   it('rejects tampered signature', async () => {
     const payload = 'test payload';
     const sig = await signPayload(identity.privateKeyJwk, payload);
-    const tamperedSig = sig.slice(0, -2) + 'ff';
+    const flipped = (parseInt(sig.slice(-2), 16) ^ 0xff).toString(16).padStart(2, '0');
+    const tamperedSig = sig.slice(0, -2) + flipped;
     const valid = await verifyPayload(identity.publicKeyJwk, payload, tamperedSig);
     expect(valid).toBe(false);
   });

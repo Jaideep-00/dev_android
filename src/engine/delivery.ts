@@ -449,7 +449,15 @@ export interface AckWorkerBatchSummary {
   expired: number;
   skippedOffline: number;
   abortedAccountSwitch: boolean;
+  storageError: string | null;
+  fatalStorageError: boolean;
+  updateFailures: number;
+  lastUpdateError: string | null;
 }
+
+export type AckStorageResult<T> =
+  | { ok: true; value: T }
+  | { ok: false; kind: string; error: string };
 
 /** Bounded exponential backoff with +/-20% jitter for durable ACK retries. */
 export function computeAckRetryDelayMs(
@@ -465,7 +473,12 @@ export function computeAckRetryDelayMs(
 
 /**
  * Processes due persisted ACK intents in bounded batches without advancing retry counts
- * while peers are offline, and aborts safely if the active account changes mid-flight.
+ * while the target author is offline, preserves storage/IPC errors explicitly, and aborts
+ * safely if the active account changes mid-flight.
+ *
+ * Note: `intent.accountGeneration` is a per-process monotonic counter persisted for audit/debug
+ * context. Across restarts it resets to 1, so ownership checks MUST compare `intent.accountId`
+ * strictly while `isActiveAccount()` guards in-process async transitions.
  */
 export async function processDueAckIntentsBatch(params: {
   accountId: string;
@@ -474,8 +487,12 @@ export async function processDueAckIntentsBatch(params: {
   batchLimit?: number;
   maxAttempts?: number;
   isActiveAccount: () => boolean;
-  hasOnlinePeers: (roomId: RoomId) => boolean;
-  loadDue: (accountId: string, nowMs: number, limit: number) => Promise<DurableAckIntentRecord[]>;
+  hasOnlinePeers: (roomId: RoomId, authorId: AuthorId) => boolean;
+  loadDue: (
+    accountId: string,
+    nowMs: number,
+    limit: number,
+  ) => Promise<AckStorageResult<DurableAckIntentRecord[]>>;
   sendAck: (intent: DurableAckIntentRecord) => Promise<AckSendAttemptOutcome>;
   updateIntent: (update: {
     intentKey: string;
@@ -484,7 +501,7 @@ export async function processDueAckIntentsBatch(params: {
     expired: boolean;
     nextRetryAtMs: number;
     lastError?: string | null;
-  }) => Promise<boolean>;
+  }) => Promise<AckStorageResult<boolean>>;
   randomUnit?: () => number;
 }): Promise<AckWorkerBatchSummary> {
   const summary: AckWorkerBatchSummary = {
@@ -494,6 +511,10 @@ export async function processDueAckIntentsBatch(params: {
     expired: 0,
     skippedOffline: 0,
     abortedAccountSwitch: false,
+    storageError: null,
+    fatalStorageError: false,
+    updateFailures: 0,
+    lastUpdateError: null,
   };
   if (!params.isActiveAccount()) {
     summary.abortedAccountSwitch = true;
@@ -502,19 +523,61 @@ export async function processDueAckIntentsBatch(params: {
 
   const nowMs = params.nowMs ?? Date.now();
   const maxAttempts = params.maxAttempts ?? MAX_ACK_RETRY_ATTEMPTS;
-  const due = await params.loadDue(params.accountId, nowMs, params.batchLimit ?? 32);
+  let loadRes: AckStorageResult<DurableAckIntentRecord[]>;
+  try {
+    loadRes = await params.loadDue(params.accountId, nowMs, params.batchLimit ?? 32);
+  } catch (err) {
+    summary.storageError = err instanceof Error ? err.message : String(err);
+    summary.fatalStorageError = true;
+    return summary;
+  }
+  if (!loadRes.ok) {
+    summary.storageError = loadRes.error;
+    summary.fatalStorageError =
+      loadRes.kind === 'account_mismatch' ||
+      loadRes.kind === 'db_error' ||
+      loadRes.kind === 'unavailable';
+    return summary;
+  }
+  const due = loadRes.value;
+
+  const applyUpdate = async (update: {
+    intentKey: string;
+    accountId: string;
+    delivered: boolean;
+    expired: boolean;
+    nextRetryAtMs: number;
+    lastError?: string | null;
+  }): Promise<boolean> => {
+    try {
+      const res = await params.updateIntent(update);
+      if (!res.ok) {
+        summary.updateFailures += 1;
+        summary.lastUpdateError = res.error;
+        if (res.kind === 'account_mismatch') {
+          summary.fatalStorageError = true;
+        }
+        return false;
+      }
+      return true;
+    } catch (err) {
+      summary.updateFailures += 1;
+      summary.lastUpdateError = err instanceof Error ? err.message : String(err);
+      return false;
+    }
+  };
 
   for (const intent of due) {
     if (!params.isActiveAccount()) {
       summary.abortedAccountSwitch = true;
       break;
     }
-    if (intent.accountId !== params.accountId || intent.accountGeneration > params.accountGeneration) {
+    if (intent.accountId !== params.accountId) {
       continue;
     }
 
     if (intent.expiresAtMs <= nowMs || intent.attempts >= maxAttempts) {
-      await params.updateIntent({
+      const updated = await applyUpdate({
         intentKey: intent.intentKey,
         accountId: params.accountId,
         delivered: false,
@@ -522,12 +585,15 @@ export async function processDueAckIntentsBatch(params: {
         nextRetryAtMs: nowMs,
         lastError: intent.attempts >= maxAttempts ? 'ack_retry_budget_exhausted' : 'ack_intent_expired',
       });
-      summary.expired += 1;
-      summary.processed += 1;
+      if (summary.fatalStorageError) break;
+      if (updated) {
+        summary.expired += 1;
+        summary.processed += 1;
+      }
       continue;
     }
 
-    if (!params.hasOnlinePeers(intent.roomId)) {
+    if (!params.hasOnlinePeers(intent.roomId, intent.authorId)) {
       summary.skippedOffline += 1;
       continue;
     }
@@ -554,7 +620,7 @@ export async function processDueAckIntentsBatch(params: {
 
     summary.processed += 1;
     if (sendRes.ok) {
-      await params.updateIntent({
+      const updated = await applyUpdate({
         intentKey: intent.intentKey,
         accountId: params.accountId,
         delivered: true,
@@ -562,10 +628,13 @@ export async function processDueAckIntentsBatch(params: {
         nextRetryAtMs: nowMs,
         lastError: null,
       });
-      summary.delivered += 1;
+      if (summary.fatalStorageError) break;
+      if (updated) {
+        summary.delivered += 1;
+      }
     } else {
       const delay = computeAckRetryDelayMs(intent.attempts + 1, params.randomUnit?.() ?? Math.random());
-      await params.updateIntent({
+      const updated = await applyUpdate({
         intentKey: intent.intentKey,
         accountId: params.accountId,
         delivered: false,
@@ -573,7 +642,10 @@ export async function processDueAckIntentsBatch(params: {
         nextRetryAtMs: nowMs + delay,
         lastError: sendRes.error ?? 'ack_send_failed',
       });
-      summary.rescheduled += 1;
+      if (summary.fatalStorageError) break;
+      if (updated) {
+        summary.rescheduled += 1;
+      }
     }
   }
 

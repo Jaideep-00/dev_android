@@ -47,20 +47,25 @@ export interface PendingPersistAckItem {
 }
 
 export function selectEligibleCommitCandidates(
-  queued: Array<CommitMessageCandidate & { epoch?: Epoch }>,
+  queued: CommitMessageCandidate[],
   snapshotRooms: Record<RoomId, RoomData>,
 ): CommitMessageCandidate[] {
   const out: CommitMessageCandidate[] = [];
   const seenKeys = new Set<string>();
+  const seenMessageKeys = new Set<string>();
   for (const cand of queued) {
     if (!cand.spoolId || !cand.commitmentHex || seenKeys.has(cand.spoolId)) continue;
+    const msgKey = `${cand.roomId}:${cand.authorId}:${cand.messageId}`;
+    if (seenMessageKeys.has(msgKey)) continue;
+    if (!Number.isSafeInteger(cand.epoch) || cand.epoch <= 0) continue;
+    if (!Number.isSafeInteger(cand.sequence) || cand.sequence <= 0) continue;
     const room = snapshotRooms[cand.roomId];
     const msg = room?.messages?.[cand.messageId];
     if (!msg) continue;
     if (
       msg.authorId !== cand.authorId ||
       msg.sequence !== cand.sequence ||
-      (cand.epoch !== undefined && msg.epoch !== cand.epoch)
+      msg.epoch !== cand.epoch
     ) {
       continue;
     }
@@ -74,11 +79,13 @@ export function selectEligibleCommitCandidates(
     });
     if (msgCommit !== cand.commitmentHex) continue;
     seenKeys.add(cand.spoolId);
+    seenMessageKeys.add(msgKey);
     out.push({
       spoolId: cand.spoolId,
       roomId: cand.roomId,
       messageId: cand.messageId,
       authorId: cand.authorId,
+      epoch: cand.epoch,
       sequence: cand.sequence,
       commitmentHex: cand.commitmentHex,
     });

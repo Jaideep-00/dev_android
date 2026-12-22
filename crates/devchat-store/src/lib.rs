@@ -39,11 +39,29 @@ pub enum StoreError {
     Utf8(#[from] std::string::FromUtf8Error),
     #[error("workspace revision conflict (expected {expected}, actual {actual})")]
     RevisionConflict { expected: i64, actual: i64 },
+    #[error("missing staged spool record for commit candidate")]
+    MissingSpoolRecord,
+    #[error("account identity mismatch with active workspace")]
+    AccountMismatch,
     #[error("validation failed: {0}")]
     ValidationFailed(&'static str),
 }
 
 pub const DEFAULT_ACK_INTENT_TTL_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+pub const MAX_COMMIT_CANDIDATES_PER_BATCH: usize = 512;
+
+fn is_lower_sha256_hex(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn is_non_empty_hex(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() % 2 == 0
+        && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -62,6 +80,7 @@ pub struct CommitMessageCandidate {
     pub room_id: String,
     pub message_id: String,
     pub author_id: String,
+    pub epoch: u64,
     pub sequence: u64,
     pub commitment_hex: String,
 }
@@ -685,7 +704,43 @@ impl LocalStore {
         self.delete_room_state_for_account(room_id, None)
     }
 
-    /// Deletes persisted room state (and optionally account-scoped ACK intents) atomically.
+    fn active_workspace_author_id(&self) -> Result<Option<String>, StoreError> {
+        let blob: Option<Vec<u8>> = self
+            .conn
+            .query_row(
+                "SELECT protected_blob FROM workspace_state WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(bytes) = blob else {
+            return Ok(None);
+        };
+        let raw = self.vault.unprotect(&bytes)?;
+        let ws_val: serde_json::Value =
+            serde_json::from_slice(&raw).map_err(|_| StoreError::InvalidPayload)?;
+        Ok(ws_val
+            .get("identity")
+            .and_then(|i| i.get("authorId"))
+            .and_then(|a| a.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string))
+    }
+
+    fn verify_active_workspace_account(&self, account_id: &str) -> Result<(), StoreError> {
+        if let Some(active_id) = self.active_workspace_author_id()? {
+            if active_id != account_id {
+                return Err(StoreError::AccountMismatch);
+            }
+        }
+        Ok(())
+    }
+
+    /// Deletes persisted room state (and optionally account-scoped ACK/committed rows) atomically.
+    /// Shared single-workspace room tables (`protected_message_index`, `verified_message_spool`,
+    /// `seen_message_ids`, `pending_sync_notices`, `messages_fts`) are only deleted when no other
+    /// account owns rows for `room_id`, and scoped calls fail closed if the active workspace
+    /// belongs to a different account.
     pub fn delete_room_state_for_account(
         &self,
         room_id: &str,
@@ -694,43 +749,68 @@ impl LocalStore {
         if room_id.is_empty() || room_id.len() > MAX_INDEX_ID_BYTES {
             return Err(StoreError::InvalidInput("room id length out of bounds"));
         }
+        let scoped_account = account_id.filter(|a| !a.is_empty());
+        if let Some(acct) = scoped_account {
+            self.verify_active_workspace_account(acct)?;
+        }
         let tx = self.conn.unchecked_transaction()?;
-        tx.execute(
-            "DELETE FROM protected_message_index WHERE room_id = ?1",
-            params![room_id],
-        )?;
-        tx.execute(
-            "DELETE FROM verified_message_spool WHERE room_id = ?1",
-            params![room_id],
-        )?;
-        tx.execute(
-            "DELETE FROM seen_message_ids WHERE room_id = ?1",
-            params![room_id],
-        )?;
-        tx.execute(
-            "DELETE FROM pending_sync_notices WHERE room_id = ?1",
-            params![room_id],
-        )?;
-        tx.execute(
-            "DELETE FROM committed_messages WHERE room_id = ?1",
-            params![room_id],
-        )?;
-        if let Some(acct) = account_id.filter(|a| !a.is_empty()) {
+        let clear_shared_room_tables = if let Some(acct) = scoped_account {
+            tx.execute(
+                "DELETE FROM committed_messages WHERE room_id = ?1 AND account_id = ?2",
+                params![room_id, acct],
+            )?;
             tx.execute(
                 "DELETE FROM pending_ack_intents WHERE room_id = ?1 AND account_id = ?2",
                 params![room_id, acct],
             )?;
+            let other_committed: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM committed_messages WHERE room_id = ?1 AND account_id != ?2 AND account_id != ''",
+                params![room_id, acct],
+                |row| row.get(0),
+            )?;
+            let other_acks: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM pending_ack_intents WHERE room_id = ?1 AND account_id != ?2",
+                params![room_id, acct],
+                |row| row.get(0),
+            )?;
+            other_committed == 0 && other_acks == 0
         } else {
+            tx.execute(
+                "DELETE FROM committed_messages WHERE room_id = ?1",
+                params![room_id],
+            )?;
             tx.execute(
                 "DELETE FROM pending_ack_intents WHERE room_id = ?1",
                 params![room_id],
             )?;
+            true
+        };
+
+        if clear_shared_room_tables {
+            tx.execute(
+                "DELETE FROM protected_message_index WHERE room_id = ?1",
+                params![room_id],
+            )?;
+            tx.execute(
+                "DELETE FROM verified_message_spool WHERE room_id = ?1",
+                params![room_id],
+            )?;
+            tx.execute(
+                "DELETE FROM seen_message_ids WHERE room_id = ?1",
+                params![room_id],
+            )?;
+            tx.execute(
+                "DELETE FROM pending_sync_notices WHERE room_id = ?1",
+                params![room_id],
+            )?;
         }
         tx.commit()?;
-        self.fts_conn.execute(
-            "DELETE FROM messages_fts WHERE room_id = ?1",
-            params![room_id],
-        )?;
+        if clear_shared_room_tables {
+            self.fts_conn.execute(
+                "DELETE FROM messages_fts WHERE room_id = ?1",
+                params![room_id],
+            )?;
+        }
         Ok(())
     }
 
@@ -1253,9 +1333,15 @@ impl LocalStore {
         Ok(seen_inserted > 0 || spool_inserted > 0)
     }
 
-    /// Atomically commits protected workspace state (guarded by optional optimistic `expected_revision`),
-    /// verifies/retires matching spooled messages into `committed_messages`, preserves any mismatched spool
-    /// entries without retiring them, and persists durable `pending_ack_intents` for remote authors.
+    /// Atomically commits protected workspace state (guarded by optional optimistic `expected_revision`)
+    /// after strictly verifying every candidate against:
+    /// 1. the active workspace identity and `workspace_json.identity.authorId == account_id`,
+    /// 2. an existing, decryptable `verified_message_spool` row with matching metadata,
+    /// 3. the actual message object stored inside `workspace_json`, and
+    /// 4. an independently recomputed canonical SHA-256 commitment over the authenticated fields.
+    ///
+    /// Any validation or persistence error rolls back the entire SQLite transaction so no partial
+    /// workspace, committed record, ACK intent, or spool deletion can ever persist.
     pub fn commit_workspace_and_ack_intents(
         &self,
         workspace_json: &str,
@@ -1273,6 +1359,29 @@ impl LocalStore {
         if account_id.is_empty() || account_id.len() > MAX_INDEX_AUTHOR_BYTES {
             return Err(StoreError::InvalidInput("account id out of bounds"));
         }
+        if account_generation < 0 {
+            return Err(StoreError::ValidationFailed("account generation cannot be negative"));
+        }
+        if candidates.len() > MAX_COMMIT_CANDIDATES_PER_BATCH {
+            return Err(StoreError::InvalidInput("too many commit candidates in single batch"));
+        }
+
+        let ws_val: serde_json::Value = serde_json::from_str(workspace_json)
+            .map_err(|_| StoreError::ValidationFailed("workspace JSON is malformed"))?;
+        let ws_obj = ws_val
+            .as_object()
+            .ok_or(StoreError::ValidationFailed("workspace JSON root must be an object"))?;
+        let ws_author_id = ws_obj
+            .get("identity")
+            .and_then(|v| v.get("authorId"))
+            .and_then(|v| v.as_str())
+            .ok_or(StoreError::ValidationFailed("workspace JSON missing identity.authorId"))?;
+        if ws_author_id != account_id {
+            return Err(StoreError::AccountMismatch);
+        }
+
+        let mut seen_spool_ids: HashSet<&str> = HashSet::new();
+        let mut seen_msg_keys: HashSet<(&str, &str, &str)> = HashSet::new();
         for cand in candidates {
             if cand.spool_id.is_empty()
                 || cand.spool_id.len() > MAX_INDEX_ID_BYTES
@@ -1282,12 +1391,24 @@ impl LocalStore {
                 || cand.message_id.len() > MAX_INDEX_ID_BYTES
                 || cand.author_id.is_empty()
                 || cand.author_id.len() > MAX_INDEX_AUTHOR_BYTES
-                || cand.commitment_hex.len() != 64
-                || !cand.commitment_hex.bytes().all(|b| b.is_ascii_hexdigit())
+                || cand.epoch == 0
+                || u32::try_from(cand.epoch).is_err()
+                || cand.sequence == 0
+                || cand.message_id != format!("{}:{}", cand.author_id, cand.sequence)
+                || !is_lower_sha256_hex(&cand.commitment_hex)
             {
                 return Err(StoreError::ValidationFailed(
-                    "invalid commit candidate or commitment hash",
+                    "invalid commit candidate metadata or commitment hash",
                 ));
+            }
+            if !seen_spool_ids.insert(cand.spool_id.as_str())
+                || !seen_msg_keys.insert((
+                    cand.room_id.as_str(),
+                    cand.author_id.as_str(),
+                    cand.message_id.as_str(),
+                ))
+            {
+                return Err(StoreError::ValidationFailed("duplicate commit candidate in batch"));
             }
         }
 
@@ -1303,6 +1424,210 @@ impl LocalStore {
             }
         }
 
+        let existing_ws_blob: Option<Vec<u8>> = tx
+            .query_row(
+                "SELECT protected_blob FROM workspace_state WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(blob) = existing_ws_blob {
+            let existing_raw = self.vault.unprotect(&blob)?;
+            if let Ok(existing_val) = serde_json::from_slice::<serde_json::Value>(&existing_raw) {
+                if let Some(existing_acct) = existing_val
+                    .get("identity")
+                    .and_then(|v| v.get("authorId"))
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                {
+                    if existing_acct != account_id {
+                        return Err(StoreError::AccountMismatch);
+                    }
+                }
+            }
+        }
+
+        struct ValidatedCommit<'a> {
+            cand: &'a CommitMessageCandidate,
+            recomputed_commitment: String,
+            already_committed: bool,
+        }
+
+        let rooms_obj = if candidates.is_empty() {
+            None
+        } else {
+            Some(
+                ws_obj
+                    .get("rooms")
+                    .and_then(|v| v.as_object())
+                    .ok_or(StoreError::ValidationFailed("workspace JSON missing rooms object"))?,
+            )
+        };
+
+        let mut validated: Vec<ValidatedCommit<'_>> = Vec::with_capacity(candidates.len());
+        for cand in candidates {
+            let spool_row: Option<(String, String, String, String, Vec<u8>)> = tx
+                .query_row(
+                    "SELECT room_id, message_id, author_id, commitment_hex, protected_payload FROM verified_message_spool WHERE spool_id = ?1",
+                    params![cand.spool_id],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                            row.get::<_, String>(3)?,
+                            row.get::<_, Vec<u8>>(4)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            let Some((sp_room, sp_msg, sp_author, sp_commit_col, sp_blob)) = spool_row else {
+                return Err(StoreError::MissingSpoolRecord);
+            };
+            if sp_room != cand.room_id || sp_msg != cand.message_id || sp_author != cand.author_id {
+                return Err(StoreError::ValidationFailed("spool row metadata mismatch"));
+            }
+
+            let sp_raw = self.vault.unprotect(&sp_blob)?;
+            let sp_val: serde_json::Value = serde_json::from_slice(&sp_raw)
+                .map_err(|_| StoreError::ValidationFailed("spool payload JSON invalid"))?;
+            let sp_obj = sp_val
+                .as_object()
+                .ok_or(StoreError::ValidationFailed("spool payload must be an object"))?;
+            if let Some(payload_spool_id) = sp_obj.get("spoolId").and_then(|v| v.as_str()) {
+                if payload_spool_id != cand.spool_id {
+                    return Err(StoreError::ValidationFailed("spool payload spoolId mismatch"));
+                }
+            }
+            let sp_p_room = sp_obj
+                .get("roomId")
+                .and_then(|v| v.as_str())
+                .ok_or(StoreError::ValidationFailed("spool payload missing roomId"))?;
+            let sp_p_msg = sp_obj
+                .get("messageId")
+                .and_then(|v| v.as_str())
+                .ok_or(StoreError::ValidationFailed("spool payload missing messageId"))?;
+            let sp_p_author = sp_obj
+                .get("authorId")
+                .and_then(|v| v.as_str())
+                .ok_or(StoreError::ValidationFailed("spool payload missing authorId"))?;
+            let sp_p_epoch = sp_obj
+                .get("epoch")
+                .and_then(|v| v.as_u64())
+                .ok_or(StoreError::ValidationFailed("spool payload missing epoch"))?;
+            let sp_p_seq = sp_obj
+                .get("sequence")
+                .and_then(|v| v.as_u64())
+                .ok_or(StoreError::ValidationFailed("spool payload missing sequence"))?;
+            let sp_p_ct = sp_obj
+                .get("ciphertextHex")
+                .and_then(|v| v.as_str())
+                .ok_or(StoreError::ValidationFailed("spool payload missing ciphertextHex"))?;
+            let sp_p_sig = sp_obj
+                .get("signatureHex")
+                .and_then(|v| v.as_str())
+                .ok_or(StoreError::ValidationFailed("spool payload missing signatureHex"))?;
+
+            if sp_p_room != cand.room_id
+                || sp_p_msg != cand.message_id
+                || sp_p_author != cand.author_id
+                || sp_p_epoch != cand.epoch
+                || sp_p_seq != cand.sequence
+                || !is_non_empty_hex(sp_p_ct)
+                || !is_non_empty_hex(sp_p_sig)
+            {
+                return Err(StoreError::ValidationFailed("spool payload fields mismatch candidate"));
+            }
+
+            let recomputed = compute_message_commitment_hex(
+                sp_p_room,
+                sp_p_msg,
+                sp_p_epoch as u32,
+                sp_p_seq,
+                sp_p_ct,
+                sp_p_sig,
+            );
+            if cand.commitment_hex != recomputed {
+                return Err(StoreError::ValidationFailed("candidate commitment mismatch"));
+            }
+            if !sp_commit_col.is_empty() && sp_commit_col != recomputed {
+                return Err(StoreError::ValidationFailed("spool column commitment mismatch"));
+            }
+            if let Some(payload_commit) = sp_obj
+                .get("commitmentHex")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                if payload_commit != recomputed {
+                    return Err(StoreError::ValidationFailed("spool payload commitment mismatch"));
+                }
+            }
+
+            let ws_msg = rooms_obj
+                .and_then(|r| r.get(&cand.room_id))
+                .and_then(|r| r.get("messages"))
+                .and_then(|m| m.get(&cand.message_id))
+                .and_then(|m| m.as_object())
+                .ok_or(StoreError::ValidationFailed("candidate message missing from workspace JSON"))?;
+            let ws_id = ws_msg.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            let ws_room = ws_msg.get("roomId").and_then(|v| v.as_str()).unwrap_or("");
+            let ws_author = ws_msg.get("authorId").and_then(|v| v.as_str()).unwrap_or("");
+            let ws_epoch = ws_msg.get("epoch").and_then(|v| v.as_u64()).unwrap_or(0);
+            let ws_seq = ws_msg.get("sequence").and_then(|v| v.as_u64()).unwrap_or(0);
+            let ws_ct = ws_msg.get("ciphertextHex").and_then(|v| v.as_str()).unwrap_or("");
+            let ws_sig = ws_msg.get("signatureHex").and_then(|v| v.as_str()).unwrap_or("");
+
+            if ws_id != cand.message_id
+                || ws_room != cand.room_id
+                || ws_author != cand.author_id
+                || ws_epoch != cand.epoch
+                || ws_seq != cand.sequence
+                || ws_ct != sp_p_ct
+                || ws_sig != sp_p_sig
+            {
+                return Err(StoreError::ValidationFailed("workspace message does not match spool record"));
+            }
+
+            let ws_recomputed = compute_message_commitment_hex(
+                ws_room,
+                ws_id,
+                ws_epoch as u32,
+                ws_seq,
+                ws_ct,
+                ws_sig,
+            );
+            if ws_recomputed != recomputed {
+                return Err(StoreError::ValidationFailed("workspace message commitment mismatch"));
+            }
+
+            let existing_committed: Option<(String, String)> = tx
+                .query_row(
+                    "SELECT commitment_hex, account_id FROM committed_messages WHERE room_id = ?1 AND author_id = ?2 AND message_id = ?3",
+                    params![cand.room_id, cand.author_id, cand.message_id],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                )
+                .optional()?;
+            let already_committed = if let Some((existing_commit, existing_acct)) = existing_committed {
+                if existing_commit != recomputed
+                    || (!existing_acct.is_empty() && existing_acct != account_id)
+                {
+                    return Err(StoreError::ValidationFailed(
+                        "conflicting or cross-account committed message",
+                    ));
+                }
+                true
+            } else {
+                false
+            };
+
+            validated.push(ValidatedCommit {
+                cand,
+                recomputed_commitment: recomputed,
+                already_committed,
+            });
+        }
+
+        // All validations succeeded — execute atomic writes inside this single transaction.
         tx.execute(
             r#"
             INSERT INTO workspace_state (id, protected_blob, updated_at_ms)
@@ -1313,58 +1638,12 @@ impl LocalStore {
             "#,
             params![protected, now_ms],
         )?;
-        let new_revision = current_rev + 1;
-        tx.execute(
-            "INSERT OR REPLACE INTO store_meta (key, value) VALUES ('workspace_revision', ?1)",
-            params![new_revision.to_string()],
-        )?;
 
-        let mut acked_spool_ids = Vec::new();
-        let mut mismatched_spool_ids = Vec::new();
+        let mut acked_spool_ids = Vec::with_capacity(validated.len());
         let mut queued_ack_intent_keys = Vec::new();
-
-        for cand in candidates {
-            let spool_row: Option<(String, String, String, String)> = tx
-                .query_row(
-                    "SELECT room_id, message_id, author_id, commitment_hex FROM verified_message_spool WHERE spool_id = ?1",
-                    params![cand.spool_id],
-                    |row| {
-                        Ok((
-                            row.get::<_, String>(0)?,
-                            row.get::<_, String>(1)?,
-                            row.get::<_, String>(2)?,
-                            row.get::<_, String>(3)?,
-                        ))
-                    },
-                )
-                .optional()?;
-
-            if let Some((sp_room, sp_msg, sp_author, sp_commit)) = spool_row {
-                let commitment_matches =
-                    sp_commit.is_empty() || sp_commit == cand.commitment_hex;
-                if sp_room != cand.room_id
-                    || sp_msg != cand.message_id
-                    || sp_author != cand.author_id
-                    || !commitment_matches
-                {
-                    mismatched_spool_ids.push(cand.spool_id.clone());
-                    continue;
-                }
-            }
-
-            let existing_committed: Option<String> = tx
-                .query_row(
-                    "SELECT commitment_hex FROM committed_messages WHERE room_id = ?1 AND author_id = ?2 AND message_id = ?3",
-                    params![cand.room_id, cand.author_id, cand.message_id],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            if let Some(existing) = existing_committed {
-                if !existing.is_empty() && existing != cand.commitment_hex {
-                    mismatched_spool_ids.push(cand.spool_id.clone());
-                    continue;
-                }
-            } else {
+        for item in validated {
+            let cand = item.cand;
+            if !item.already_committed {
                 tx.execute(
                     r#"
                     INSERT INTO committed_messages
@@ -1376,19 +1655,11 @@ impl LocalStore {
                         cand.message_id,
                         cand.author_id,
                         cand.sequence as i64,
-                        cand.commitment_hex,
+                        item.recomputed_commitment,
                         account_id,
                         now_ms
                     ],
                 )?;
-            }
-
-            let deleted = tx.execute(
-                "DELETE FROM verified_message_spool WHERE spool_id = ?1",
-                params![cand.spool_id],
-            )?;
-            if deleted > 0 {
-                acked_spool_ids.push(cand.spool_id.clone());
             }
 
             if cand.author_id != account_id {
@@ -1407,7 +1678,7 @@ impl LocalStore {
                         cand.room_id,
                         cand.author_id,
                         cand.message_id,
-                        cand.commitment_hex,
+                        item.recomputed_commitment,
                         account_id,
                         account_generation,
                         now_ms,
@@ -1419,15 +1690,60 @@ impl LocalStore {
                     queued_ack_intent_keys.push(intent_key);
                 }
             }
+
+            let deleted = tx.execute(
+                "DELETE FROM verified_message_spool WHERE spool_id = ?1",
+                params![cand.spool_id],
+            )?;
+            if deleted != 1 {
+                return Err(StoreError::MissingSpoolRecord);
+            }
+            acked_spool_ids.push(cand.spool_id.clone());
         }
+
+        let new_revision = current_rev + 1;
+        tx.execute(
+            "INSERT OR REPLACE INTO store_meta (key, value) VALUES ('workspace_revision', ?1)",
+            params![new_revision.to_string()],
+        )?;
 
         tx.commit()?;
         Ok(CommitWorkspaceResult {
             new_revision,
             acked_spool_ids,
-            mismatched_spool_ids,
+            mismatched_spool_ids: Vec::new(),
             queued_ack_intent_keys,
         })
+    }
+
+    /// Read-only verification whether an exact message commitment is already committed for `account_id`.
+    /// Used safely to reconcile lost IPC responses without fabricating commits or ACK intents.
+    pub fn is_message_committed_for_account(
+        &self,
+        room_id: &str,
+        author_id: &str,
+        message_id: &str,
+        commitment_hex: &str,
+        account_id: &str,
+    ) -> Result<bool, StoreError> {
+        if room_id.is_empty()
+            || author_id.is_empty()
+            || message_id.is_empty()
+            || account_id.is_empty()
+            || !is_lower_sha256_hex(commitment_hex)
+        {
+            return Ok(false);
+        }
+        self.verify_active_workspace_account(account_id)?;
+        let stored: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT commitment_hex FROM committed_messages WHERE room_id = ?1 AND author_id = ?2 AND message_id = ?3 AND account_id = ?4",
+                params![room_id, author_id, message_id, account_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(stored.as_deref() == Some(commitment_hex))
     }
 
     /// Loads durable ACK intents owned by `account_id` whose retry timestamp is due.
@@ -1440,6 +1756,7 @@ impl LocalStore {
         if account_id.is_empty() || account_id.len() > MAX_INDEX_AUTHOR_BYTES {
             return Err(StoreError::InvalidInput("account id out of bounds"));
         }
+        self.verify_active_workspace_account(account_id)?;
         let capped = limit.clamp(1, 256) as i64;
         let mut stmt = self.conn.prepare(
             r#"
@@ -1492,6 +1809,7 @@ impl LocalStore {
         {
             return Err(StoreError::InvalidInput("ack intent id out of bounds"));
         }
+        self.verify_active_workspace_account(account_id)?;
         if delivered || expired {
             let deleted = self.conn.execute(
                 "DELETE FROM pending_ack_intents WHERE intent_key = ?1 AND account_id = ?2",
@@ -1499,7 +1817,7 @@ impl LocalStore {
             )?;
             return Ok(deleted > 0);
         }
-        let clipped_err = last_error.map(|e| &e[..e.len().min(512)]);
+        let clipped_err = last_error.map(|e| e.chars().take(512).collect::<String>());
         let updated = self.conn.execute(
             r#"
             UPDATE pending_ack_intents
@@ -1514,7 +1832,7 @@ impl LocalStore {
     }
 
     /// Enqueues (or immediately wakes up) a re-ACK intent strictly if an exact committed message
-    /// exists in `committed_messages` with matching `commitment_hex` and remote author.
+    /// exists in `committed_messages` for `account_id` with matching `commitment_hex` and remote author.
     pub fn enqueue_reack_intent_if_committed(
         &self,
         room_id: &str,
@@ -1529,17 +1847,18 @@ impl LocalStore {
             || author_id.is_empty()
             || message_id.is_empty()
             || account_id.is_empty()
-            || commitment_hex.len() != 64
-            || !commitment_hex.bytes().all(|b| b.is_ascii_hexdigit())
+            || account_generation < 0
+            || !is_lower_sha256_hex(commitment_hex)
             || author_id == account_id
         {
             return Ok(false);
         }
+        self.verify_active_workspace_account(account_id)?;
         let stored_commitment: Option<String> = self
             .conn
             .query_row(
-                "SELECT commitment_hex FROM committed_messages WHERE room_id = ?1 AND author_id = ?2 AND message_id = ?3",
-                params![room_id, author_id, message_id],
+                "SELECT commitment_hex FROM committed_messages WHERE room_id = ?1 AND author_id = ?2 AND message_id = ?3 AND account_id = ?4",
+                params![room_id, author_id, message_id, account_id],
                 |row| row.get(0),
             )
             .optional()?;
@@ -2665,39 +2984,91 @@ mod tests {
         let rev0 = store.get_workspace_revision().unwrap();
         assert_eq!(rev0, 0);
 
-        // Save snapshot S1 containing ONLY M1, plus a mismatched wrong-commitment candidate for sp-2:
-        // sp-2 must remain untouched in spool!
+        // Save snapshot S1 containing ONLY M1 with matching identity & message fields,
+        // plus a mismatched wrong-commitment candidate for sp-2: entire batch MUST roll back!
+        let ws_m1 = serde_json::json!({
+            "version": 1,
+            "identity": { "authorId": "alice" },
+            "rooms": {
+                "room-1": {
+                    "messages": {
+                        "bob:1": {
+                            "id": "bob:1",
+                            "roomId": "room-1",
+                            "authorId": "bob",
+                            "epoch": 1,
+                            "sequence": 1,
+                            "ciphertextHex": "aaaa",
+                            "signatureHex": "bbbb"
+                        }
+                    }
+                }
+            }
+        })
+        .to_string();
         let wrong_c2 = "0".repeat(64);
+        let rollback_err = store.commit_workspace_and_ack_intents(
+            &ws_m1,
+            Some(rev0),
+            "alice",
+            1,
+            &[
+                CommitMessageCandidate {
+                    spool_id: "sp-1".to_string(),
+                    room_id: "room-1".to_string(),
+                    message_id: "bob:1".to_string(),
+                    author_id: "bob".to_string(),
+                    epoch: 1,
+                    sequence: 1,
+                    commitment_hex: c1.clone(),
+                },
+                CommitMessageCandidate {
+                    spool_id: "sp-2".to_string(),
+                    room_id: "room-1".to_string(),
+                    message_id: "bob:2".to_string(),
+                    author_id: "bob".to_string(),
+                    epoch: 1,
+                    sequence: 2,
+                    commitment_hex: wrong_c2,
+                },
+            ],
+            2000,
+        );
+        assert!(matches!(
+            rollback_err,
+            Err(StoreError::ValidationFailed(_))
+        ));
+        assert_eq!(store.get_workspace_revision().unwrap(), 0);
+        assert_eq!(store.load_spooled_messages(10).unwrap().len(), 2);
+        assert!(store.load_workspace_json().unwrap().is_none());
+        assert_eq!(
+            store
+                .check_seen_or_committed_state("room-1", "bob", "bob:1", &c1)
+                .unwrap(),
+            DuplicateCheckState::ExactSpooled
+        );
+
         let commit_res = store
             .commit_workspace_and_ack_intents(
-                r#"{"version":1,"rooms":{"room-1":{"messages":{"bob:1":{}}}}}"#,
+                &ws_m1,
                 Some(rev0),
                 "alice",
                 1,
-                &[
-                    CommitMessageCandidate {
-                        spool_id: "sp-1".to_string(),
-                        room_id: "room-1".to_string(),
-                        message_id: "bob:1".to_string(),
-                        author_id: "bob".to_string(),
-                        sequence: 1,
-                        commitment_hex: c1.clone(),
-                    },
-                    CommitMessageCandidate {
-                        spool_id: "sp-2".to_string(),
-                        room_id: "room-1".to_string(),
-                        message_id: "bob:2".to_string(),
-                        author_id: "bob".to_string(),
-                        sequence: 2,
-                        commitment_hex: wrong_c2,
-                    },
-                ],
-                2000,
+                &[CommitMessageCandidate {
+                    spool_id: "sp-1".to_string(),
+                    room_id: "room-1".to_string(),
+                    message_id: "bob:1".to_string(),
+                    author_id: "bob".to_string(),
+                    epoch: 1,
+                    sequence: 1,
+                    commitment_hex: c1.clone(),
+                }],
+                2001,
             )
             .unwrap();
         assert_eq!(commit_res.new_revision, 1);
         assert_eq!(commit_res.acked_spool_ids, vec!["sp-1".to_string()]);
-        assert_eq!(commit_res.mismatched_spool_ids, vec!["sp-2".to_string()]);
+        assert!(commit_res.mismatched_spool_ids.is_empty());
         assert_eq!(commit_res.queued_ack_intent_keys.len(), 1);
 
         // sp-1 moved to ExactCommitted; sp-2 remains in verified_message_spool.
@@ -2707,13 +3078,26 @@ mod tests {
                 .unwrap(),
             DuplicateCheckState::ExactCommitted
         );
+        assert!(store
+            .is_message_committed_for_account("room-1", "bob", "bob:1", &c1, "alice")
+            .unwrap());
+        assert!(!store
+            .is_message_committed_for_account("room-1", "bob", "bob:1", &"f".repeat(64), "alice")
+            .unwrap());
+        assert!(!store
+            .is_message_committed_for_account("room-1", "bob", "bob:2", &c2, "alice")
+            .unwrap());
+        assert!(matches!(
+            store.is_message_committed_for_account("room-1", "bob", "bob:1", &c1, "charlie"),
+            Err(StoreError::AccountMismatch)
+        ));
         let remaining_spool = store.load_spooled_messages(10).unwrap();
         assert_eq!(remaining_spool.len(), 1);
         assert_eq!(remaining_spool[0].spool_id, "sp-2");
 
         // Stale revision fails atomically without altering revision or spool.
         let conflict = store.commit_workspace_and_ack_intents(
-            r#"{"stale":true}"#,
+            r#"{"identity":{"authorId":"alice"},"stale":true}"#,
             Some(0),
             "alice",
             1,
@@ -2726,43 +3110,256 @@ mod tests {
         ));
         assert_eq!(store.get_workspace_revision().unwrap(), 1);
 
-        // Durable ACK intent lifecycle & account isolation
-        let due_bob = store.load_due_ack_intents("charlie", 3000, 10).unwrap();
-        assert!(due_bob.is_empty());
+        // Durable ACK intent lifecycle & strict active-account isolation
+        assert!(matches!(
+            store.load_due_ack_intents("charlie", 3000, 10),
+            Err(StoreError::AccountMismatch)
+        ));
         let due_alice = store.load_due_ack_intents("alice", 3000, 10).unwrap();
         assert_eq!(due_alice.len(), 1);
         let ikey = due_alice[0].intent_key.clone();
 
         // Account charlie cannot mark/delete alice's intent.
-        assert!(!store
-            .mark_ack_intent_attempt(&ikey, "charlie", true, false, 3000, None)
-            .unwrap());
+        assert!(matches!(
+            store.mark_ack_intent_attempt(&ikey, "charlie", true, false, 3000, None),
+            Err(StoreError::AccountMismatch)
+        ));
         assert_eq!(store.load_due_ack_intents("alice", 3000, 10).unwrap().len(), 1);
 
-        // Mark failure reschedules with attempt count increment, then delivered clears it.
+        // Multi-byte UTF-8 error string clips safely on char boundaries without panicking.
+        let utf8_err = "é".repeat(600);
         assert!(store
-            .mark_ack_intent_attempt(&ikey, "alice", false, false, 8000, Some("offline"))
+            .mark_ack_intent_attempt(&ikey, "alice", false, false, 8000, Some(&utf8_err))
             .unwrap());
         assert!(store.load_due_ack_intents("alice", 5000, 10).unwrap().is_empty());
         let rescheduled = store.load_due_ack_intents("alice", 9000, 10).unwrap();
         assert_eq!(rescheduled[0].attempts, 1);
+        assert_eq!(rescheduled[0].last_error.as_deref().unwrap().chars().count(), 512);
 
         assert!(store
             .mark_ack_intent_attempt(&ikey, "alice", true, false, 9000, None)
             .unwrap());
         assert!(store.load_due_ack_intents("alice", 9000, 10).unwrap().is_empty());
 
-        // Strict re-ACK ONLY allowed for committed_messages with exact matching commitment
+        // Strict re-ACK ONLY allowed for committed_messages with exact matching commitment and account
         assert!(!store
             .enqueue_reack_intent_if_committed(
                 "room-1", "bob", "bob:2", &c2, "alice", 1, 10_000
             )
             .unwrap());
+        assert!(matches!(
+            store.enqueue_reack_intent_if_committed(
+                "room-1", "bob", "bob:1", &c1, "charlie", 1, 10_000
+            ),
+            Err(StoreError::AccountMismatch)
+        ));
         assert!(store
             .enqueue_reack_intent_if_committed(
                 "room-1", "bob", "bob:1", &c1, "alice", 1, 10_000
             )
             .unwrap());
         assert_eq!(store.load_due_ack_intents("alice", 10_000, 10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn commit_rejects_missing_fabricated_mismatched_and_cross_account_candidates() {
+        let vault = test_vault();
+        let store = LocalStore::open_in_memory_with_vault(vault).unwrap();
+        let c1 = compute_message_commitment_hex("room-1", "bob:1", 1, 1, "aabb", "ccdd");
+        let verified1 = serde_json::json!({
+            "spoolId": "sp-1",
+            "messageId": "bob:1",
+            "roomId": "room-1",
+            "epoch": 1,
+            "authorId": "bob",
+            "authorName": "Bob",
+            "sequence": 1,
+            "hlc": { "physicalMs": 1000, "logical": 0 },
+            "kindJson": "{\"type\":\"text\"}",
+            "plaintextBody": "hi",
+            "ciphertextHex": "aabb",
+            "signatureHex": "ccdd",
+            "commitmentHex": c1
+        })
+        .to_string();
+        let ws_valid = serde_json::json!({
+            "version": 1,
+            "identity": { "authorId": "alice" },
+            "rooms": {
+                "room-1": {
+                    "messages": {
+                        "bob:1": {
+                            "id": "bob:1",
+                            "roomId": "room-1",
+                            "authorId": "bob",
+                            "epoch": 1,
+                            "sequence": 1,
+                            "ciphertextHex": "aabb",
+                            "signatureHex": "ccdd"
+                        }
+                    }
+                }
+            }
+        })
+        .to_string();
+
+        // Missing spool record (fabricated candidate) must fail with MissingSpoolRecord.
+        let valid_cand = CommitMessageCandidate {
+            spool_id: "sp-1".to_string(),
+            room_id: "room-1".to_string(),
+            message_id: "bob:1".to_string(),
+            author_id: "bob".to_string(),
+            epoch: 1,
+            sequence: 1,
+            commitment_hex: c1.clone(),
+        };
+        assert!(matches!(
+            store.commit_workspace_and_ack_intents(
+                &ws_valid,
+                Some(0),
+                "alice",
+                1,
+                &[valid_cand.clone()],
+                1000
+            ),
+            Err(StoreError::MissingSpoolRecord)
+        ));
+
+        // Negative account_generation rejected.
+        assert!(matches!(
+            store.commit_workspace_and_ack_intents(&ws_valid, Some(0), "alice", -1, &[], 1000),
+            Err(StoreError::InvalidInput(_))
+        ));
+
+        // Mismatched workspace identity.authorId rejected with AccountMismatch.
+        assert!(matches!(
+            store.commit_workspace_and_ack_intents(&ws_valid, Some(0), "charlie", 1, &[], 1000),
+            Err(StoreError::AccountMismatch)
+        ));
+
+        // Insert spool row and test field/commitment/workspace mismatches.
+        store
+            .record_seen_and_spool_verified_message_with_commitment(
+                "sp-1", "room-1", "bob:1", "bob", &c1, &verified1, 1000,
+            )
+            .unwrap();
+
+        let bad_cases = [
+            CommitMessageCandidate { room_id: "room-2".into(), ..valid_cand.clone() },
+            CommitMessageCandidate { message_id: "bob:2".into(), sequence: 2, ..valid_cand.clone() },
+            CommitMessageCandidate { author_id: "eve".into(), message_id: "eve:1".into(), ..valid_cand.clone() },
+            CommitMessageCandidate { epoch: 2, ..valid_cand.clone() },
+            CommitMessageCandidate { sequence: 2, ..valid_cand.clone() },
+            CommitMessageCandidate { commitment_hex: "1".repeat(64), ..valid_cand.clone() },
+        ];
+        for bad in bad_cases {
+            assert!(store
+                .commit_workspace_and_ack_intents(&ws_valid, Some(0), "alice", 1, &[bad], 1001)
+                .is_err());
+        }
+
+        // Duplicate spool_id in same batch rejected.
+        assert!(store
+            .commit_workspace_and_ack_intents(
+                &ws_valid,
+                Some(0),
+                "alice",
+                1,
+                &[valid_cand.clone(), valid_cand.clone()],
+                1001
+            )
+            .is_err());
+
+        // Modified ciphertext inside workspace JSON rejected even if spool + candidate match.
+        let ws_tampered_ct = ws_valid.replace("aabb", "aabc");
+        assert!(matches!(
+            store.commit_workspace_and_ack_intents(
+                &ws_tampered_ct,
+                Some(0),
+                "alice",
+                1,
+                &[valid_cand.clone()],
+                1001
+            ),
+            Err(StoreError::ValidationFailed(_))
+        ));
+
+        // Cross-account existing committed row rejected without deleting spool.
+        store
+            .conn
+            .execute(
+                "INSERT INTO committed_messages (room_id, message_id, author_id, sequence, commitment_hex, account_id, committed_at_ms) VALUES ('room-1', 'bob:1', 'bob', 1, ?1, 'charlie', 999)",
+                params![c1],
+            )
+            .unwrap();
+        assert!(matches!(
+            store.commit_workspace_and_ack_intents(
+                &ws_valid,
+                Some(0),
+                "alice",
+                1,
+                &[valid_cand.clone()],
+                1002
+            ),
+            Err(StoreError::ValidationFailed(_))
+        ));
+        assert_eq!(store.load_spooled_messages(10).unwrap().len(), 1);
+        store
+            .conn
+            .execute("DELETE FROM committed_messages WHERE account_id = 'charlie'", [])
+            .unwrap();
+
+        // Legacy empty commitment column still validates via payload recomputation.
+        store
+            .conn
+            .execute(
+                "UPDATE verified_message_spool SET commitment_hex = '' WHERE spool_id = 'sp-1'",
+                [],
+            )
+            .unwrap();
+        let ok = store
+            .commit_workspace_and_ack_intents(&ws_valid, Some(0), "alice", 1, &[valid_cand], 1003)
+            .unwrap();
+        assert_eq!(ok.new_revision, 1);
+        assert_eq!(ok.acked_spool_ids, vec!["sp-1".to_string()]);
+
+        // Scoped delete_room_state_for_account rejects mismatched account and preserves shared rows
+        // when another account also owns records in the same room.
+        assert!(matches!(
+            store.delete_room_state_for_account("room-1", Some("charlie")),
+            Err(StoreError::AccountMismatch)
+        ));
+        store
+            .conn
+            .execute(
+                "INSERT INTO committed_messages (room_id, message_id, author_id, sequence, commitment_hex, account_id, committed_at_ms) VALUES ('room-1', 'dave:1', 'dave', 1, ?1, 'other-acct', 1004)",
+                params!["2".repeat(64)],
+            )
+            .unwrap();
+        store.record_pending_sync_notice("room-1", "bob", 1005).unwrap();
+        store
+            .delete_room_state_for_account("room-1", Some("alice"))
+            .unwrap();
+        assert_eq!(store.load_pending_sync_notices(10).unwrap().len(), 1);
+        assert!(store.load_due_ack_intents("alice", 5000, 10).unwrap().is_empty());
+        let other_cnt: i64 = store
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM committed_messages WHERE room_id = 'room-1' AND account_id = 'other-acct'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(other_cnt, 1);
+
+        // Once no other account owns room rows, shared tables are cleared too.
+        store
+            .conn
+            .execute("DELETE FROM committed_messages WHERE account_id = 'other-acct'", [])
+            .unwrap();
+        store
+            .delete_room_state_for_account("room-1", Some("alice"))
+            .unwrap();
+        assert!(store.load_pending_sync_notices(10).unwrap().is_empty());
     }
 }

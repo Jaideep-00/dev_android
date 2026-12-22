@@ -223,6 +223,7 @@ import {
   getNativeWorkspaceRevision,
   indexNativeMessageFts,
   isAndroidTauriRuntime,
+  isNativeMessageCommittedForAccount,
   isTauriRuntime,
   listNativeWindowsAdapters,
   loadDueNativeAckIntents,
@@ -845,6 +846,9 @@ export default function App() {
     >
   >(new Map());
   const ackWorkerInFlightRef = useRef<boolean>(false);
+  const ackRetryTimerRef = useRef<number | null>(null);
+  const lastCommittedWorkspaceJsonRef = useRef<string | null>(null);
+  const lastCommittedRoomsRef = useRef<Record<RoomId, RoomData> | null>(null);
   const [persistRetryTick, setPersistRetryTick] = useState<number>(0);
   const persistRetryTimerRef = useRef<number | null>(null);
   const deferredSpoolRef = useRef<SpooledRecordInput[]>([]);
@@ -862,6 +866,7 @@ export default function App() {
 
   // Refs for fresh state inside BroadcastChannel & timer callbacks
   const stateRef = useRef({
+    theme,
     identity,
     rooms,
     activeRoomId,
@@ -876,6 +881,7 @@ export default function App() {
     resourceProfile,
   });
   stateRef.current = {
+    theme,
     identity,
     rooms,
     activeRoomId,
@@ -1088,9 +1094,18 @@ export default function App() {
             reconciled.workspace.rendezvousCustomCaPem ?? '',
           );
           setRendezvousCustomCaPem(restoredCa.ok ? restoredCa.pem : '');
-          const bootRev = isTauriRuntime() ? await getNativeWorkspaceRevision() : null;
+          const bootRevRes = isTauriRuntime() ? await getNativeWorkspaceRevision() : null;
           if (isCancelled?.()) return;
-          workspaceRevisionRef.current = bootRev;
+          if (bootRevRes && bootRevRes.ok) {
+            workspaceRevisionRef.current = bootRevRes.value;
+          } else {
+            workspaceRevisionRef.current = null;
+            if (bootRevRes && !bootRevRes.ok) {
+              setPersistenceError(`Workspace revision read failed: ${bootRevRes.error}`);
+            }
+          }
+          lastCommittedRoomsRef.current = reconciledRooms;
+          lastCommittedWorkspaceJsonRef.current = null;
           pendingCommitCandidatesRef.current.clear();
           setIdentity({
             ...reconciled.workspace.identity,
@@ -1629,7 +1644,7 @@ export default function App() {
 
     ackWorkerInFlightRef.current = true;
     try {
-      await processDueAckIntentsBatch({
+      const summary = await processDueAckIntentsBatch({
         accountId: activeId.authorId,
         accountGeneration: activeGen,
         batchLimit: 32,
@@ -1637,11 +1652,12 @@ export default function App() {
           stateRef.current.identity?.authorId === activeId.authorId &&
           accountGenerationRef.current === activeGen &&
           !stateRef.current.allPeersOffline,
-        hasOnlinePeers: (roomId) => {
+        hasOnlinePeers: (roomId, authorId) => {
           if (stateRef.current.allPeersOffline) return false;
           const room = stateRef.current.rooms[roomId];
-          if (!room) return false;
-          return getConnectedPeerCount(room, activeId.authorId) > 0;
+          if (!room || authorId === activeId.authorId) return false;
+          const target = room.members[authorId];
+          return Boolean(target && target.status === 'active' && target.presence === 'connected');
         },
         loadDue: (acctId, nowMs, limit) =>
           loadDueNativeAckIntents({ accountId: acctId, nowMs, limit }),
@@ -1674,6 +1690,34 @@ export default function App() {
         },
         updateIntent: updateNativeAckIntent,
       });
+
+      if (
+        accountGenerationRef.current !== activeGen ||
+        stateRef.current.identity?.authorId !== activeId.authorId
+      ) {
+        return;
+      }
+      if (summary.storageError) {
+        console.warn('[devchat] ACK intent load failed:', summary.storageError);
+        setComposerNotice(`ACK queue read failed: ${summary.storageError}`);
+        if (!summary.fatalStorageError && ackRetryTimerRef.current === null) {
+          ackRetryTimerRef.current = window.setTimeout(() => {
+            ackRetryTimerRef.current = null;
+            void flushDurableAckIntents();
+          }, 5_000);
+        }
+      } else if (summary.updateFailures > 0) {
+        console.warn('[devchat] ACK intent update failed:', summary.lastUpdateError);
+        setComposerNotice(
+          `ACK queue update failed (${summary.updateFailures}): ${summary.lastUpdateError ?? 'storage error'}`,
+        );
+        if (!summary.fatalStorageError && ackRetryTimerRef.current === null) {
+          ackRetryTimerRef.current = window.setTimeout(() => {
+            ackRetryTimerRef.current = null;
+            void flushDurableAckIntents();
+          }, 5_000);
+        }
+      }
     } finally {
       ackWorkerInFlightRef.current = false;
     }
@@ -2169,13 +2213,16 @@ export default function App() {
 
           const queuedEntries = Array.from(pendingCommitCandidatesRef.current.values())
             .filter((entry) => entry.accountGeneration === jobGeneration)
-            .map((entry) => ({
-              ...entry.candidate,
-              epoch: entry.epoch,
-            }));
+            .map((entry) => entry.candidate);
           const eligibleCandidates = selectEligibleCommitCandidates(queuedEntries, jobRooms);
 
           if (isTauriRuntime()) {
+            if (
+              eligibleCandidates.length === 0 &&
+              serialized === lastCommittedWorkspaceJsonRef.current
+            ) {
+              return;
+            }
             let commitRes = await commitNativeWorkspaceWithAcks({
               workspaceJson: serialized,
               expectedRevision: workspaceRevisionRef.current,
@@ -2184,17 +2231,29 @@ export default function App() {
               candidates: eligibleCandidates,
             });
             if (!commitRes.ok && commitRes.isRevisionConflict) {
-              const refreshedRev = await getNativeWorkspaceRevision();
+              const refreshedRevRes = await getNativeWorkspaceRevision();
               if (
                 jobGeneration !== accountGenerationRef.current ||
                 stateRef.current.identity?.authorId !== jobIdentity.authorId
               ) {
                 return;
               }
-              workspaceRevisionRef.current = refreshedRev;
+              if (!refreshedRevRes.ok) {
+                const revMsg = `Workspace revision refresh failed: ${refreshedRevRes.error}`;
+                setPersistenceError(revMsg);
+                setComposerNotice(revMsg);
+                if (persistRetryTimerRef.current === null) {
+                  persistRetryTimerRef.current = window.setTimeout(() => {
+                    persistRetryTimerRef.current = null;
+                    setPersistRetryTick((t) => t + 1);
+                  }, 3_000);
+                }
+                return;
+              }
+              workspaceRevisionRef.current = refreshedRevRes.value;
               commitRes = await commitNativeWorkspaceWithAcks({
                 workspaceJson: serialized,
-                expectedRevision: refreshedRev,
+                expectedRevision: refreshedRevRes.value,
                 accountId: jobIdentity.authorId,
                 accountGeneration: jobGeneration,
                 candidates: eligibleCandidates,
@@ -2209,6 +2268,20 @@ export default function App() {
             }
 
             if (!commitRes.ok) {
+              if (commitRes.kind === 'missing_spool' && eligibleCandidates.length > 0) {
+                for (const cand of eligibleCandidates) {
+                  const committedCheck = await isNativeMessageCommittedForAccount({
+                    roomId: cand.roomId,
+                    authorId: cand.authorId,
+                    messageId: cand.messageId,
+                    commitmentHex: cand.commitmentHex,
+                    accountId: jobIdentity.authorId,
+                  });
+                  if (committedCheck.ok && committedCheck.value) {
+                    pendingCommitCandidatesRef.current.delete(cand.spoolId);
+                  }
+                }
+              }
               const msg = commitRes.error || 'Failed to save workspace securely.';
               setPersistenceError(msg);
               setComposerNotice(msg);
@@ -2222,6 +2295,8 @@ export default function App() {
             }
 
             workspaceRevisionRef.current = commitRes.result.newRevision;
+            lastCommittedWorkspaceJsonRef.current = serialized;
+            lastCommittedRoomsRef.current = jobRooms;
             if (persistRetryTimerRef.current !== null) {
               window.clearTimeout(persistRetryTimerRef.current);
               persistRetryTimerRef.current = null;
@@ -2360,74 +2435,220 @@ export default function App() {
   const applySpooledRecoveryPass = useCallback((records: SpooledRecordInput[]) => {
     if (records.length === 0) return;
     const captureGen = accountGenerationRef.current;
-    const token: {
-      flushed: boolean;
-      result: ReturnType<typeof recoverSpooledVerifiedRecords> | null;
-    } = { flushed: false, result: null };
+    const captureIdentity = stateRef.current.identity;
+    if (!captureIdentity) return;
 
-    setRooms((prev) => {
-      const outcome = recoverSpooledVerifiedRecords({
-        records,
-        rooms: prev,
-        diagnostics: stateRef.current.diagnostics,
+    if (!isTauriRuntime()) {
+      const token: {
+        flushed: boolean;
+        result: ReturnType<typeof recoverSpooledVerifiedRecords> | null;
+      } = { flushed: false, result: null };
+
+      setRooms((prev) => {
+        const outcome = recoverSpooledVerifiedRecords({
+          records,
+          rooms: prev,
+          diagnostics: stateRef.current.diagnostics,
+        });
+        token.result = outcome;
+        return outcome.rooms;
       });
-      token.result = outcome;
-      return outcome.rooms;
-    });
 
-    queueMicrotask(() => {
-      if (token.flushed || !token.result || captureGen !== accountGenerationRef.current) return;
-      token.flushed = true;
-      const outcome = token.result;
-      const processedIds = new Set<string>();
-      for (const item of outcome.ackableItems) {
-        if (item.spoolId) processedIds.add(item.spoolId);
-      }
-      for (const badId of outcome.corruptSpoolIds) processedIds.add(badId);
-      for (const oldId of outcome.expiredSpoolIds) processedIds.add(oldId);
-
-      const merged = mergeAndDeduplicateDeferredSpool({
-        existing: deferredSpoolRef.current,
-        incoming: outcome.deferredRecords,
-        excludeSpoolIds: processedIds,
+      queueMicrotask(() => {
+        if (token.flushed || !token.result || captureGen !== accountGenerationRef.current) return;
+        token.flushed = true;
+        const outcome = token.result;
+        const processedIds = new Set<string>();
+        for (const item of outcome.ackableItems) {
+          if (item.spoolId) processedIds.add(item.spoolId);
+        }
+        for (const badId of outcome.corruptSpoolIds) processedIds.add(badId);
+        for (const oldId of outcome.expiredSpoolIds) processedIds.add(oldId);
+        const merged = mergeAndDeduplicateDeferredSpool({
+          existing: deferredSpoolRef.current,
+          incoming: outcome.deferredRecords,
+          excludeSpoolIds: processedIds,
+        });
+        deferredSpoolRef.current = merged.records;
+        if (outcome.deferredOverflow || merged.overflowed) {
+          deferredOverflowRef.current = true;
+        }
+        if (outcome.diagnostics !== stateRef.current.diagnostics) {
+          setDiagnostics(outcome.diagnostics);
+        }
       });
-      deferredSpoolRef.current = merged.records;
-      if (outcome.deferredOverflow || merged.overflowed) {
-        deferredOverflowRef.current = true;
-      }
-      for (const item of outcome.ackableItems) {
-        if (!item.spoolId) continue;
-        const commitmentHex = item.commitmentHex ?? '';
-        if (commitmentHex.length === 64) {
-          pendingCommitCandidatesRef.current.set(item.spoolId, {
-            candidate: {
+      return;
+    }
+
+    // Tauri mode: commit atomically to SQLite BEFORE updating React UI state.
+    persistQueueRef.current = persistQueueRef.current
+      .then(async () => {
+        if (
+          captureGen !== accountGenerationRef.current ||
+          stateRef.current.identity?.authorId !== captureIdentity.authorId
+        ) {
+          return;
+        }
+        const baseRooms = lastCommittedRoomsRef.current ?? stateRef.current.rooms;
+        const outcome = recoverSpooledVerifiedRecords({
+          records,
+          rooms: baseRooms,
+          diagnostics: stateRef.current.diagnostics,
+        });
+
+        const processedIds = new Set<string>();
+        for (const item of outcome.ackableItems) {
+          if (item.spoolId) processedIds.add(item.spoolId);
+        }
+        for (const badId of outcome.corruptSpoolIds) processedIds.add(badId);
+        for (const oldId of outcome.expiredSpoolIds) processedIds.add(oldId);
+
+        const merged = mergeAndDeduplicateDeferredSpool({
+          existing: deferredSpoolRef.current,
+          incoming: outcome.deferredRecords,
+          excludeSpoolIds: processedIds,
+        });
+        deferredSpoolRef.current = merged.records;
+        if (outcome.deferredOverflow || merged.overflowed) {
+          deferredOverflowRef.current = true;
+        }
+
+        for (const badId of outcome.corruptSpoolIds) {
+          const ackRes = await ackNativeSpooledMessage(badId);
+          if (!ackRes.ok) {
+            console.warn('[devchat] failed to retire corrupt spool row:', ackRes.error);
+          }
+        }
+        for (const oldId of [...outcome.expiredSpoolIds, ...merged.expiredSpoolIds]) {
+          const ackRes = await ackNativeSpooledMessage(oldId);
+          if (!ackRes.ok) {
+            console.warn('[devchat] failed to retire expired spool row:', ackRes.error);
+          }
+        }
+
+        const rawCandidates: CommitMessageCandidate[] = [];
+        for (const item of outcome.ackableItems) {
+          if (!item.spoolId || item.targetId === captureIdentity.authorId) continue;
+          const commitmentHex = item.commitmentHex ?? '';
+          if (/^[0-9a-f]{64}$/.test(commitmentHex)) {
+            rawCandidates.push({
               spoolId: item.spoolId,
               roomId: item.roomId,
               messageId: item.messageId,
               authorId: item.targetId,
+              epoch: item.epoch,
               sequence: item.sequence,
               commitmentHex,
-            },
-            epoch: item.epoch,
+            });
+          }
+        }
+        const eligibleCandidates = selectEligibleCommitCandidates(rawCandidates, outcome.rooms);
+
+        if (outcome.recoveredCount === 0 && eligibleCandidates.length === 0) {
+          if (outcome.diagnostics !== stateRef.current.diagnostics) {
+            setDiagnostics(outcome.diagnostics);
+          }
+          return;
+        }
+
+        const s = stateRef.current;
+        const payload: PersistedWorkspace = {
+          theme: s.theme,
+          identity: captureIdentity,
+          rooms: outcome.rooms,
+          activeRoomId: s.activeRoomId,
+          diagnostics: outcome.diagnostics,
+          notificationPrefs: s.notificationPrefs,
+          secretScanPrefs: s.secretScanPrefs,
+          relayConfig: s.relayConfigState,
+          ...(s.rendezvousServer ? { rendezvousServer: s.rendezvousServer } : {}),
+          ...(s.rendezvousCustomCaPem ? { rendezvousCustomCaPem: s.rendezvousCustomCaPem } : {}),
+        };
+        const serialized = JSON.stringify(payload);
+
+        let commitRes = await commitNativeWorkspaceWithAcks({
+          workspaceJson: serialized,
+          expectedRevision: workspaceRevisionRef.current,
+          accountId: captureIdentity.authorId,
+          accountGeneration: captureGen,
+          candidates: eligibleCandidates,
+        });
+        if (!commitRes.ok && commitRes.isRevisionConflict) {
+          const revRes = await getNativeWorkspaceRevision();
+          if (
+            captureGen !== accountGenerationRef.current ||
+            stateRef.current.identity?.authorId !== captureIdentity.authorId
+          ) {
+            return;
+          }
+          if (!revRes.ok) {
+            setPersistenceError(`Spool commit revision refresh failed: ${revRes.error}`);
+            setComposerNotice(`Spool recovery commit delayed: ${revRes.error}`);
+            return;
+          }
+          workspaceRevisionRef.current = revRes.value;
+          commitRes = await commitNativeWorkspaceWithAcks({
+            workspaceJson: serialized,
+            expectedRevision: revRes.value,
+            accountId: captureIdentity.authorId,
             accountGeneration: captureGen,
+            candidates: eligibleCandidates,
           });
         }
-      }
-      if (outcome.corruptSpoolIds.length > 0 && isTauriRuntime()) {
-        for (const badId of outcome.corruptSpoolIds) {
-          void ackNativeSpooledMessage(badId);
+
+        if (
+          captureGen !== accountGenerationRef.current ||
+          stateRef.current.identity?.authorId !== captureIdentity.authorId
+        ) {
+          return;
         }
-      }
-      if ((outcome.expiredSpoolIds.length > 0 || merged.expiredSpoolIds.length > 0) && isTauriRuntime()) {
-        for (const oldId of [...outcome.expiredSpoolIds, ...merged.expiredSpoolIds]) {
-          void ackNativeSpooledMessage(oldId);
+
+        if (!commitRes.ok) {
+          setPersistenceError(`Failed to commit recovered messages: ${commitRes.error}`);
+          setComposerNotice(`Message recovery commit failed; spool preserved (${commitRes.kind}).`);
+          return;
         }
-      }
-      if (outcome.diagnostics !== stateRef.current.diagnostics) {
-        setDiagnostics(outcome.diagnostics);
-      }
-    });
-  }, []);
+
+        workspaceRevisionRef.current = commitRes.result.newRevision;
+        lastCommittedRoomsRef.current = outcome.rooms;
+        lastCommittedWorkspaceJsonRef.current = serialized;
+        setPersistenceError(null);
+        for (const cand of eligibleCandidates) {
+          pendingCommitCandidatesRef.current.delete(cand.spoolId);
+        }
+        setRooms((prev) => {
+          const mergedRooms = { ...prev };
+          for (const item of outcome.ackableItems) {
+            const committedRoom = outcome.rooms[item.roomId];
+            const committedMsg = committedRoom?.messages?.[item.messageId];
+            const targetRoom = mergedRooms[item.roomId];
+            if (!committedMsg || !targetRoom) continue;
+            const res = ingestMessage(
+              targetRoom,
+              stateRef.current.diagnostics,
+              committedMsg,
+              true,
+              false,
+            );
+            if (res.accepted) {
+              mergedRooms[item.roomId] = res.room;
+            }
+          }
+          return mergedRooms;
+        });
+        if (outcome.diagnostics !== stateRef.current.diagnostics) {
+          setDiagnostics(outcome.diagnostics);
+        }
+        if (commitRes.result.queuedAckIntentKeys.length > 0) {
+          void flushDurableAckIntents();
+        }
+      })
+      .catch((err) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        setPersistenceError(`Spool recovery failed: ${msg}`);
+        setComposerNotice(`Spool recovery failed: ${msg}`);
+      });
+  }, [flushDurableAckIntents]);
 
   // Recover any Rust-verified messages spooled on disk before a previous crash/shutdown using bounded slices and retryable cursor pagination.
   useEffect(() => {
@@ -2460,14 +2681,21 @@ export default function App() {
           isCancelled: () => cancelled,
           onPage: (page) => {
             if (page.unreadableSpoolIds.length > 0) {
+              const badIds = [...page.unreadableSpoolIds];
               setDiagnostics((d) => {
                 let next = d;
-                for (const badId of page.unreadableSpoolIds) {
+                for (let i = 0; i < badIds.length; i += 1) {
                   next = recordDrop(next, 'invalid_signature');
-                  void ackNativeSpooledMessage(badId);
                 }
                 return next;
               });
+              for (const badId of badIds) {
+                void ackNativeSpooledMessage(badId).then((res) => {
+                  if (!res.ok) {
+                    console.warn('[devchat] failed to retire unreadable spool row:', res.error);
+                  }
+                });
+              }
             }
             if (page.records.length > 0) {
               applySpooledRecoveryPass(page.records);
@@ -4751,7 +4979,7 @@ export default function App() {
           deliveredTo: 1,
         };
         const commitmentHex =
-          typeof vm.commitmentHex === 'string' && vm.commitmentHex.length === 64
+          typeof vm.commitmentHex === 'string' && /^[0-9a-f]{64}$/.test(vm.commitmentHex)
             ? vm.commitmentHex
             : computeMessageCommitmentHex({
                 roomId: vm.roomId,
@@ -4762,11 +4990,244 @@ export default function App() {
                 signatureHex: vm.signatureHex,
               });
 
+        const indexBody =
+          messageForIngest.kind.type === 'file_offer'
+            ? `${messageForIngest.body} ${messageForIngest.kind.name} ${messageForIngest.kind.rawName} ${messageForIngest.kind.mimeType ?? ''}`.trim()
+            : messageForIngest.body;
+
+        if (isTauriRuntime()) {
+          // Commit atomically to SQLite BEFORE updating UI or indexing FTS.
+          persistQueueRef.current = persistQueueRef.current
+            .then(async () => {
+              if (
+                captureGen !== accountGenerationRef.current ||
+                stateRef.current.identity?.authorId !== me.authorId
+              ) {
+                return;
+              }
+              const baseRooms = lastCommittedRoomsRef.current ?? stateRef.current.rooms;
+              const target = baseRooms[vm.roomId];
+              if (!target || !target.keys[vm.epoch]) {
+                const merged = mergeAndDeduplicateDeferredSpool({
+                  existing: deferredSpoolRef.current,
+                  incoming: [
+                    {
+                      spoolId: vm.spoolId,
+                      roomId: vm.roomId,
+                      messageId: vm.messageId,
+                      authorId: vm.authorId,
+                      verifiedJson: JSON.stringify(vm),
+                      receivedAtMs: Date.now(),
+                    },
+                  ],
+                });
+                deferredSpoolRef.current = merged.records;
+                if (merged.overflowed) deferredOverflowRef.current = true;
+                return;
+              }
+
+              const res = ingestMessage(
+                target,
+                stateRef.current.diagnostics,
+                messageForIngest,
+                true,
+                isViewing,
+              );
+              if (!res.accepted) {
+                if (res.dropReason === 'stale_epoch' || res.dropReason === 'unknown_author') {
+                  const merged = mergeAndDeduplicateDeferredSpool({
+                    existing: deferredSpoolRef.current,
+                    incoming: [
+                      {
+                        spoolId: vm.spoolId,
+                        roomId: vm.roomId,
+                        messageId: vm.messageId,
+                        authorId: vm.authorId,
+                        verifiedJson: JSON.stringify(vm),
+                        receivedAtMs: Date.now(),
+                      },
+                    ],
+                  });
+                  deferredSpoolRef.current = merged.records;
+                  if (merged.overflowed) deferredOverflowRef.current = true;
+                  return;
+                }
+                if (res.dropReason === 'duplicate') {
+                  setDiagnostics((d) => recordDrop(d, 'duplicate'));
+                  const existingMsg = target.messages[vm.messageId];
+                  if (existingMsg && vm.authorId !== me.authorId) {
+                    const localCommit = computeMessageCommitmentHex({
+                      roomId: vm.roomId,
+                      messageId: existingMsg.id,
+                      epoch: existingMsg.epoch,
+                      sequence: existingMsg.sequence,
+                      ciphertextHex: existingMsg.ciphertextHex,
+                      signatureHex: existingMsg.signatureHex,
+                    });
+                    if (/^[0-9a-f]{64}$/.test(commitmentHex) && commitmentHex === localCommit) {
+                      const reackRes = await enqueueNativeVerifiedReackIntent({
+                        roomId: vm.roomId,
+                        authorId: vm.authorId,
+                        messageId: vm.messageId,
+                        commitmentHex: localCommit,
+                        accountId: me.authorId,
+                        accountGeneration: captureGen,
+                      });
+                      if (!reackRes.ok) {
+                        setComposerNotice(`Re-ACK enqueue failed: ${reackRes.error}`);
+                      } else if (reackRes.value) {
+                        void flushDurableAckIntents();
+                      }
+                    } else {
+                      setDiagnostics((d) => recordDrop(d, 'invalid_signature'));
+                    }
+                  }
+                  return;
+                }
+                if (res.dropReason) {
+                  setDiagnostics((d) => recordDrop(d, res.dropReason!));
+                }
+                return;
+              }
+
+              const nextRooms = { ...baseRooms, [vm.roomId]: res.room };
+              const candidates: CommitMessageCandidate[] =
+                vm.authorId !== me.authorId
+                  ? [
+                      {
+                        spoolId: vm.spoolId,
+                        roomId: vm.roomId,
+                        messageId: vm.messageId,
+                        authorId: vm.authorId,
+                        epoch: vm.epoch,
+                        sequence: vm.sequence,
+                        commitmentHex,
+                      },
+                    ]
+                  : [];
+              const s = stateRef.current;
+              const payload: PersistedWorkspace = {
+                theme: s.theme,
+                identity: me,
+                rooms: nextRooms,
+                activeRoomId: s.activeRoomId,
+                diagnostics: s.diagnostics,
+                notificationPrefs: s.notificationPrefs,
+                secretScanPrefs: s.secretScanPrefs,
+                relayConfig: s.relayConfigState,
+                ...(s.rendezvousServer ? { rendezvousServer: s.rendezvousServer } : {}),
+                ...(s.rendezvousCustomCaPem ? { rendezvousCustomCaPem: s.rendezvousCustomCaPem } : {}),
+              };
+              const serialized = JSON.stringify(payload);
+
+              let commitRes = await commitNativeWorkspaceWithAcks({
+                workspaceJson: serialized,
+                expectedRevision: workspaceRevisionRef.current,
+                accountId: me.authorId,
+                accountGeneration: captureGen,
+                candidates,
+              });
+              if (!commitRes.ok && commitRes.isRevisionConflict) {
+                const revRes = await getNativeWorkspaceRevision();
+                if (
+                  captureGen !== accountGenerationRef.current ||
+                  stateRef.current.identity?.authorId !== me.authorId
+                ) {
+                  return;
+                }
+                if (!revRes.ok) {
+                  setPersistenceError(`Incoming message revision check failed: ${revRes.error}`);
+                  setComposerNotice(`Message commit delayed: ${revRes.error}`);
+                  return;
+                }
+                workspaceRevisionRef.current = revRes.value;
+                commitRes = await commitNativeWorkspaceWithAcks({
+                  workspaceJson: serialized,
+                  expectedRevision: revRes.value,
+                  accountId: me.authorId,
+                  accountGeneration: captureGen,
+                  candidates,
+                });
+              }
+
+              if (
+                captureGen !== accountGenerationRef.current ||
+                stateRef.current.identity?.authorId !== me.authorId
+              ) {
+                return;
+              }
+
+              if (!commitRes.ok) {
+                if (commitRes.kind === 'missing_spool') {
+                  const alreadyRes = await isNativeMessageCommittedForAccount({
+                    roomId: vm.roomId,
+                    authorId: vm.authorId,
+                    messageId: vm.messageId,
+                    commitmentHex,
+                    accountId: me.authorId,
+                  });
+                  if (alreadyRes.ok && alreadyRes.value) {
+                    setRooms((prev) => {
+                      const roomNow = prev[vm.roomId];
+                      if (!roomNow) return prev;
+                      const merged = ingestMessage(
+                        roomNow,
+                        stateRef.current.diagnostics,
+                        messageForIngest,
+                        true,
+                        isViewing,
+                      );
+                      return merged.accepted ? { ...prev, [vm.roomId]: merged.room } : prev;
+                    });
+                    return;
+                  }
+                }
+                setPersistenceError(`Failed to commit incoming message: ${commitRes.error}`);
+                setComposerNotice(`Incoming message not committed; preserved in spool (${commitRes.kind}).`);
+                return;
+              }
+
+              workspaceRevisionRef.current = commitRes.result.newRevision;
+              lastCommittedRoomsRef.current = nextRooms;
+              lastCommittedWorkspaceJsonRef.current = serialized;
+              setPersistenceError(null);
+              pendingCommitCandidatesRef.current.delete(vm.spoolId);
+              setRooms((prev) => {
+                const roomNow = prev[vm.roomId];
+                if (!roomNow) return prev;
+                const merged = ingestMessage(
+                  roomNow,
+                  stateRef.current.diagnostics,
+                  messageForIngest,
+                  true,
+                  isViewing,
+                );
+                return merged.accepted ? { ...prev, [vm.roomId]: merged.room } : prev;
+              });
+              void indexNativeMessageFts(
+                messageForIngest.id,
+                messageForIngest.roomId,
+                messageForIngest.authorName,
+                indexBody,
+              );
+              if (commitRes.result.queuedAckIntentKeys.length > 0) {
+                void flushDurableAckIntents();
+              }
+              pulseSync(vm.roomId);
+            })
+            .catch((err) => {
+              const msg = err instanceof Error ? err.message : String(err);
+              setPersistenceError(`Incoming message commit failed: ${msg}`);
+              setComposerNotice(`Incoming message commit failed: ${msg}`);
+            });
+          return;
+        }
+
         const token: {
           flushed: boolean;
           action:
             | { kind: 'defer'; overflowed: boolean }
-            | { kind: 'drop'; reason: DiagnosticsCounters extends never ? never : NonNullable<ReturnType<typeof ingestMessage>['dropReason']> }
+            | { kind: 'drop'; reason: NonNullable<ReturnType<typeof ingestMessage>['dropReason']> }
             | { kind: 'accepted'; indexBody: string }
             | { kind: 'duplicate' }
             | null;
@@ -4795,10 +5256,6 @@ export default function App() {
             }
             return prev;
           }
-          const indexBody =
-            messageForIngest.kind.type === 'file_offer'
-              ? `${messageForIngest.body} ${messageForIngest.kind.name} ${messageForIngest.kind.rawName} ${messageForIngest.kind.mimeType ?? ''}`.trim()
-              : messageForIngest.body;
           token.action = { kind: 'accepted', indexBody };
           return { ...prev, [vm.roomId]: res.room };
         });
@@ -4831,45 +5288,22 @@ export default function App() {
           }
           if (act.kind === 'duplicate') {
             setDiagnostics((d) => recordDrop(d, 'duplicate'));
-            if (vm.authorId !== me.authorId) {
-              pendingCommitCandidatesRef.current.set(vm.spoolId, {
-                candidate: {
-                  spoolId: vm.spoolId,
-                  roomId: vm.roomId,
-                  messageId: vm.messageId,
-                  authorId: vm.authorId,
-                  sequence: vm.sequence,
-                  commitmentHex,
-                },
-                epoch: vm.epoch,
-                accountGeneration: captureGen,
-              });
-            }
             return;
           }
-          if (act.kind === 'accepted') {
-            if (vm.authorId !== me.authorId) {
-              pendingCommitCandidatesRef.current.set(vm.spoolId, {
-                candidate: {
-                  spoolId: vm.spoolId,
-                  roomId: vm.roomId,
-                  messageId: vm.messageId,
-                  authorId: vm.authorId,
-                  sequence: vm.sequence,
-                  commitmentHex,
-                },
+          if (act.kind === 'accepted' && vm.authorId !== me.authorId) {
+            pendingCommitCandidatesRef.current.set(vm.spoolId, {
+              candidate: {
+                spoolId: vm.spoolId,
+                roomId: vm.roomId,
+                messageId: vm.messageId,
+                authorId: vm.authorId,
                 epoch: vm.epoch,
-                accountGeneration: captureGen,
-              });
-            }
-            if (isTauriRuntime()) {
-              void indexNativeMessageFts(
-                messageForIngest.id,
-                messageForIngest.roomId,
-                messageForIngest.authorName,
-                act.indexBody,
-              );
-            }
+                sequence: vm.sequence,
+                commitmentHex,
+              },
+              epoch: vm.epoch,
+              accountGeneration: captureGen,
+            });
           }
         });
         pulseSync(vm.roomId);
@@ -4898,7 +5332,14 @@ export default function App() {
           ciphertextHex: existingMsg.ciphertextHex,
           signatureHex: existingMsg.signatureHex,
         });
-        if (vm.commitmentHex && vm.commitmentHex !== localCommit) return;
+        if (
+          typeof vm.commitmentHex !== 'string' ||
+          !/^[0-9a-f]{64}$/.test(vm.commitmentHex) ||
+          vm.commitmentHex !== localCommit
+        ) {
+          setDiagnostics((d) => recordDrop(d, 'invalid_signature'));
+          return;
+        }
         if (isTauriRuntime()) {
           void enqueueNativeVerifiedReackIntent({
             roomId: vm.roomId,
@@ -4907,8 +5348,13 @@ export default function App() {
             commitmentHex: localCommit,
             accountId: me.authorId,
             accountGeneration: captureGen,
-          }).then((enqueued) => {
-            if (enqueued) void flushDurableAckIntents();
+          }).then((res) => {
+            if (!res.ok) {
+              console.warn('[devchat] failed to enqueue re-ACK intent:', res.error);
+              setComposerNotice(`Re-ACK enqueue failed: ${res.error}`);
+              return;
+            }
+            if (res.value) void flushDurableAckIntents();
           });
         } else if (!stateRef.current.allPeersOffline && meshRef.current) {
           void buildMessageAckPacket({
@@ -7999,8 +8445,14 @@ export default function App() {
   function handleLeaveRoom(roomId: RoomId, eraseHistory: boolean) {
     if (eraseHistory) {
       if (isTauriRuntime()) {
-        void deleteNativeRoomStateForAccount(roomId, stateRef.current.identity?.authorId);
+        void deleteNativeRoomStateForAccount(roomId, stateRef.current.identity?.authorId).then((res) => {
+          if (!res.ok) {
+            console.warn('[devchat] failed to delete native room state:', res.error);
+            setComposerNotice(`Failed to erase native room state: ${res.error}`);
+          }
+        });
       }
+      lastCommittedWorkspaceJsonRef.current = null;
       for (const [spoolId, entry] of pendingCommitCandidatesRef.current.entries()) {
         if (entry.candidate.roomId === roomId) {
           pendingCommitCandidatesRef.current.delete(spoolId);
@@ -8229,8 +8681,14 @@ export default function App() {
       window.clearTimeout(persistRetryTimerRef.current);
       persistRetryTimerRef.current = null;
     }
+    if (ackRetryTimerRef.current !== null) {
+      window.clearTimeout(ackRetryTimerRef.current);
+      ackRetryTimerRef.current = null;
+    }
     await persistQueueRef.current;
     workspaceRevisionRef.current = 0;
+    lastCommittedWorkspaceJsonRef.current = null;
+    lastCommittedRoomsRef.current = null;
     pendingCommitCandidatesRef.current.clear();
     deferredOverflowRoomKeysSigRef.current = '';
     localStorage.removeItem(STORAGE_KEY);

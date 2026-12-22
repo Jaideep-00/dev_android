@@ -663,12 +663,43 @@ export async function pruneExpiredNativeSpooledMessages(
   }
 }
 
-export async function ackNativeSpooledMessage(spoolId: string): Promise<boolean> {
-  if (!isTauriRuntime()) return false;
+export type NativeErrorKind =
+  | 'unavailable'
+  | 'revision_conflict'
+  | 'missing_spool'
+  | 'account_mismatch'
+  | 'validation_failed'
+  | 'db_error'
+  | 'ipc_error';
+
+export type NativeResult<T> =
+  | { ok: true; value: T }
+  | { ok: false; kind: NativeErrorKind; error: string };
+
+function classifyNativeError(err: unknown): { kind: NativeErrorKind; error: string } {
+  const msg = err instanceof Error ? err.message : String(err);
+  if (/revision conflict/i.test(msg)) return { kind: 'revision_conflict', error: msg };
+  if (/missing staged spool record/i.test(msg)) return { kind: 'missing_spool', error: msg };
+  if (/account identity mismatch/i.test(msg)) return { kind: 'account_mismatch', error: msg };
+  if (/validation failed|invalid store input|must be non-negative/i.test(msg)) {
+    return { kind: 'validation_failed', error: msg };
+  }
+  if (/sqlite error|crypto error|local store|vault/i.test(msg)) {
+    return { kind: 'db_error', error: msg };
+  }
+  if (/unavailable/i.test(msg)) return { kind: 'unavailable', error: msg };
+  return { kind: 'ipc_error', error: msg };
+}
+
+export async function ackNativeSpooledMessage(spoolId: string): Promise<NativeResult<boolean>> {
+  if (!isTauriRuntime()) {
+    return { ok: false, kind: 'unavailable', error: 'Native SQLite store is unavailable outside Tauri.' };
+  }
   try {
-    return await invoke<boolean>('ack_spooled_verified_message', { spoolId });
-  } catch {
-    return false;
+    const value = await invoke<boolean>('ack_spooled_verified_message', { spoolId });
+    return { ok: true, value };
+  } catch (err) {
+    return { ok: false, ...classifyNativeError(err) };
   }
 }
 
@@ -677,6 +708,7 @@ export interface CommitMessageCandidate {
   roomId: string;
   messageId: string;
   authorId: string;
+  epoch: number;
   sequence: number;
   commitmentHex: string;
 }
@@ -690,7 +722,7 @@ export interface CommitWorkspaceResult {
 
 export type NativeCommitWorkspaceOutcome =
   | { ok: true; result: CommitWorkspaceResult }
-  | { ok: false; error: string; isRevisionConflict: boolean };
+  | { ok: false; kind: NativeErrorKind; error: string; isRevisionConflict: boolean };
 
 export interface PendingAckIntent {
   intentKey: string;
@@ -707,12 +739,15 @@ export interface PendingAckIntent {
   lastError?: string | null;
 }
 
-export async function getNativeWorkspaceRevision(): Promise<number | null> {
-  if (!isTauriRuntime()) return null;
+export async function getNativeWorkspaceRevision(): Promise<NativeResult<number>> {
+  if (!isTauriRuntime()) {
+    return { ok: false, kind: 'unavailable', error: 'Native SQLite store is unavailable outside Tauri.' };
+  }
   try {
-    return await invoke<number>('get_workspace_revision');
-  } catch {
-    return null;
+    const value = await invoke<number>('get_workspace_revision');
+    return { ok: true, value };
+  } catch (err) {
+    return { ok: false, ...classifyNativeError(err) };
   }
 }
 
@@ -726,6 +761,7 @@ export async function commitNativeWorkspaceWithAcks(params: {
   if (!isTauriRuntime()) {
     return {
       ok: false,
+      kind: 'unavailable',
       error: 'Native SQLite store is unavailable outside Tauri.',
       isRevisionConflict: false,
     };
@@ -740,12 +776,37 @@ export async function commitNativeWorkspaceWithAcks(params: {
     });
     return { ok: true, result };
   } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
+    const classified = classifyNativeError(err);
     return {
       ok: false,
-      error: msg,
-      isRevisionConflict: /revision conflict/i.test(msg),
+      kind: classified.kind,
+      error: classified.error,
+      isRevisionConflict: classified.kind === 'revision_conflict',
     };
+  }
+}
+
+export async function isNativeMessageCommittedForAccount(params: {
+  roomId: string;
+  authorId: string;
+  messageId: string;
+  commitmentHex: string;
+  accountId: string;
+}): Promise<NativeResult<boolean>> {
+  if (!isTauriRuntime()) {
+    return { ok: false, kind: 'unavailable', error: 'Native SQLite store is unavailable outside Tauri.' };
+  }
+  try {
+    const value = await invoke<boolean>('is_message_committed_for_account', {
+      roomId: params.roomId,
+      authorId: params.authorId,
+      messageId: params.messageId,
+      commitmentHex: params.commitmentHex,
+      accountId: params.accountId,
+    });
+    return { ok: true, value };
+  } catch (err) {
+    return { ok: false, ...classifyNativeError(err) };
   }
 }
 
@@ -753,16 +814,19 @@ export async function loadDueNativeAckIntents(params: {
   accountId: string;
   nowMs?: number;
   limit?: number;
-}): Promise<PendingAckIntent[]> {
-  if (!isTauriRuntime()) return [];
+}): Promise<NativeResult<PendingAckIntent[]>> {
+  if (!isTauriRuntime()) {
+    return { ok: false, kind: 'unavailable', error: 'Native SQLite store is unavailable outside Tauri.' };
+  }
   try {
-    return await invoke<PendingAckIntent[]>('load_due_ack_intents', {
+    const value = await invoke<PendingAckIntent[]>('load_due_ack_intents', {
       accountId: params.accountId,
       nowMs: params.nowMs ?? null,
       limit: params.limit ?? 64,
     });
-  } catch {
-    return [];
+    return { ok: true, value };
+  } catch (err) {
+    return { ok: false, ...classifyNativeError(err) };
   }
 }
 
@@ -773,10 +837,12 @@ export async function updateNativeAckIntent(params: {
   expired: boolean;
   nextRetryAtMs: number;
   lastError?: string | null;
-}): Promise<boolean> {
-  if (!isTauriRuntime()) return false;
+}): Promise<NativeResult<boolean>> {
+  if (!isTauriRuntime()) {
+    return { ok: false, kind: 'unavailable', error: 'Native SQLite store is unavailable outside Tauri.' };
+  }
   try {
-    return await invoke<boolean>('update_ack_intent', {
+    const value = await invoke<boolean>('update_ack_intent', {
       intentKey: params.intentKey,
       accountId: params.accountId,
       delivered: params.delivered,
@@ -784,8 +850,9 @@ export async function updateNativeAckIntent(params: {
       nextRetryAtMs: params.nextRetryAtMs,
       lastError: params.lastError ?? null,
     });
-  } catch {
-    return false;
+    return { ok: true, value };
+  } catch (err) {
+    return { ok: false, ...classifyNativeError(err) };
   }
 }
 
@@ -796,10 +863,12 @@ export async function enqueueNativeVerifiedReackIntent(params: {
   commitmentHex: string;
   accountId: string;
   accountGeneration: number;
-}): Promise<boolean> {
-  if (!isTauriRuntime()) return false;
+}): Promise<NativeResult<boolean>> {
+  if (!isTauriRuntime()) {
+    return { ok: false, kind: 'unavailable', error: 'Native SQLite store is unavailable outside Tauri.' };
+  }
   try {
-    return await invoke<boolean>('enqueue_verified_reack_intent', {
+    const value = await invoke<boolean>('enqueue_verified_reack_intent', {
       roomId: params.roomId,
       authorId: params.authorId,
       messageId: params.messageId,
@@ -807,34 +876,42 @@ export async function enqueueNativeVerifiedReackIntent(params: {
       accountId: params.accountId,
       accountGeneration: params.accountGeneration,
     });
-  } catch {
-    return false;
+    return { ok: true, value };
+  } catch (err) {
+    return { ok: false, ...classifyNativeError(err) };
   }
 }
 
 export async function deleteNativeRoomStateForAccount(
   roomId: string,
   accountId?: string | null,
-): Promise<void> {
-  if (!isTauriRuntime()) return;
+): Promise<NativeResult<void>> {
+  if (!isTauriRuntime()) {
+    return { ok: false, kind: 'unavailable', error: 'Native SQLite store is unavailable outside Tauri.' };
+  }
   try {
     await invoke('delete_room_state_for_account', {
       roomId,
       accountId: accountId ?? null,
     });
-  } catch {
-    // Fallback to deleting room FTS if running against older backend
+    return { ok: true, value: undefined };
+  } catch (err) {
+    return { ok: false, ...classifyNativeError(err) };
   }
 }
 
 export async function ackNativePendingSyncNotices(
   pairs: Array<[string, string]>,
-): Promise<number> {
-  if (!isTauriRuntime() || pairs.length === 0) return 0;
+): Promise<NativeResult<number>> {
+  if (!isTauriRuntime()) {
+    return { ok: false, kind: 'unavailable', error: 'Native SQLite store is unavailable outside Tauri.' };
+  }
+  if (pairs.length === 0) return { ok: true, value: 0 };
   try {
-    return await invoke<number>('ack_pending_sync_notices', { pairs });
-  } catch {
-    return 0;
+    const value = await invoke<number>('ack_pending_sync_notices', { pairs });
+    return { ok: true, value };
+  } catch (err) {
+    return { ok: false, ...classifyNativeError(err) };
   }
 }
 
@@ -855,26 +932,34 @@ export async function recordNativeVerifierSeenMessage(
   }
 }
 
-export async function drainNativeVerifierEvents(): Promise<VerifiedRustEvent[]> {
-  if (!isTauriRuntime()) return [];
+export async function drainNativeVerifierEvents(): Promise<NativeResult<VerifiedRustEvent[]>> {
+  if (!isTauriRuntime()) {
+    return { ok: false, kind: 'unavailable', error: 'Native SQLite store is unavailable outside Tauri.' };
+  }
   try {
-    return await invoke<VerifiedRustEvent[]>('drain_verifier_events');
-  } catch {
-    return [];
+    const value = await invoke<VerifiedRustEvent[]>('drain_verifier_events');
+    return { ok: true, value };
+  } catch (err) {
+    return { ok: false, ...classifyNativeError(err) };
   }
 }
 
 export async function subscribeNativeVerifiedEvents(
   onEvent: (event: VerifiedRustEvent) => void,
+  onDrainError?: (error: string, kind: NativeErrorKind) => void,
 ): Promise<UnlistenFn | null> {
   if (!isTauriRuntime()) return null;
   try {
     const unlisten = await listen<VerifiedRustEvent>('devchat://verified-event', (event) => {
       onEvent(event.payload);
     });
-    const pending = await drainNativeVerifierEvents();
-    for (const evt of pending) {
-      onEvent(evt);
+    const pendingRes = await drainNativeVerifierEvents();
+    if (!pendingRes.ok) {
+      onDrainError?.(pendingRes.error, pendingRes.kind);
+    } else {
+      for (const evt of pendingRes.value) {
+        onEvent(evt);
+      }
     }
     return unlisten;
   } catch {

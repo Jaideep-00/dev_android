@@ -812,9 +812,17 @@ export class BrowserLanMesh {
           if (evt.kind === 'unknown_sender_needs_log_sync') {
             const roomId = evt.roomId ?? evt.room_id ?? '';
             const senderId = evt.senderId ?? evt.sender_id ?? '';
-            if (roomId && senderId) {
-              options?.onUnknownSenderNeedsLogSync?.(roomId, senderId);
-              void ackNativePendingSyncNotices([[roomId, senderId]]);
+            if (roomId && senderId && options?.onUnknownSenderNeedsLogSync) {
+              try {
+                options.onUnknownSenderNeedsLogSync(roomId, senderId);
+                void ackNativePendingSyncNotices([[roomId, senderId]]).then((res) => {
+                  if (!res.ok) {
+                    console.warn('[devchat] failed to acknowledge pending sync notice:', res.error);
+                  }
+                });
+              } catch (err) {
+                console.warn('[devchat] unknown-sender sync handler failed; preserving durable notice:', err);
+              }
             }
             return;
           }
@@ -848,6 +856,8 @@ export class BrowserLanMesh {
               this.onRejected?.('malformed');
             }
           }
+        }, (_err, kind) => {
+          options?.onRustRejected?.(`drain_${kind}`, null, null);
         }).then((unlisten) => {
           if (this.closed) {
             try {

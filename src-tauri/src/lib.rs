@@ -373,6 +373,31 @@ fn flush_verifier_events_to_app(
     }
 }
 
+fn route_verifier_immediate_event(
+    guard: &mut IncomingVerifier,
+    immediate: VerifiedEvent,
+    packet_len: usize,
+) -> (Option<VerifiedEvent>, Option<VerifiedEvent>) {
+    match &immediate {
+        VerifiedEvent::UnknownSenderNeedsLogSync { .. } | VerifiedEvent::Rejected { .. } => {
+            let persist = if matches!(immediate, VerifiedEvent::UnknownSenderNeedsLogSync { .. }) {
+                Some(immediate.clone())
+            } else {
+                None
+            };
+            (persist, guard.push_notice(immediate).err())
+        }
+        VerifiedEvent::DuplicateCommitted(msg) | VerifiedEvent::DuplicateSpooled(msg) => {
+            let author_id = msg.author_id.clone();
+            if let Err(reason) = guard.queue.push(&author_id, immediate, packet_len.max(64)) {
+                eprintln!("[devchat] dropped duplicate event due to bounded queue backpressure: {reason:?}");
+            }
+            (None, None)
+        }
+        _ => (None, None),
+    }
+}
+
 fn process_inbound_with_verifier(
     app_handle: &tauri::AppHandle,
     verifier: &Arc<Mutex<IncomingVerifier>>,
@@ -383,19 +408,7 @@ fn process_inbound_with_verifier(
     let backend = StoreBackedReplaySpool(store);
     let (persist_candidate, overflow_evt) = if let Ok(mut guard) = verifier.lock() {
         let immediate = guard.verify_and_enqueue_bytes(packet_json.as_bytes(), &ctx, &backend);
-        if matches!(
-            immediate,
-            VerifiedEvent::UnknownSenderNeedsLogSync { .. } | VerifiedEvent::Rejected { .. }
-        ) {
-            let persist = if matches!(immediate, VerifiedEvent::UnknownSenderNeedsLogSync { .. }) {
-                Some(immediate.clone())
-            } else {
-                None
-            };
-            (persist, guard.push_notice(immediate).err())
-        } else {
-            (None, None)
-        }
+        route_verifier_immediate_event(&mut guard, immediate, packet_json.len())
     } else {
         (None, None)
     };
@@ -1418,7 +1431,7 @@ fn drain_verifier_events_with_store(
             Ok(db) => db
                 .load_pending_sync_notices(64)
                 .map_err(|e| format!("Failed to load pending sync notices: {e}"))?,
-            Err(_) => Vec::new(),
+            Err(e) => return Err(e.clone()),
         }
     };
 
@@ -1603,6 +1616,9 @@ fn commit_workspace_with_acks(
 ) -> Result<CommitWorkspaceResult, String> {
     validate_workspace_payload(&workspace_json)?;
     validate_identifier(&account_id, "Account ID")?;
+    if account_generation < 0 {
+        return Err("Account generation must be non-negative.".to_string());
+    }
     with_store(&state, |store| {
         store.commit_workspace_and_ack_intents(
             &workspace_json,
@@ -1611,6 +1627,30 @@ fn commit_workspace_with_acks(
             account_generation,
             &candidates,
             unix_now_ms(),
+        )
+    })
+}
+
+#[tauri::command]
+fn is_message_committed_for_account(
+    state: State<'_, AppState>,
+    room_id: String,
+    author_id: String,
+    message_id: String,
+    commitment_hex: String,
+    account_id: String,
+) -> Result<bool, String> {
+    validate_identifier(&room_id, "Room ID")?;
+    validate_identifier(&author_id, "Author ID")?;
+    validate_identifier(&message_id, "Message ID")?;
+    validate_identifier(&account_id, "Account ID")?;
+    with_store(&state, |store| {
+        store.is_message_committed_for_account(
+            &room_id,
+            &author_id,
+            &message_id,
+            &commitment_hex,
+            &account_id,
         )
     })
 }
@@ -1669,6 +1709,9 @@ fn enqueue_verified_reack_intent(
     validate_identifier(&author_id, "Author ID")?;
     validate_identifier(&message_id, "Message ID")?;
     validate_identifier(&account_id, "Account ID")?;
+    if account_generation < 0 {
+        return Err("Account generation must be non-negative.".to_string());
+    }
     with_store(&state, |store| {
         store.enqueue_reack_intent_if_committed(
             &room_id,
@@ -2699,6 +2742,7 @@ pub fn run() {
             ack_pending_sync_notices,
             get_workspace_revision,
             commit_workspace_with_acks,
+            is_message_committed_for_account,
             load_due_ack_intents,
             update_ack_intent,
             enqueue_verified_reack_intent,
@@ -3486,5 +3530,60 @@ mod tests {
 
             let _ = std::fs::remove_dir_all(&dir);
         });
+    }
+
+    #[test]
+    fn route_verifier_immediate_event_enqueues_duplicates_and_required_notices() {
+        let mut verifier = IncomingVerifier::new(QueueLimits::platform_default());
+        let dup_msg = VerifiedMessage {
+            spool_id: "sp-dup".to_string(),
+            message_id: "bob:1".to_string(),
+            room_id: "room-1".to_string(),
+            epoch: 1,
+            author_id: "bob".to_string(),
+            author_name: "Bob".to_string(),
+            sequence: 1,
+            hlc: devchat_net::verifier::HlcValue {
+                physical_ms: 1000,
+                logical: 0,
+            },
+            kind_json: "{\"type\":\"text\"}".to_string(),
+            reply_to_json: None,
+            plaintext_body: "hi".to_string(),
+            ciphertext_hex: "aa".to_string(),
+            signature_hex: "bb".to_string(),
+            commitment_hex: "c".repeat(64),
+            source_addr: "127.0.0.1:41739".to_string(),
+            path_kind: TransportPathKind::LanDirect,
+            sender_endpoint_id: None,
+        };
+        let (p1, o1) = route_verifier_immediate_event(
+            &mut verifier,
+            VerifiedEvent::DuplicateCommitted(dup_msg.clone()),
+            256,
+        );
+        assert!(p1.is_none() && o1.is_none());
+        let (p2, o2) = route_verifier_immediate_event(
+            &mut verifier,
+            VerifiedEvent::DuplicateSpooled(dup_msg),
+            256,
+        );
+        assert!(p2.is_none() && o2.is_none());
+        let batch = verifier.queue.pop_batch(10);
+        assert_eq!(batch.len(), 2);
+        assert!(matches!(batch[0], VerifiedEvent::DuplicateCommitted(_)));
+        assert!(matches!(batch[1], VerifiedEvent::DuplicateSpooled(_)));
+
+        let (p3, o3) = route_verifier_immediate_event(
+            &mut verifier,
+            VerifiedEvent::UnknownSenderNeedsLogSync {
+                room_id: "room-1".to_string(),
+                sender_id: "charlie".to_string(),
+            },
+            128,
+        );
+        assert!(matches!(p3, Some(VerifiedEvent::UnknownSenderNeedsLogSync { .. })));
+        assert!(o3.is_none());
+        assert_eq!(verifier.required_notice_len(), 1);
     }
 }
