@@ -3228,7 +3228,7 @@ mod tests {
         // Negative account_generation rejected.
         assert!(matches!(
             store.commit_workspace_and_ack_intents(&ws_valid, Some(0), "alice", -1, &[], 1000),
-            Err(StoreError::InvalidInput(_))
+            Err(StoreError::ValidationFailed(_))
         ));
 
         // Mismatched workspace identity.authorId rejected with AccountMismatch.
