@@ -384,17 +384,40 @@ pub struct LanMeshHandle {
     tx: mpsc::Sender<OutboundPacket>,
 }
 
+fn lan_discovery_broadcast_target(port: u16) -> String {
+    format!("255.255.255.255:{port}")
+}
+
+fn lan_discovery_loopback_target(port: u16) -> String {
+    format!("127.0.0.1:{port}")
+}
+
 impl LanMeshHandle {
-    /// Starts a real UDP LAN mesh listener on port 41739 (falling back to an ephemeral port
-    /// if another DevChat instance is already running on this machine).
+    /// Starts a real UDP LAN mesh listener strictly on the well-known port 41739.
+    /// Fails loudly if that port cannot be bound rather than silently falling back
+    /// to an ephemeral port that discovery peers never broadcast to.
     pub async fn start<F>(on_packet: F) -> Result<Self, NetError>
     where
         F: Fn(String, SocketAddr) + Send + Sync + 'static,
     {
-        let socket = match UdpSocket::bind(("0.0.0.0", DEVCHAT_LAN_UDP_PORT)).await {
-            Ok(sock) => sock,
-            Err(_) => UdpSocket::bind(("0.0.0.0", 0)).await?,
-        };
+        Self::start_on_port(DEVCHAT_LAN_UDP_PORT, on_packet).await
+    }
+
+    async fn start_on_port<F>(port: u16, on_packet: F) -> Result<Self, NetError>
+    where
+        F: Fn(String, SocketAddr) + Send + Sync + 'static,
+    {
+        // LAN discovery peers always send to the well-known UDP port. Never
+        // silently fall back to an ephemeral port: doing so makes this device
+        // invisible because peers still broadcast to DEVCHAT_LAN_UDP_PORT.
+        let socket = UdpSocket::bind(("0.0.0.0", port)).await.map_err(|err| {
+            NetError::Io(std::io::Error::new(
+                err.kind(),
+                format!(
+                    "LAN discovery could not start: unable to bind configured DevChat UDP port {port}: {err}"
+                ),
+            ))
+        })?;
         socket.set_broadcast(true)?;
         let local_addr = socket.local_addr()?;
         let socket = Arc::new(socket);
@@ -404,8 +427,8 @@ impl LanMeshHandle {
         // Outbound LAN broadcaster & unicast sender task
         let send_sock = Arc::clone(&socket);
         tokio::spawn(async move {
-            let broadcast_target = format!("255.255.255.255:{DEVCHAT_LAN_UDP_PORT}");
-            let loopback_target = format!("127.0.0.1:{DEVCHAT_LAN_UDP_PORT}");
+            let broadcast_target = lan_discovery_broadcast_target(port);
+            let loopback_target = lan_discovery_loopback_target(port);
             let mut v6_send_sock: Option<UdpSocket> = None;
             while let Some((payload, dest, reply_tx)) = rx.recv().await {
                 if payload.len() > MAX_UDP_PACKET_BYTES {
@@ -559,6 +582,11 @@ mod tests {
         let handle = LanMeshHandle::start(|_, _| {})
             .await
             .expect("UDP handle should bind in test");
+        assert_eq!(
+            handle.local_addr.port(),
+            DEVCHAT_LAN_UDP_PORT,
+            "LAN discovery must listen on the same fixed port peers broadcast to"
+        );
         let oversized = format!(
             r#"{{"type":"hello","pad":"{}"}}"#,
             "x".repeat(MAX_UDP_PACKET_BYTES)
@@ -569,6 +597,75 @@ mod tests {
             .await
             .expect_err("oversized packet must error");
         assert!(matches!(err, NetError::PacketTooLarge(len) if len > MAX_UDP_PACKET_BYTES));
+    }
+
+    #[tokio::test]
+    async fn lan_discovery_fixed_port_bind_fails_without_ephemeral_fallback_and_receives_on_port() {
+        assert_eq!(DEVCHAT_LAN_UDP_PORT, 41739);
+        assert_eq!(
+            lan_discovery_broadcast_target(DEVCHAT_LAN_UDP_PORT),
+            "255.255.255.255:41739"
+        );
+        assert_eq!(
+            lan_discovery_loopback_target(DEVCHAT_LAN_UDP_PORT),
+            "127.0.0.1:41739"
+        );
+
+        // Reserve an arbitrary local port without exclusive reuse conflicts on fixed 41739.
+        let blocker = UdpSocket::bind(("0.0.0.0", 0))
+            .await
+            .expect("reserve occupied UDP port");
+        let occupied_port = blocker.local_addr().unwrap().port();
+
+        let err = match LanMeshHandle::start_on_port(occupied_port, |_, _| {}).await {
+            Ok(unexpected) => panic!(
+                "expected bind failure on occupied port {occupied_port}, got ephemeral/fallback port {}",
+                unexpected.local_addr.port()
+            ),
+            Err(err) => err,
+        };
+        match err {
+            NetError::Io(io_err) => {
+                assert_eq!(io_err.kind(), std::io::ErrorKind::AddrInUse);
+                let msg = io_err.to_string();
+                assert!(
+                    msg.contains("LAN discovery could not start")
+                        && msg.contains(&occupied_port.to_string()),
+                    "unexpected bind error message: {msg}"
+                );
+            }
+            other => panic!("expected NetError::Io on bind failure, got {other:?}"),
+        }
+
+        // Release the port and confirm listener binds the exact requested port and receives packets.
+        drop(blocker);
+        let (rx_tx, rx_rx) = oneshot::channel::<String>();
+        let rx_cell = Arc::new(tokio::sync::Mutex::new(Some(rx_tx)));
+        let rx_cb = Arc::clone(&rx_cell);
+        let handle = LanMeshHandle::start_on_port(occupied_port, move |json, _src| {
+            if let Ok(mut guard) = rx_cb.try_lock() {
+                if let Some(tx) = guard.take() {
+                    let _ = tx.send(json);
+                }
+            }
+        })
+        .await
+        .expect("should bind exact released port");
+        assert_eq!(handle.local_addr.port(), occupied_port);
+        assert_eq!(
+            lan_discovery_broadcast_target(handle.local_addr.port()),
+            format!("255.255.255.255:{occupied_port}")
+        );
+
+        let sender = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+        let target = lan_discovery_loopback_target(occupied_port);
+        let probe = r#"{"type":"hello","roomIds":[]}"#;
+        sender.send_to(probe.as_bytes(), &target).await.unwrap();
+        let received = tokio::time::timeout(Duration::from_secs(2), rx_rx)
+            .await
+            .expect("discovery packet arrives on fixed listener port")
+            .unwrap();
+        assert_eq!(received, probe);
     }
 
     #[test]
